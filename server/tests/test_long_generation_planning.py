@@ -86,4 +86,21 @@ def test_prompt_hash_distinguishes_segments():
 def test_segment_gate_rejects_missing_fact_and_duplicate_boundary():
     check = validate_segment_output("新的正文", target_words=800, required_terms=["粮账"] , previous_tail="旧段落" * 40)
     assert check.blocking
-    assert {item["id"] for item in check.checks} == {"non_empty", "length", "required_terms", "duplicate_boundary"}
+    assert {item["id"] for item in check.checks} == {"non_empty", "length", "required_terms", "duplicate_boundary", "balanced_dialogue_quotes"}
+
+
+def test_segment_gate_rejects_short_exact_boundary_overlap():
+    for previous, current in [
+        ("上一段在这里结束。五十九。", "五十九。下一幕开始。"),
+        ("她刚要说，那就是你的", "那就是你的机甲。"),
+    ]:
+        check = validate_segment_output(current, target_words=1, previous_tail=previous, min_ratio=0, max_ratio=100)
+        assert next(item for item in check.checks if item["id"] == "duplicate_boundary")["ok"] is False
+
+
+def test_segment_gate_allows_short_nonoverlap_and_rejects_open_quote():
+    valid = validate_segment_output("她回答：“我知道。”", target_words=1, previous_tail="“我知道。”她转身。", min_ratio=0, max_ratio=100)
+    assert not valid.blocking
+
+    incomplete = validate_segment_output("她回答：“我知道。", target_words=1, min_ratio=0, max_ratio=100)
+    assert next(item for item in incomplete.checks if item["id"] == "balanced_dialogue_quotes")["ok"] is False

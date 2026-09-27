@@ -188,7 +188,28 @@ def validate_segment_output(
     if previous_tail and content:
         tail = previous_tail[-120:].strip()
         overlap = len(tail) >= 20 and (tail in content or content[:120].find(tail[:20]) >= 0)
+        if not overlap:
+            compact_tail = re.sub(r"\s+", "", tail)
+            compact_head = re.sub(r"\s+", "", content[:120])
+            overlap = any(
+                compact_tail.endswith(compact_head[:length])
+                for length in range(4, min(len(compact_tail), len(compact_head)) + 1)
+            )
     checks.append({"id": "duplicate_boundary", "ok": not overlap})
+    balanced_quotes = True
+    for opening, closing in (("“", "”"), ("「", "」")):
+        depth = 0
+        for char in content:
+            if char == opening:
+                depth += 1
+            elif char == closing:
+                depth -= 1
+                if depth < 0:
+                    balanced_quotes = False
+                    break
+        if depth != 0:
+            balanced_quotes = False
+    checks.append({"id": "balanced_dialogue_quotes", "ok": balanced_quotes})
     blocking = any(not bool(check.get("ok")) for check in checks)
     return SegmentCheck(status="blocked" if blocking else "ready", checks=tuple(checks))
 
