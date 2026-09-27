@@ -59,13 +59,13 @@ let reviewHighlightTimer: ReturnType<typeof setTimeout> | null = null
 let sentenceHighlightTimer: ReturnType<typeof setTimeout> | null = null
 let locateParagraphId: string | null = null
 let suppressRouteCleanupWatch = false
+let editorChapterId: string | null = null
 
 const editor = useNovelEditor(html.value, (next, chars) => {
+  if (!editorChapterId || editorChapterId !== store.activeId) return
   html.value = next
-  if (store.activeId) {
-    store.setWords(store.activeId, chars)
-    store.setContent(store.activeId, next)
-  }
+  store.setWords(editorChapterId, chars)
+  store.setContent(editorChapterId, next)
 })
 
 const {
@@ -432,6 +432,7 @@ function replaceEditorContent(content: string, rev?: number) {
   const currentEditor = editor.value
   if (!id || !currentEditor || currentEditor.isDestroyed) return
   currentEditor.commands.setContent(content, { emitUpdate: false })
+  editorChapterId = id
   html.value = content
   store.setContent(id, content, rev)
 }
