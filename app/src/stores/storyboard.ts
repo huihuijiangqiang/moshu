@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { mockApi } from '@/api/mock'
 import { USE_MOCK } from '@/api/http'
 import { storyboardApi } from '@/api/storyboard'
-import type { ImageGenerationJob, ImageGenerationPreview, ProductionPackage, StoryboardAdaptation, StoryboardAsset, StoryboardEpisode, StoryboardScene, StoryboardShot, VisualProfile } from '@/types'
+import type { ImageGenerationJob, ImageGenerationPreview, ProductionPackage, StoryboardAdaptation, StoryboardAsset, StoryboardEpisode, StoryboardPlanResult, StoryboardScene, StoryboardShot, VisualProfile } from '@/types'
 
 export const useStoryboardStore = defineStore('storyboard', () => {
   const api = USE_MOCK ? mockApi : storyboardApi
@@ -14,6 +14,8 @@ export const useStoryboardStore = defineStore('storyboard', () => {
   const selectedShotId = ref<string | null>(null)
   const loading = ref(false)
   const saving = ref(false)
+  const batchPlanning = ref(false)
+  const batchPlanResult = ref<StoryboardPlanResult | null>(null)
   const checking = ref(false)
   const productionPackage = ref<ProductionPackage | null>(null)
   const assets = ref<StoryboardAsset[]>([])
@@ -428,6 +430,25 @@ export const useStoryboardStore = defineStore('storyboard', () => {
     return episode
   }
 
+  async function planStoryboard(projectId: string, input: { sourceChapterIds?: string[]; chaptersPerEpisode: number; targetDuration: number }) {
+    if (batchPlanning.value) return null
+    batchPlanning.value = true
+    batchPlanResult.value = null
+    error.value = ''
+    try {
+      const result = await storyboardApi.planStoryboard(projectId, input)
+      batchPlanResult.value = result
+      loadedProjectId.value = null
+      await load(projectId)
+      return result
+    } catch (caught) {
+      error.value = caught instanceof Error ? caught.message : '批量规划失败，请稍后重试'
+      return null
+    } finally {
+      batchPlanning.value = false
+    }
+  }
+
   async function updateEpisode(projectId: string, patch: Partial<StoryboardEpisode>) {
     const current = selectedEpisode.value
     if (!current) return null
@@ -536,5 +557,5 @@ export const useStoryboardStore = defineStore('storyboard', () => {
     selectedShotId.value = selectedScene.value?.shots[0]?.id ?? null
   }
 
-  return { adaptation, assets, assetPreviewUrls, imagePreview, imageJobs, fullBodyPreview, fullBodyJobs, fullBodyLoading, fullBodyGenerating, fullBodyJobsLoading, fullBodyError, selectedVisualProfileId, generationLoading, generating, generationError, loadedProjectId, loading, saving, checking, productionPackage, error, selectedEpisodeId, selectedSceneId, selectedShotId, selectedEpisode, selectedScene, selectedShot, totalShots, load, clearError, clearAssetPreviews, selectVisualProfile, loadImageJobs, prepareImageGeneration, confirmImageGeneration, prepareFullBodyGeneration, confirmFullBodyGeneration, loadFullBodyJobs, cancelImageGeneration, checkProductionPackage, uploadAsset, uploadCharacterSheet, approveAsset, loadAssetPreview, createEpisode, updateEpisode, createScene, updateScene, moveScene, createShot, updateShot, moveShot, createVisualProfile, updateVisualProfile, selectEpisode, selectScene }
+  return { adaptation, assets, assetPreviewUrls, imagePreview, imageJobs, fullBodyPreview, fullBodyJobs, fullBodyLoading, fullBodyGenerating, fullBodyJobsLoading, fullBodyError, selectedVisualProfileId, generationLoading, generating, generationError, loadedProjectId, loading, saving, checking, batchPlanning, batchPlanResult, productionPackage, error, selectedEpisodeId, selectedSceneId, selectedShotId, selectedEpisode, selectedScene, selectedShot, totalShots, load, clearError, clearAssetPreviews, selectVisualProfile, loadImageJobs, prepareImageGeneration, confirmImageGeneration, prepareFullBodyGeneration, confirmFullBodyGeneration, loadFullBodyJobs, cancelImageGeneration, checkProductionPackage, uploadAsset, uploadCharacterSheet, approveAsset, loadAssetPreview, createEpisode, planStoryboard, updateEpisode, updateScene, moveScene, createScene, createShot, updateShot, moveShot, createVisualProfile, updateVisualProfile, selectEpisode, selectScene }
 })

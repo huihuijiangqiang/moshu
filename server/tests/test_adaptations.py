@@ -111,6 +111,48 @@ async def test_adaptation_references_must_belong_to_parent_project(
 
 
 @pytest.mark.asyncio
+async def test_storyboard_plan_builds_complete_reviewable_drafts_and_is_idempotent(
+    app_client, async_db_session, seed_project, auth_headers,
+):
+    chapters = await seed_project(project_id="project-a", chapter_ids=("chapter-a", "chapter-b", "chapter-c"))
+    chapters[0].title = "雨夜入城"
+    chapters[0].summary = "主角带着秘密进入城门，发现追兵已经封锁街巷。"
+    chapters[0].outline = ["入城", "发现封锁", "留下线索"]
+    chapters[1].title = "旧仓交锋"
+    chapters[1].summary = "盟友在旧仓现身，双方交换条件并发生冲突。"
+    chapters[2].title = "名单上的名字"
+    chapters[2].summary = "一张名单揭开新的身份，真正的敌人浮出水面。"
+    async_db_session.add_all([
+        codex_entry("character-a", "project-a", "character", "阿青"),
+        codex_entry("location-a", "project-a", "location", "旧仓"),
+        Adaptation(id="adaptation-a", project_id="project-a", title="竖屏第一季"),
+    ])
+    await async_db_session.commit()
+
+    headers = auth_headers("user_a")
+    response = await app_client.post(
+        "/adaptations/adaptation-a/storyboard-plan",
+        headers=headers,
+        json={"source_chapter_ids": [chapter.id for chapter in chapters], "chapters_per_episode": 2, "target_duration": 90},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["created_episodes"] == 2
+    assert result["created_scenes"] == 6
+    assert result["created_shots"] == 24
+    assert all(item["scenes"] == 3 and item["shots"] == 12 for item in result["episodes"])
+
+    second = await app_client.post(
+        "/adaptations/adaptation-a/storyboard-plan",
+        headers=headers,
+        json={"source_chapter_ids": [chapter.id for chapter in chapters], "chapters_per_episode": 2, "target_duration": 90},
+    )
+    assert second.status_code == 200
+    assert second.json()["created_episodes"] == 0
+    assert second.json()["skipped_chapters"] == 3
+
+
+@pytest.mark.asyncio
 async def test_visual_profile_requires_unique_project_character_and_manage_codex_permission(
     app_client,
     async_db_session,

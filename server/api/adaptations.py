@@ -1,5 +1,6 @@
 """Comic-drama storyboard, review and private visual-asset API."""
 import hashlib
+import re
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -94,6 +95,33 @@ class EpisodeOut(EpisodeCreate):
     adaptation_id: str
     status: str
     model_config = ConfigDict(from_attributes=True)
+
+
+class StoryboardPlanRequest(BaseModel):
+    """Parameters for turning a chapter range into reviewable storyboard drafts."""
+
+    source_chapter_ids: list[str] | None = Field(default=None, max_length=500)
+    chapters_per_episode: int = Field(default=1, ge=1, le=3)
+    target_duration: int = Field(default=90, ge=30, le=1800)
+
+
+class StoryboardPlanEpisodeOut(BaseModel):
+    id: str
+    number: int
+    title: str
+    source_chapter_ids: list[str]
+    scenes: int
+    shots: int
+
+
+class StoryboardPlanOut(BaseModel):
+    adaptation_id: str
+    requested_chapters: int
+    skipped_chapters: int
+    created_episodes: int
+    created_scenes: int
+    created_shots: int
+    episodes: list[StoryboardPlanEpisodeOut]
 
 
 class SceneCreate(BaseModel):
@@ -297,6 +325,80 @@ async def validate_visual_profile_entry(project_id: str, codex_entry_id: str, db
         raise HTTPException(status_code=422, detail={"code": "visual_profile_requires_character"})
 
 
+def _chapter_signal(chapter: Chapter) -> str:
+    """Build a small, non-sensitive planning signal from chapter metadata.
+
+    Batch planning must not copy the full novel body into the adaptation record. The
+    author can refine every generated draft afterwards, while this signal keeps the
+    first pass useful even when a chapter has only a title and outline.
+    """
+
+    parts: list[str] = [chapter.title.strip()]
+    if chapter.summary:
+        parts.append(chapter.summary.strip())
+    if chapter.outline:
+        parts.extend(str(item).strip() for item in chapter.outline if str(item).strip())
+    signal = "；".join(part for part in parts if part)
+    return signal[:900] or "本章推进主线并留下新的悬念"
+
+
+def _sentences(signal: str) -> list[str]:
+    values = [item.strip() for item in re.split(r"[。！？!?；;\n]+", signal) if item.strip()]
+    return values or [signal]
+
+
+def _matching_codex_entries(signal: str, entries: list[CodexEntry], kind: str) -> list[str]:
+    return [entry.id for entry in sorted(entries, key=lambda item: len(item.name), reverse=True)
+            if entry.kind == kind and entry.name and entry.name in signal]
+
+
+def _scene_plan(chapter_titles: list[str], signal: str) -> list[tuple[str, str]]:
+    """Return a reliable three-beat comic-drama spine for one episode."""
+
+    pieces = _sentences(signal)
+    first = pieces[0]
+    middle = pieces[len(pieces) // 2]
+    last = pieces[-1]
+    source = "、".join(chapter_titles)
+    return [
+        ("开场与目标", f"从{source}进入当前事件，建立人物目标与场面规则：{first}"),
+        ("冲突升级", f"让目标受到阻力并把矛盾推到台前：{middle}"),
+        ("转折与悬念", f"完成一次信息或关系转折，并把未解决的问题交给下一场：{last}"),
+    ]
+
+
+def _shot_plan(scene_purpose: str, scene_summary: str, signal: str, names: str, duration: int) -> list[dict[str, object]]:
+    """Create four editable shot beats; all are drafts and remain author-controlled."""
+
+    subject = f"人物：{names}。" if names else "人物按设定库补齐。"
+    return [
+        {
+            "shot_type": "wide", "camera": "slow_push_in", "duration_target": duration,
+            "action": f"建立{scene_purpose}的空间关系，交代环境和人物站位。",
+            "narration": scene_summary, "dialogue": "",
+            "visual_prompt": f"竖屏漫剧开场远景，{scene_summary}。{subject}画面先交代空间和光线。",
+        },
+        {
+            "shot_type": "medium", "camera": "tracking", "duration_target": duration,
+            "action": f"人物围绕当前目标行动，冲突开始可见：{signal[:240]}",
+            "narration": "", "dialogue": "",
+            "visual_prompt": f"竖屏漫剧中景，{scene_summary}。{subject}动作明确，画面突出正在发生的冲突。",
+        },
+        {
+            "shot_type": "close", "camera": "handheld_close", "duration_target": duration,
+            "action": "捕捉关键人物的反应、犹豫或决定，让情绪落到脸部和手部动作。",
+            "narration": "", "dialogue": "",
+            "visual_prompt": f"竖屏漫剧近景，人物情绪反应和关键道具清晰可见。{subject}{scene_purpose}。",
+        },
+        {
+            "shot_type": "detail", "camera": "rack_focus", "duration_target": duration,
+            "action": "留下一个未解释的细节或新信息，形成下一场的观看钩子。",
+            "narration": f"悬念钩子：{scene_summary}", "dialogue": "",
+            "visual_prompt": f"竖屏漫剧特写，聚焦能改变局势的细节或表情，结尾保留悬念。{subject}",
+        },
+    ]
+
+
 @router.get("/projects/{project_id}/adaptations", response_model=list[AdaptationOut])
 async def list_adaptations(
     project_id: str,
@@ -347,6 +449,95 @@ async def create_episode(
     await db.commit()
     await db.refresh(item)
     return item
+
+
+@router.post("/adaptations/{adaptation_id}/storyboard-plan", response_model=StoryboardPlanOut)
+async def plan_storyboard(
+    adaptation_id: str,
+    payload: StoryboardPlanRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Turn selected chapters into a complete, reviewable comic-drama scaffold.
+
+    This is intentionally a deterministic first pass: it creates the production
+    structure and editorial beats without spending model/image credits. Re-running
+    it is idempotent for chapters already assigned to an episode, so a long book can
+    be planned in several safe batches.
+    """
+
+    adaptation = await require_adaptation(adaptation_id, db, user, ProjectPermission.MANAGE_OUTLINE)
+    chapter_query = select(Chapter).where(
+        Chapter.project_id == adaptation.project_id,
+        Chapter.deleted_at.is_(None),
+    ).order_by(Chapter.idx, Chapter.id)
+    if payload.source_chapter_ids:
+        requested_ids = unique_ids(payload.source_chapter_ids)
+        validated_ids = await validate_chapter_ids(adaptation.project_id, requested_ids, db)
+        chapter_query = chapter_query.where(Chapter.id.in_(validated_ids))
+    chapters = list((await db.execute(chapter_query)).scalars().all())
+    if not chapters:
+        raise HTTPException(status_code=422, detail={"code": "no_source_chapters", "message": "没有可规划的小说章节"})
+
+    existing_episodes = list((await db.execute(
+        select(Episode).where(Episode.adaptation_id == adaptation_id).order_by(Episode.number, Episode.id)
+    )).scalars().all())
+    covered = {chapter_id for episode in existing_episodes for chapter_id in (episode.source_chapter_ids or [])}
+    pending = [chapter for chapter in chapters if chapter.id not in covered]
+    next_number = max((episode.number for episode in existing_episodes), default=0) + 1
+    entries = list((await db.execute(
+        select(CodexEntry).where(CodexEntry.project_id == adaptation.project_id, CodexEntry.status == "confirmed")
+    )).scalars().all())
+    created: list[StoryboardPlanEpisodeOut] = []
+    scene_count = 0
+    shot_count = 0
+    target_shot_duration = max(1, round(payload.target_duration / 12))
+
+    for offset in range(0, len(pending), payload.chapters_per_episode):
+        group = pending[offset: offset + payload.chapters_per_episode]
+        signals = [_chapter_signal(chapter) for chapter in group]
+        combined_signal = "；".join(signals)
+        titles = [chapter.title or f"第 {chapter.idx} 章" for chapter in group]
+        episode = Episode(
+            id=new_id("ep"), adaptation_id=adaptation_id, number=next_number,
+            title=f"第 {next_number} 集 · {titles[0]}",
+            source_chapter_ids=[chapter.id for chapter in group],
+            target_duration=payload.target_duration, status="draft",
+        )
+        db.add(episode)
+        await db.flush()
+        character_ids = _matching_codex_entries(combined_signal, entries, "character")
+        location_ids = _matching_codex_entries(combined_signal, entries, "location")
+        scene_specs = _scene_plan(titles, combined_signal)
+        for scene_order, (purpose, summary) in enumerate(scene_specs, start=1):
+            scene = Scene(
+                id=new_id("scn"), episode_id=episode.id, order=scene_order,
+                purpose=purpose, summary=summary, time_anchor="",
+                location_entry_id=location_ids[0] if location_ids else None,
+                character_entry_ids=character_ids[:12],
+            )
+            db.add(scene)
+            await db.flush()
+            names = "、".join(entry.name for entry in entries if entry.id in character_ids[:12])
+            for shot_order, shot_data in enumerate(
+                _shot_plan(purpose, summary, combined_signal, names, target_shot_duration), start=1
+            ):
+                db.add(Shot(id=new_id("shot"), scene_id=scene.id, order=shot_order, **shot_data))
+                shot_count += 1
+            scene_count += 1
+        created.append(StoryboardPlanEpisodeOut(
+            id=episode.id, number=episode.number, title=episode.title,
+            source_chapter_ids=episode.source_chapter_ids, scenes=3, shots=12,
+        ))
+        next_number += 1
+
+    await db.commit()
+    return StoryboardPlanOut(
+        adaptation_id=adaptation_id,
+        requested_chapters=len(chapters), skipped_chapters=len(chapters) - len(pending),
+        created_episodes=len(created), created_scenes=scene_count, created_shots=shot_count,
+        episodes=created,
+    )
 
 
 @router.get("/adaptations/{adaptation_id}/assets", response_model=list[ProductionAssetOut])

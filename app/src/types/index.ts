@@ -810,6 +810,25 @@ export interface StoryboardEpisode {
   scenes: StoryboardScene[]
 }
 
+export interface StoryboardPlanEpisode {
+  id: string
+  number: number
+  title: string
+  sourceChapterIds: string[]
+  scenes: number
+  shots: number
+}
+
+export interface StoryboardPlanResult {
+  adaptationId: string
+  requestedChapters: number
+  skippedChapters: number
+  createdEpisodes: number
+  createdScenes: number
+  createdShots: number
+  episodes: StoryboardPlanEpisode[]
+}
+
 export interface StoryboardAdaptation {
   id: string
   projectId: string

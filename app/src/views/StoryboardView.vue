@@ -16,6 +16,7 @@ const project = useProjectStore()
 const profileEditOpen = ref(false)
 const savedNotice = ref('')
 const episodeCreateOpen = ref(false)
+const batchPlanOpen = ref(false)
 const sceneEditOpen = ref(false)
 const sceneCreateMode = ref(false)
 const profileCreateOpen = ref(false)
@@ -29,6 +30,7 @@ const selectedCharacterId = ref<string | null>(null)
 const assetInput = ref<HTMLInputElement | null>(null)
 const profileAssetInput = ref<HTMLInputElement | null>(null)
 const episodeDraft = reactive({ title: '', sourceChapterIds: [] as string[], targetDuration: 90 })
+const batchPlanDraft = reactive({ startChapter: 1, endChapter: 1, chaptersPerEpisode: 1, targetDuration: 90 })
 const sceneDraft = reactive({ purpose: '', summary: '', timeAnchor: '', locationEntryId: '', characterEntryIds: [] as string[] })
 const profileDraft = reactive({ codexEntryId: '', displayName: '', style: '', appearance: '', costume: '' })
 
@@ -190,6 +192,31 @@ function openEpisodeCreate() {
   Object.assign(episodeDraft, { title: `第 ${number} 集 · 待命名`, sourceChapterIds: [], targetDuration: 90 })
   storyboard.clearError()
   episodeCreateOpen.value = true
+}
+
+function openBatchPlan() {
+  const first = project.chapters[0]?.index ?? 1
+  const last = project.chapters.at(-1)?.index ?? first
+  Object.assign(batchPlanDraft, { startChapter: first, endChapter: last, chaptersPerEpisode: 1, targetDuration: 90 })
+  storyboard.clearError()
+  batchPlanOpen.value = true
+}
+
+async function runBatchPlan() {
+  const start = Math.min(batchPlanDraft.startChapter, batchPlanDraft.endChapter)
+  const end = Math.max(batchPlanDraft.startChapter, batchPlanDraft.endChapter)
+  const sourceChapterIds = project.chapters
+    .filter((chapter) => chapter.index >= start && chapter.index <= end)
+    .map((chapter) => chapter.id)
+  if (!sourceChapterIds.length) return
+  const result = await storyboard.planStoryboard(projectId.value, {
+    sourceChapterIds,
+    chaptersPerEpisode: Math.max(1, Math.min(3, batchPlanDraft.chaptersPerEpisode || 1)),
+    targetDuration: Math.max(30, Math.min(1800, batchPlanDraft.targetDuration || 90))
+  })
+  if (!result) return
+  batchPlanOpen.value = false
+  showSaved(`已规划 ${result.createdEpisodes} 集 · ${result.createdShots} 个镜头`)
 }
 
 async function createEpisode() {
@@ -434,6 +461,9 @@ async function moveShot(shotId: string, direction: -1 | 1) {
         <span class="storyboard-ratio">{{ storyboard.adaptation?.aspectRatio ?? '9:16' }}</span>
         <span>{{ episodes.length }} 集</span>
         <span>{{ storyboard.totalShots }} 镜头</span>
+        <button class="wk-btn storyboard-plan-trigger" type="button" data-primary="true" :disabled="storyboard.batchPlanning || !project.chapters.length" @click="openBatchPlan">
+          <AppIcon name="grid" :size="14" /> {{ storyboard.batchPlanning ? '规划中…' : '批量规划漫剧' }}
+        </button>
         <span class="storyboard-saved" aria-live="polite">{{ savedNotice }}</span>
       </div>
     </header>
@@ -446,7 +476,10 @@ async function moveShot(shotId: string, direction: -1 | 1) {
       <aside class="storyboard-outline" aria-label="漫剧集与场景">
         <div class="storyboard-pane-head">
           <div><span class="wk-label">脚本结构</span><strong>集与场景</strong></div>
-          <button class="icon-button" type="button" title="新建集" aria-label="新建集" :disabled="storyboard.saving" @click="openEpisodeCreate"><AppIcon name="plus" :size="15" /></button>
+          <div class="storyboard-pane-actions">
+            <button class="icon-button" type="button" title="批量规划漫剧" aria-label="批量规划漫剧" :disabled="storyboard.batchPlanning || !project.chapters.length" @click="openBatchPlan"><AppIcon name="grid" :size="15" /></button>
+            <button class="icon-button" type="button" title="新建集" aria-label="新建集" :disabled="storyboard.saving" @click="openEpisodeCreate"><AppIcon name="plus" :size="15" /></button>
+          </div>
         </div>
 
         <div class="storyboard-tree">
@@ -663,6 +696,26 @@ async function moveShot(shotId: string, direction: -1 | 1) {
         </div>
         <div class="storyboard-no-video"><span class="wk-label">当前阶段</span><strong>分镜与画面审阅</strong><p>已可上传并确认镜头画面；配音、字幕时间轴和视频合成尚未启用。</p></div>
       </aside>
+    </div>
+
+    <div v-if="batchPlanOpen" class="storyboard-dialog-backdrop" @click.self="batchPlanOpen = false">
+      <form class="storyboard-dialog storyboard-plan-dialog" role="dialog" aria-modal="true" aria-labelledby="storyboard-plan-title" @submit.prevent="runBatchPlan">
+        <header><div><span class="wk-label">小说 → 漫剧</span><h2 id="storyboard-plan-title">批量规划漫剧分镜</h2></div><button type="button" aria-label="关闭" @click="batchPlanOpen = false"><AppIcon name="close" :size="15" /></button></header>
+        <p class="dialog-intro">系统会按章节建立集、场和镜头草案。所有内容保持待审核，你可以逐集调整后再生成画面。</p>
+        <div class="storyboard-plan-fields">
+          <label>起始章节<input v-model.number="batchPlanDraft.startChapter" type="number" min="1" :max="project.chapters.at(-1)?.index ?? 1" /></label>
+          <label>结束章节<input v-model.number="batchPlanDraft.endChapter" type="number" min="1" :max="project.chapters.at(-1)?.index ?? 1" /></label>
+          <label>每集章节数<select v-model.number="batchPlanDraft.chaptersPerEpisode"><option :value="1">1 章 / 集（节奏紧）</option><option :value="2">2 章 / 集（标准）</option><option :value="3">3 章 / 集（压缩）</option></select></label>
+          <label>单集目标时长<input v-model.number="batchPlanDraft.targetDuration" type="number" min="30" max="1800" /> <small>秒</small></label>
+        </div>
+        <div class="storyboard-plan-preview">
+          <span class="wk-label">本次规划</span>
+          <strong>{{ Math.max(0, Math.ceil((Math.abs(batchPlanDraft.endChapter - batchPlanDraft.startChapter) + 1) / Math.max(1, batchPlanDraft.chaptersPerEpisode || 1))) }} 集左右</strong>
+          <p>每集默认 3 场、12 个镜头：开场目标、冲突升级、转折悬念。</p>
+        </div>
+        <p v-if="storyboard.batchPlanResult" class="dialog-hint">上次规划已完成：{{ storyboard.batchPlanResult.createdEpisodes }} 集，跳过 {{ storyboard.batchPlanResult.skippedChapters }} 个已归档章节。</p>
+        <footer><button class="wk-btn" type="button" @click="batchPlanOpen = false">取消</button><button class="wk-btn" data-primary="true" type="submit" :disabled="storyboard.batchPlanning || !project.chapters.length">{{ storyboard.batchPlanning ? '正在建立分镜…' : '建立草案' }}</button></footer>
+      </form>
     </div>
 
     <div v-if="episodeCreateOpen" class="storyboard-dialog-backdrop" @click.self="episodeCreateOpen = false">

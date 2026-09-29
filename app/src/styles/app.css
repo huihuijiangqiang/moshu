@@ -143,6 +143,7 @@ button { font: inherit; color: inherit; }
 .storyboard-head h1 { margin: 4px 0 3px; font-family: var(--font-prose); font-size: 24px; font-weight: 600; }
 .storyboard-head p { margin: 0; color: var(--ink-3); font-size: var(--fs-sm); }
 .storyboard-head-meta { display: flex; align-items: center; gap: 16px; color: var(--ink-3); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; }
+.storyboard-plan-trigger { display: inline-flex; align-items: center; gap: 6px; font-family: inherit; font-size: 10px; }
 .storyboard-ratio { padding: 4px 7px; border: 1px solid var(--primary-line); color: var(--primary); background: var(--primary-soft); font-weight: 700; }
 .storyboard-saved { min-width: 48px; color: var(--success); text-align: right; }
 .storyboard-error { min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 16px; color: var(--alert-ink); border-bottom: 1px solid var(--alert-line); background: var(--alert-soft); font-size: 11px; line-height: 1.55; }
@@ -153,6 +154,7 @@ button { font: inherit; color: inherit; }
 .storyboard-inspector { border-left: var(--hair) solid var(--line-strong); overflow-y: auto; }
 .storyboard-pane-head { min-height: 58px; display: flex; align-items: center; justify-content: space-between; gap: var(--u3); padding: 10px 14px; border-bottom: var(--hair) solid var(--line); }
 .storyboard-pane-head > div { display: grid; gap: 3px; }
+.storyboard-pane-actions { display: flex; align-items: center; gap: 3px; }
 .storyboard-pane-head strong { color: var(--ink); font-size: var(--fs-md); }
 .storyboard-count { color: var(--ink-4); font-family: var(--font-mono); font-size: 12px; }
 .storyboard-tree { min-height: 0; flex: 1; overflow-y: auto; }
@@ -178,6 +180,14 @@ button { font: inherit; color: inherit; }
 .scene-index { color: var(--ink-4); font-family: var(--font-mono); font-size: 10px; }
 .storyboard-add-scene { display: inline-flex; align-items: center; gap: 5px; margin: 3px 10px 4px 12px; padding: 6px 0; border: 0; color: var(--primary); background: transparent; font-size: 11px; cursor: pointer; }
 .storyboard-empty { margin: 0; padding: 24px 16px; color: var(--ink-3); font-size: var(--fs-sm); line-height: 1.7; }
+.storyboard-plan-dialog { max-width: 620px; }
+.storyboard-plan-dialog .dialog-intro { margin: -2px 0 2px; color: var(--ink-3); font-size: 12px; line-height: 1.7; }
+.storyboard-plan-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.storyboard-plan-fields label { display: grid; gap: 5px; color: var(--ink-3); font-size: 10px; font-weight: 700; }
+.storyboard-plan-fields small { color: var(--ink-4); font-weight: 400; }
+.storyboard-plan-preview { display: grid; gap: 5px; margin-top: 4px; padding: 12px; border-left: 3px solid var(--primary); background: var(--primary-soft); }
+.storyboard-plan-preview strong { color: var(--ink); font-size: 18px; font-weight: 600; }
+.storyboard-plan-preview p { margin: 0; color: var(--ink-3); font-size: 11px; line-height: 1.6; }
 .storyboard-outline-note { padding: 13px 14px; border-top: var(--hair) solid var(--line-strong); background: var(--panel-sunken); }
 .storyboard-outline-note p { margin: 6px 0 0; color: var(--ink-3); font-size: 11px; line-height: 1.65; }
 .storyboard-canvas { min-width: 0; min-height: 0; overflow-y: auto; background: var(--paper); }

@@ -11,6 +11,7 @@ import type {
   ImageGenerationPreview,
   ImageGenerationJob
 } from '@/types'
+import type { StoryboardPlanResult } from '@/types'
 
 interface AdaptationDto {
   id: string
@@ -71,6 +72,42 @@ interface VisualProfileDto {
   version: number
   locked: boolean
   notes: string
+}
+
+interface StoryboardPlanDto {
+  adaptation_id: string
+  requested_chapters: number
+  skipped_chapters: number
+  created_episodes: number
+  created_scenes: number
+  created_shots: number
+  episodes: Array<{
+    id: string
+    number: number
+    title: string
+    source_chapter_ids: string[]
+    scenes: number
+    shots: number
+  }>
+}
+
+function storyboardPlanFromDto(row: StoryboardPlanDto): StoryboardPlanResult {
+  return {
+    adaptationId: row.adaptation_id,
+    requestedChapters: row.requested_chapters,
+    skippedChapters: row.skipped_chapters,
+    createdEpisodes: row.created_episodes,
+    createdScenes: row.created_scenes,
+    createdShots: row.created_shots,
+    episodes: row.episodes.map((episode) => ({
+      id: episode.id,
+      number: episode.number,
+      title: episode.title,
+      sourceChapterIds: episode.source_chapter_ids,
+      scenes: episode.scenes,
+      shots: episode.shots
+    }))
+  }
 }
 
 interface ProductionAssetDto {
@@ -299,6 +336,19 @@ export const storyboardApi = {
       })
     })
     return episodeFromDto(row)
+  },
+
+  async planStoryboard(projectId: string, input: { sourceChapterIds?: string[]; chaptersPerEpisode: number; targetDuration: number }): Promise<StoryboardPlanResult> {
+    const adaptation = await this.getStoryboard(projectId)
+    const row = await request<StoryboardPlanDto>(`/adaptations/${adaptation.id}/storyboard-plan`, {
+      method: 'POST',
+      body: JSON.stringify({
+        source_chapter_ids: input.sourceChapterIds?.length ? input.sourceChapterIds : null,
+        chapters_per_episode: input.chaptersPerEpisode,
+        target_duration: input.targetDuration
+      })
+    })
+    return storyboardPlanFromDto(row)
   },
 
   async updateStoryboardEpisode(_projectId: string, episodeId: string, patch: Partial<StoryboardEpisode>): Promise<StoryboardEpisode> {
