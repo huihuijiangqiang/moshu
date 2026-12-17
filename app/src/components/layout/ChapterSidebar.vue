@@ -11,7 +11,7 @@ const route = useRoute()
 
 const navStyle = {
   display: 'flex', justifyContent: 'space-between', padding: '9px 16px',
-  fontSize: '13px', border: 0, color: 'var(--color-neutral-800)'
+  fontSize: '13px', border: 0, color: 'var(--ink-2)'
 } as const
 </script>
 
@@ -19,7 +19,7 @@ const navStyle = {
   <aside class="pane pane-left">
     <div class="row-between rule-b" :style="{ padding: '14px 16px' }">
       <span class="kicker">章节</span>
-      <button class="chip chip-ghost" type="button" :style="{ color: 'var(--color-accent)', fontSize: '16px', padding: '0 4px' }">+</button>
+      <button class="chip chip-ghost" type="button" :style="{ color: 'var(--primary)', fontSize: '16px', padding: '0 4px' }">+</button>
     </div>
 
     <div :style="{ padding: '12px 0' }">
@@ -36,7 +36,7 @@ const navStyle = {
           @click="store.openChapter(c.id)"
         >
           <span>{{ String(c.index).padStart(3, '0') }}　{{ c.title || '未命名' }}</span>
-          <span v-if="c.status === 'outlined'" :style="{ color: c.id === store.activeId ? '#fff' : 'var(--color-accent-700)', fontSize: '11px', fontWeight: 700 }">
+          <span v-if="c.status === 'outlined'" :style="{ color: c.id === store.activeId ? '#fff' : 'var(--primary-hover)', fontSize: '11px', fontWeight: 700 }">
             有章纲
           </span>
           <span v-else :style="{ opacity: 0.65 }">{{ (c.words / 1000).toFixed(1) }}k</span>

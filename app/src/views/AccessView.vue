@@ -311,7 +311,7 @@ onMounted(() => {
 .access-header h1 { margin: 6px 0 4px; font-size: 24px; letter-spacing: 0; }
 .access-header p { margin: 0; color: var(--ink-3); }
 .access-tabs { display: flex; gap: 18px; border-bottom: var(--hair) solid var(--line-strong); }
-.access-tabs button { min-height: 40px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ink-3); font: 700 var(--fs-sm)/1 var(--font-body); cursor: pointer; }
+.access-tabs button { min-height: 40px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ink-3); font: 700 var(--fs-sm)/1 var(--font-ui); cursor: pointer; }
 .access-tabs button[aria-selected="true"] { border-bottom-color: var(--ink); color: var(--ink); }
 .access-message, .access-error { margin: 16px 0 0; padding: 9px 12px; border-left: 3px solid var(--accent); background: var(--paper); }
 .access-error { border-left-color: var(--alert-ink); color: var(--alert-ink); }

@@ -319,8 +319,8 @@ function cellStyle(c: Chapter) {
     padding: '14px 12px',
     minHeight: '92px',
     cursor: 'pointer',
-    background: c.status === 'done' ? 'var(--color-neutral-200)' : 'var(--color-neutral-100)',
-    boxShadow: active ? 'inset 0 0 0 2px var(--color-accent)' : 'none'
+    background: c.status === 'done' ? 'var(--panel-sunken)' : 'var(--panel)',
+    boxShadow: active ? 'inset 0 0 0 2px var(--primary)' : 'none'
   }
 }
 
@@ -777,7 +777,7 @@ async function removeTrashItem(kind: 'volumes' | 'chapters', id: string, title: 
     </section>
 
     <div class="app-body outline-workspace">
-      <main v-if="outlineMode === 'chapters'" class="pane" :style="{ padding: '24px', background: 'var(--color-neutral-100)' }">
+      <main v-if="outlineMode === 'chapters'" class="pane" :style="{ padding: '24px', background: 'var(--panel)' }">
         <div class="kicker" :style="{ marginBottom: '16px' }">
           第{{ currentVolume?.volume.index }}卷 · {{ currentVolume?.volume.title }} · {{ currentVolume?.chapters.length }} 章
         </div>
@@ -799,13 +799,13 @@ async function removeTrashItem(kind: 'volumes' | 'chapters', id: string, title: 
             @drop="onChapterDrop($event, c)"
             @dragend="clearDragState"
           >
-            <div :style="{ fontWeight: 700, color: c.status === 'drafting' ? 'var(--color-accent)' : 'inherit' }">
+            <div :style="{ fontWeight: 700, color: c.status === 'drafting' ? 'var(--primary)' : 'inherit' }">
               {{ String(c.index).padStart(3, '0') }}
             </div>
-            <div :style="{ marginTop: '6px', lineHeight: 1.5, color: c.title ? 'inherit' : 'var(--color-neutral-600)' }">
+            <div :style="{ marginTop: '6px', lineHeight: 1.5, color: c.title ? 'inherit' : 'var(--ink-4)' }">
               {{ c.title || '未命名' }}
             </div>
-            <div v-if="c.status === 'outlined'" :style="{ marginTop: '8px', fontSize: '11px', fontWeight: 700, color: 'var(--color-accent-700)' }">
+            <div v-if="c.status === 'outlined'" :style="{ marginTop: '8px', fontSize: '11px', fontWeight: 700, color: 'var(--primary-hover)' }">
               章纲 {{ c.outline.length }} 点
             </div>
             <div v-else class="muted" :style="{ marginTop: '8px', fontSize: '11px' }">
@@ -854,8 +854,8 @@ async function removeTrashItem(kind: 'volumes' | 'chapters', id: string, title: 
           <div class="kicker" :style="{ marginBottom: '14px' }">卷节奏检查</div>
           <div class="grid-rule" :style="{ gridTemplateColumns: 'repeat(3, 1fr)' }">
             <div v-for="p in pacing" :key="p.title" :style="{ padding: '16px 14px', fontSize: '13px' }">
-              <div :style="{ fontWeight: 700, marginBottom: '6px', color: p.warn ? 'var(--color-accent-700)' : 'inherit' }">{{ p.title }}</div>
-              <div :style="{ color: 'var(--color-neutral-800)', lineHeight: 1.6 }">{{ p.body }}</div>
+              <div :style="{ fontWeight: 700, marginBottom: '6px', color: p.warn ? 'var(--primary-hover)' : 'inherit' }">{{ p.title }}</div>
+              <div :style="{ color: 'var(--ink-2)', lineHeight: 1.6 }">{{ p.body }}</div>
             </div>
           </div>
         </div>

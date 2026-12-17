@@ -27,11 +27,11 @@ const saveLabel = computed(() => {
 <template>
   <header class="row-between rule-b" :style="{ height: 'var(--app-header-h)', padding: '0 18px', flex: 'none' }">
     <div class="row" :style="{ gap: '22px' }">
-      <RouterLink to="/workspace" class="app-header-brand" :style="{ fontWeight: 700, fontSize: '15px', letterSpacing: '0.06em', border: 0, color: 'var(--color-text)' }">
+      <RouterLink to="/workspace" class="app-header-brand" :style="{ fontWeight: 700, fontSize: '15px', letterSpacing: '0.06em', border: 0, color: 'var(--ink)' }">
         <img src="/brand/moshu-icon.svg" alt="" />
         <span>墨枢</span>
       </RouterLink>
-      <span :style="{ width: '2px', height: '20px', background: 'var(--color-divider)' }" />
+      <span :style="{ width: '2px', height: '20px', background: 'var(--line-strong)' }" />
       <span :style="{ fontWeight: 700, fontSize: '13px' }">{{ store.project?.title ?? '加载中' }}</span>
       <span v-if="subtitle" class="muted" :style="{ fontSize: '13px' }">{{ subtitle }}</span>
     </div>
@@ -40,13 +40,13 @@ const saveLabel = computed(() => {
       <span class="muted">
         今日 {{ store.project?.dailyWords.toLocaleString() }} / {{ store.project?.dailyGoal.toLocaleString() }} 字
       </span>
-      <span :style="{ width: '90px', height: '6px', background: 'var(--color-neutral-300)' }">
-        <span :style="{ display: 'block', width: pct + '%', height: '100%', background: 'var(--color-accent)' }" />
+      <span :style="{ width: '90px', height: '6px', background: 'var(--line)' }">
+        <span :style="{ display: 'block', width: pct + '%', height: '100%', background: 'var(--primary)' }" />
       </span>
       <template v-if="saveLabel">
-        <span :style="{ width: '2px', height: '20px', background: 'var(--color-divider)' }" />
+        <span :style="{ width: '2px', height: '20px', background: 'var(--line-strong)' }" />
         <span :class="saveState === 'offline' ? '' : 'muted'"
-              :style="saveState === 'offline' ? { color: 'var(--color-accent-700)', fontWeight: 700 } : {}">
+              :style="saveState === 'offline' ? { color: 'var(--primary-hover)', fontWeight: 700 } : {}">
           {{ saveLabel }}
         </span>
       </template>

@@ -53,10 +53,10 @@ const styleName = computed(() => {
         type="button"
         :style="{
           flex: 1, border: 0, cursor: 'pointer', fontSize: '13px',
-          borderRight: t !== 'notes' ? '2px solid var(--color-divider)' : '0',
-          background: tab === t ? 'var(--color-neutral-100)' : 'transparent',
+          borderRight: t !== 'notes' ? '2px solid var(--line-strong)' : '0',
+          background: tab === t ? 'var(--panel)' : 'transparent',
           fontWeight: tab === t ? 700 : 400,
-          color: tab === t ? 'var(--color-text)' : 'var(--color-neutral-700)'
+          color: tab === t ? 'var(--ink)' : 'var(--ink-3)'
         }"
         @click="tab = t"
       >{{ t === 'ai' ? 'AI' : t === 'refs' ? '引用' : '笔记' }}</button>
@@ -82,13 +82,13 @@ const styleName = computed(() => {
           </div>
           <div class="row-between rule-t" :style="{ paddingTop: '9px', fontWeight: 700 }">
             <span>风格档 · {{ styleName }}</span>
-            <span :style="{ color: 'var(--color-accent-700)' }">{{ store.project?.styleProfile ? '已启用' : '未启用' }}</span>
+            <span :style="{ color: 'var(--primary-hover)' }">{{ store.project?.styleProfile ? '已启用' : '未启用' }}</span>
           </div>
         </div>
       </section>
 
       <section class="rule-b" :style="{ padding: '18px 16px' }">
-        <div class="kicker" :style="{ marginBottom: '14px', color: 'var(--color-accent)' }">
+        <div class="kicker" :style="{ marginBottom: '14px', color: 'var(--primary)' }">
           守卫提醒 · {{ guard.open.length }}
         </div>
         <div :style="{ display: 'grid', gap: '12px', fontSize: '13px' }">
@@ -96,12 +96,12 @@ const styleName = computed(() => {
             v-for="i in guard.topThree"
             :key="i.id"
             :style="{
-              borderLeft: '2px solid ' + (i.severity === 'high' ? 'var(--color-accent)' : 'var(--color-neutral-500)'),
+              borderLeft: '2px solid ' + (i.severity === 'high' ? 'var(--primary)' : 'var(--ink-4)'),
               paddingLeft: '12px', lineHeight: 1.6
             }"
           >
             <strong>{{ i.category }}</strong><br>
-            <span :style="{ color: 'var(--color-neutral-800)' }">{{ i.title }}</span>
+            <span :style="{ color: 'var(--ink-2)' }">{{ i.title }}</span>
           </div>
           <p v-if="!guard.open.length" class="muted" :style="{ margin: 0 }">暂无提醒。</p>
         </div>

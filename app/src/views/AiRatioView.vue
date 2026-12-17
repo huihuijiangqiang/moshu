@@ -292,7 +292,7 @@ async function rejectNaturalization(finding: NaturalizationFinding) {
 </template>
 
 <style scoped>
-.provenance-page { height: 100%; overflow: auto; background: var(--color-bg); color: var(--ink); }
+.provenance-page { height: 100%; overflow: auto; background: var(--canvas); color: var(--ink); }
 .report-head { min-height: 126px; padding: 28px 34px 24px; border-bottom: 1px solid var(--line); display: flex; align-items: end; justify-content: space-between; gap: 24px; }
 .report-head h1 { margin: 6px 0 0; font-family: var(--font-prose); font-size: 28px; font-weight: 700; letter-spacing: 0; }
 .report-total { text-align: right; display: grid; gap: 2px; }
@@ -307,7 +307,7 @@ async function rejectNaturalization(finding: NaturalizationFinding) {
 .source-ai, .bar-ai { background: var(--accent); }
 .source-edited, .bar-edited { background: var(--ink-3); }
 .source-human, .bar-human { background: var(--line-strong); }
-.source-bar { display: flex; height: 5px; background: var(--color-neutral-200); }
+.source-bar { display: flex; height: 5px; background: var(--panel-sunken); }
 .source-bar span { min-width: 0; }
 .risk-proof { padding: 32px 34px 8px; max-width: 1120px; }
 .proof-heading { display: flex; align-items: end; justify-content: space-between; gap: 20px; padding-bottom: 13px; border-bottom: 2px solid var(--ink); }

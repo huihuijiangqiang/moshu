@@ -214,7 +214,7 @@ onMounted(async () => {
   display: grid;
   place-items: center;
   padding: 40px;
-  background: var(--color-bg);
+  background: var(--canvas);
 }
 
 .auth-frame {
@@ -222,9 +222,9 @@ onMounted(async () => {
   min-height: 520px;
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(340px, .85fr);
-  border: 1px solid var(--color-divider);
-  background: var(--color-neutral-100);
-  box-shadow: 16px 18px 0 color-mix(in srgb, var(--color-divider) 38%, transparent);
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  box-shadow: 16px 18px 0 color-mix(in srgb, var(--line-strong) 38%, transparent);
 }
 
 .auth-intro {
@@ -232,40 +232,40 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  border-right: 1px solid var(--color-divider);
-  background-image: linear-gradient(var(--color-divider) 1px, transparent 1px);
+  border-right: 1px solid var(--line-strong);
+  background-image: linear-gradient(var(--line-strong) 1px, transparent 1px);
   background-size: 100% 34px;
 }
 
 .auth-brand { display: inline-flex; align-items: center; gap: 9px; font-size: 19px; font-weight: 800; letter-spacing: 0; }
 .auth-brand img { width: 32px; height: 32px; display: block; border-radius: 8px; }
-.auth-folio { margin: 70px 0 16px; font-size: 11px; font-family: var(--font-mono); color: var(--color-neutral-800); }
+.auth-folio { margin: 70px 0 16px; font-size: 11px; font-family: var(--font-mono); color: var(--ink-2); }
 .auth-intro h1 { margin: 0; max-width: 12ch; font-size: 38px; line-height: 1.34; letter-spacing: 0; }
-.auth-note { margin: 0; font-size: 14px; color: var(--color-neutral-800); }
+.auth-note { margin: 0; font-size: 14px; color: var(--ink-2); }
 
 .auth-form { padding: 54px 42px; display: flex; flex-direction: column; justify-content: center; }
-.auth-mode { display: grid; grid-template-columns: 1fr 1fr; margin-bottom: 34px; border-bottom: 1px solid var(--color-divider); }
-.auth-mode button { border: 0; border-bottom: 3px solid transparent; padding: 11px 4px; background: transparent; color: var(--color-neutral-800); cursor: pointer; }
-.auth-mode button[aria-selected="true"] { border-bottom-color: var(--color-accent); color: var(--color-text); font-weight: 800; }
+.auth-mode { display: grid; grid-template-columns: 1fr 1fr; margin-bottom: 34px; border-bottom: 1px solid var(--line-strong); }
+.auth-mode button { border: 0; border-bottom: 3px solid transparent; padding: 11px 4px; background: transparent; color: var(--ink-2); cursor: pointer; }
+.auth-mode button[aria-selected="true"] { border-bottom-color: var(--primary); color: var(--ink); font-weight: 800; }
 .auth-heading { display: flex; flex-direction: column; gap: 7px; margin-bottom: 26px; }
 .auth-heading span { font-size: 22px; font-weight: 800; }
-.auth-heading small { color: var(--color-neutral-800); }
+.auth-heading small { color: var(--ink-2); }
 .auth-form label { display: grid; gap: 8px; margin-bottom: 18px; font-size: 12px; font-weight: 700; }
-.auth-form input { height: 44px; min-width: 0; border: 1px solid var(--color-divider); padding: 0 13px; background: var(--color-bg); color: var(--color-text); font: inherit; }
-.auth-form input:focus-visible, .auth-mode button:focus-visible, .auth-submit:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.auth-form input { height: 44px; min-width: 0; border: 1px solid var(--line-strong); padding: 0 13px; background: var(--canvas); color: var(--ink); font: inherit; }
+.auth-form input:focus-visible, .auth-mode button:focus-visible, .auth-submit:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .auth-captcha { display: grid; gap: 7px; margin: 2px 0 18px; min-height: 66px; }
-.auth-captcha small { color: var(--color-neutral-800); font-size: 11px; font-weight: 400; }
-.auth-error { margin: 0 0 14px; padding: 10px 12px; border-left: 3px solid var(--alert); background: color-mix(in srgb, var(--alert) 8%, transparent); color: var(--color-text); }
-.auth-success { margin: 0 0 14px; padding: 10px 12px; border-left: 3px solid var(--color-accent); background: color-mix(in srgb, var(--color-accent) 8%, transparent); color: var(--color-text); line-height: 1.5; }
-.auth-submit { height: 44px; border: 0; background: var(--color-accent); color: #fff; font-weight: 800; cursor: pointer; }
+.auth-captcha small { color: var(--ink-2); font-size: 11px; font-weight: 400; }
+.auth-error { margin: 0 0 14px; padding: 10px 12px; border-left: 3px solid var(--alert); background: color-mix(in srgb, var(--alert) 8%, transparent); color: var(--ink); }
+.auth-success { margin: 0 0 14px; padding: 10px 12px; border-left: 3px solid var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent); color: var(--ink); line-height: 1.5; }
+.auth-submit { height: 44px; border: 0; background: var(--primary); color: #fff; font-weight: 800; cursor: pointer; }
 .auth-submit:disabled { cursor: not-allowed; opacity: .45; }
-.auth-link { margin: -4px 0 0; border: 0; background: transparent; color: var(--color-neutral-800); font-size: 12px; cursor: pointer; text-align: center; }
-.auth-link:hover { color: var(--color-accent); }
+.auth-link { margin: -4px 0 0; border: 0; background: transparent; color: var(--ink-2); font-size: 12px; cursor: pointer; text-align: center; }
+.auth-link:hover { color: var(--primary); }
 
 @media (max-width: 760px) {
   .auth-page { padding: 18px; place-items: start center; }
-  .auth-frame { grid-template-columns: 1fr; min-height: 0; box-shadow: 8px 10px 0 color-mix(in srgb, var(--color-divider) 38%, transparent); }
-  .auth-intro { min-height: 250px; padding: 30px 28px; border-right: 0; border-bottom: 1px solid var(--color-divider); }
+  .auth-frame { grid-template-columns: 1fr; min-height: 0; box-shadow: 8px 10px 0 color-mix(in srgb, var(--line-strong) 38%, transparent); }
+  .auth-intro { min-height: 250px; padding: 30px 28px; border-right: 0; border-bottom: 1px solid var(--line-strong); }
   .auth-folio { margin-top: 34px; }
   .auth-intro h1 { font-size: 28px; }
   .auth-form { padding: 32px 28px 38px; }

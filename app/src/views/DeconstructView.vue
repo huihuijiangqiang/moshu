@@ -154,12 +154,12 @@ function formatRatio(value: number) {
 <style scoped>
 .deconstruct-page { height: 100%; overflow: auto; background: var(--panel); color: var(--ink); }
 .deconstruct-head { display: flex; align-items: end; justify-content: space-between; gap: var(--u6); padding: 34px 40px 26px; border-bottom: var(--hair) solid var(--line-strong); }
-.deconstruct-head h1 { margin: 5px 0 8px; font: 700 30px/1.1 var(--font-heading); letter-spacing: 0; }
+.deconstruct-head h1 { margin: 5px 0 8px; font: 700 30px/1.1 var(--font-ui); letter-spacing: 0; }
 .deconstruct-head p, .deconstruct-help { margin: 0; color: var(--ink-3); line-height: 1.7; }
 .deconstruct-notice { display: flex; gap: var(--u3); margin: 24px 40px 0; padding: 15px 17px; border-left: 3px solid var(--primary); background: var(--primary-soft); }
 .deconstruct-notice strong { display: block; margin-bottom: 4px; }.deconstruct-notice p { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.65; }
 .deconstruct-body { padding: 34px 40px 60px; }.deconstruct-upload { max-width: 680px; padding: 22px 0 30px; border-bottom: var(--hair) solid var(--line-strong); }
-.section-heading span { color: var(--ink-4); font: 700 10px/1 var(--font-mono); letter-spacing: .12em; }.section-heading h2 { margin: 7px 0 16px; font: 700 19px/1.25 var(--font-heading); }
+.section-heading span { color: var(--ink-4); font: 700 10px/1 var(--font-mono); letter-spacing: .12em; }.section-heading h2 { margin: 7px 0 16px; font: 700 19px/1.25 var(--font-ui); }
 .deconstruct-file-button { width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--u3); margin: 22px 0 16px; padding: 18px 20px; border: 1px dashed var(--line-strong); background: var(--paper); color: var(--ink); text-align: left; font: inherit; cursor: pointer; }
 .deconstruct-file-button:hover { border-color: var(--primary); }.deconstruct-file-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }.deconstruct-file-button small { color: var(--ink-3); }
 .deconstruct-error { margin: 0 0 15px; color: var(--alert-ink); font-size: var(--fs-sm); }.deconstruct-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: var(--hair) solid var(--line-strong); border-bottom: var(--hair) solid var(--line-strong); }
