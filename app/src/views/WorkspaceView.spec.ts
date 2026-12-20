@@ -109,6 +109,43 @@ describe('mobile writing workspace', () => {
     wrapper.unmount()
   })
 
+  it('pages an oversized chapter without loading it into the editor', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/projects/:projectId/write', component: WorkspaceView }]
+    })
+    await router.push('/projects/p1/write')
+    await router.isReady()
+    const store = useProjectStore()
+    await Promise.all([store.load('p1'), useCodexStore().load('p1')])
+    const large = store.chapters.find((chapter) => chapter.id === 'ch87')
+    const normal = store.chapters.find((chapter) => chapter.id === 'ch88')
+    if (!large || !normal) throw new Error('test chapters not found')
+    large.content = Array.from({ length: 200 }, (_, index) =>
+      `<p data-paragraph-id="large-${index + 1}">段落${index + 1}${'叙述'.repeat(350)}</p>`
+    ).join('')
+    expect(new DOMParser().parseFromString(large.content, 'text/html').body.children.length).toBe(200)
+    normal.content = '<p>普通章节正文</p>'
+    store.activeId = large.id
+    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
+
+    const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
+    await vi.waitFor(() => expect(wrapper.findAll('.large-reader-body p')).toHaveLength(80))
+    expect(wrapper.get('.large-reader-body p').text()).toContain('段落1')
+    expect(wrapper.get('.ProseMirror').text()).toBe('')
+
+    await wrapper.get('button[aria-label="下一页"]').trigger('click')
+    expect(wrapper.get('.large-reader-body p').text()).toContain('段落81')
+    store.activeId = normal.id
+    await vi.waitFor(() => expect(wrapper.find('.large-reader').exists()).toBe(false))
+    expect(wrapper.get('.ProseMirror').text()).toContain('普通章节正文')
+    wrapper.unmount()
+  })
+
   it('starts the first chapter candidate once after the wizard redirects', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 })
     const pinia = createPinia()

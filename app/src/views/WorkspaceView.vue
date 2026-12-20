@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { EditorContent } from '@tiptap/vue-3'
 import ChapterPanel from '@/components/layout/ChapterPanel.vue'
@@ -28,7 +28,18 @@ const shell = useShellStore()
 const route = useRoute()
 const router = useRouter()
 const { toProject } = useProjectNavigation()
-const html = ref(store.active?.content ?? '')
+const LARGE_CHAPTER_HTML_LIMIT = 120_000
+const READER_PAGE_SIZE = 80
+const initialContent = store.active?.content ?? ''
+const html = ref(initialContent)
+const largeChapter = ref(initialContent.length > LARGE_CHAPTER_HTML_LIMIT)
+const readerParagraphs = shallowRef<{ id: string; text: string }[]>([])
+const readerPage = ref(1)
+const readerPageCount = computed(() => Math.max(1, Math.ceil(readerParagraphs.value.length / READER_PAGE_SIZE)))
+const visibleReaderParagraphs = computed(() => readerParagraphs.value.slice(
+  (readerPage.value - 1) * READER_PAGE_SIZE,
+  readerPage.value * READER_PAGE_SIZE
+))
 const chapterId = computed(() => store.activeId)
 const generating = ref(false)
 const generationError = ref('')
@@ -61,11 +72,18 @@ let locateParagraphId: string | null = null
 let suppressRouteCleanupWatch = false
 let editorChapterId: string | null = null
 
-const editor = useNovelEditor(html.value, (next, chars) => {
-  if (!editorChapterId || editorChapterId !== store.activeId) return
+const editor = useNovelEditor(largeChapter.value ? '' : html.value, (next, chars) => {
+  if (largeChapter.value || !editorChapterId || editorChapterId !== store.activeId) return
   html.value = next
   store.setWords(editorChapterId, chars)
   store.setContent(editorChapterId, next)
+})
+
+watch(editor, (current) => {
+  if (current && !current.isDestroyed && largeChapter.value && !readerParagraphs.value.length) {
+    const content = store.active?.content
+    if (content) replaceEditorContent(content)
+  }
 })
 
 const {
@@ -154,11 +172,12 @@ watch(
     if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
     const currentEditor = editor.value
     if (!currentEditor || currentEditor.isDestroyed) return
-    currentEditor.commands.setContent(content, { emitUpdate: false })
-    html.value = content
+    replaceEditorContent(content)
     syncReviewAnchor()
     await nextTick()
     if (locateParagraphId) {
+      if (largeChapter.value) showReaderParagraph(locateParagraphId)
+      await nextTick()
       const target = document.querySelector(`[data-paragraph-id="${CSS.escape(locateParagraphId)}"]`)
       target?.scrollIntoView({ block: 'center', behavior: 'smooth' })
       locateParagraphId = null
@@ -166,6 +185,10 @@ watch(
 
     let rewriteSelection = false
     if (sentenceTarget) {
+      if (largeChapter.value) {
+        showReaderParagraph(sentenceTarget.paragraphId)
+        await nextTick()
+      }
       const selection = findParagraphTextSelection(
         currentEditor.state.doc,
         sentenceTarget.paragraphId,
@@ -173,7 +196,7 @@ watch(
         sentenceTarget.end
       )
       highlightSentenceParagraph(sentenceTarget.paragraphId)
-      if (selection) {
+      if (selection && !largeChapter.value) {
         currentEditor.commands.setTextSelection(selection)
         currentEditor.commands.focus()
         rewriteSelection = sentenceTarget.rewrite
@@ -228,7 +251,7 @@ watch(crumb, (v) => shell.setCrumb(v), { immediate: true })
 function syncViewport() {
   const compact = window.innerWidth <= 840
   mobileReadOnly.value = window.innerWidth <= 700
-  editor.value?.setEditable(!mobileReadOnly.value)
+  editor.value?.setEditable(!mobileReadOnly.value && !largeChapter.value)
   if (compact) {
     shell.leftOpen = false
     shell.rightOpen = false
@@ -300,10 +323,7 @@ async function handleChapterReplaced(event: Event) {
     chapterActionError.value = '自然化候选已更新云端正文；本地未保存修改仍在，请处理版本冲突。'
     return
   }
-  const currentEditor = editor.value
-  if (!currentEditor || currentEditor.isDestroyed) return
-  currentEditor.commands.setContent(serverContent, { emitUpdate: false })
-  html.value = serverContent
+  replaceEditorContent(serverContent)
   markClean(id, serverContent)
   syncReviewAnchor()
   chapterActionError.value = '正文已同步自然化修改，版本已更新。'
@@ -431,10 +451,52 @@ function replaceEditorContent(content: string, rev?: number) {
   const id = store.activeId
   const currentEditor = editor.value
   if (!id || !currentEditor || currentEditor.isDestroyed) return
-  currentEditor.commands.setContent(content, { emitUpdate: false })
+  if (content.length > LARGE_CHAPTER_HTML_LIMIT) {
+    const body = new DOMParser().parseFromString(content, 'text/html').body
+    readerParagraphs.value = Array.from(body.children).flatMap((node) => {
+      const text = node.textContent?.trim() ?? ''
+      if (!text) return []
+      const id = node.getAttribute('data-paragraph-id') ?? ''
+      return text.length <= 8000
+        ? [{ id, text }]
+        : Array.from({ length: Math.ceil(text.length / 8000) }, (_, index) => ({
+            id: index === 0 ? id : '', text: text.slice(index * 8000, (index + 1) * 8000)
+          }))
+    })
+    if (!readerParagraphs.value.length && body.textContent?.trim()) {
+      readerParagraphs.value = [{ id: '', text: body.textContent.trim() }]
+    }
+    readerPage.value = 1
+    largeChapter.value = true
+    currentEditor.commands.setContent('', { emitUpdate: false })
+    currentEditor.setEditable(false)
+  } else {
+    readerParagraphs.value = []
+    readerPage.value = 1
+    largeChapter.value = false
+    currentEditor.setEditable(!mobileReadOnly.value)
+    currentEditor.commands.setContent(content, { emitUpdate: false })
+  }
   editorChapterId = id
   html.value = content
   store.setContent(id, content, rev)
+}
+
+function setReaderPage(page: number) {
+  readerPage.value = Math.max(1, Math.min(readerPageCount.value, Number.isFinite(page) ? Math.floor(page) : 1))
+  const pane = document.querySelector<HTMLElement>('.wk-pane-paper')
+  if (pane) pane.scrollTop = 0
+}
+
+function jumpToReaderPage(event: Event) {
+  setReaderPage(Number((event.target as HTMLInputElement).value))
+}
+
+function showReaderParagraph(paragraphId: string) {
+  const index = readerParagraphs.value.findIndex((paragraph) => paragraph.id === paragraphId)
+  if (index < 0) return false
+  setReaderPage(Math.floor(index / READER_PAGE_SIZE) + 1)
+  return true
 }
 
 function recoverDraft() {
@@ -644,6 +706,7 @@ async function decideReview(round: ReviewRound, decision: 'approved' | 'changes_
 
 async function locateReviewComment(comment: ReviewComment) {
   paneTab.value = 'body'
+  if (largeChapter.value) showReaderParagraph(comment.paragraphId)
   await nextTick()
   const target = document.querySelector<HTMLElement>(
     `.wk-pane-paper [data-paragraph-id="${CSS.escape(comment.paragraphId)}"]`
@@ -662,7 +725,14 @@ function attachDraftIdentity(meta: { draftId?: string }) {
   if (meta.draftId) editor.value?.commands.setDraftCandidateId(meta.draftId)
 }
 
+function editorActionBlocked() {
+  if (!largeChapter.value) return false
+  generationError.value = '本章已切换分页阅读，不能直接编辑或插入候选。请先将正文拆成常规章节。'
+  return true
+}
+
 async function insertGenerationDraft(draft: GenerationDraftDetail) {
+  if (editorActionBlocked()) return
   if (!editor.value || draft.chapterId !== store.activeId || !draft.content) return
   paneTab.value = 'body'
   editor.value.chain().focus().insertPersistedDraft({ id: draft.id, runId: draft.runId, content: draft.content }).run()
@@ -679,6 +749,7 @@ async function rejectGenerationDraft(id: string) {
 }
 
 function continueGenerationDraft(draft: GenerationDraftDetail) {
+  if (editorActionBlocked()) return
   if (!editor.value || draft.chapterId !== store.activeId || !draft.content || generating.value || mobileReadOnly.value) return
   generationError.value = ''
   generationErrorCode.value = ''
@@ -732,6 +803,7 @@ async function handleDraftAction(event: Event) {
     return
   }
   if (detail.action !== 'accept') return
+  if (editorActionBlocked()) return
   try {
     const accepted = await generationDraftApi.accept(detail.draftId)
     // The editor can still contain the original streamed candidate when the
@@ -751,6 +823,7 @@ async function handleDraftAction(event: Event) {
 }
 
 function generate(options: GenerationControls) {
+  if (editorActionBlocked()) return
   if (!editor.value || generating.value || mobileReadOnly.value) return
   if (!store.activeId) return
   lastGenerationOptions.value = { ...options }
@@ -831,6 +904,7 @@ function downgradeGeneration() {
 }
 
 function runInline(action: string) {
+  if (editorActionBlocked()) return
   if (!editor.value || !store.activeId || generating.value || mobileReadOnly.value) return
   const { from, to } = editor.value.state.selection
   const selectedText = editor.value.state.doc.textBetween(from, to, '\n')
@@ -1045,10 +1119,27 @@ function openActiveSceneGuard() {
         <button v-if="!mobileReadOnly" class="wk-btn wk-btn-xs" type="button" @click="retrySave">重试保存</button>
       </div>
 
+      <section v-if="largeChapter && paneTab === 'body'" class="large-reader" aria-label="超长章节分页阅读">
+        <div class="large-reader-nav">
+          <div class="large-reader-status">
+            <strong>分页阅读</strong>
+            <span>本章篇幅较长，直接编辑已暂停；云端正文未更改。</span>
+          </div>
+          <div class="large-reader-pages">
+            <button type="button" title="上一页" aria-label="上一页" :disabled="readerPage <= 1" @click="setReaderPage(readerPage - 1)"><AppIcon name="collapse" :size="15" /></button>
+            <label>第 <input type="number" aria-label="跳转页码" min="1" :max="readerPageCount" :value="readerPage" @change="jumpToReaderPage"> / {{ readerPageCount }} 页</label>
+            <button type="button" title="下一页" aria-label="下一页" :disabled="readerPage >= readerPageCount" @click="setReaderPage(readerPage + 1)"><AppIcon name="chevron" :size="15" /></button>
+          </div>
+        </div>
+        <article class="large-reader-body">
+          <p v-for="(paragraph, index) in visibleReaderParagraphs" :key="`${readerPage}-${index}`" :data-paragraph-id="paragraph.id || undefined">{{ paragraph.text }}</p>
+        </article>
+      </section>
+
       <!-- v-show 而非 v-if：编辑器不能因为切标签被卸载 -->
-      <div v-show="paneTab === 'body'" class="prose">
+      <div v-show="paneTab === 'body' && !largeChapter" class="prose">
         <EditorContent :editor="editor" />
-        <AiFloatingBar v-if="!mobileReadOnly" @run="runInline" />
+        <AiFloatingBar v-if="!mobileReadOnly && !largeChapter" @run="runInline" />
       </div>
 
       <div v-if="paneTab === 'outline'" class="prose" :style="{ paddingTop: 'var(--u6)' }">
@@ -1140,6 +1231,22 @@ function openActiveSceneGuard() {
 </template>
 
 <style scoped>
+.large-reader { min-height: 100%; }
+.large-reader-nav { position: sticky; top: var(--row-h-md); z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: var(--u3); min-height: 50px; padding: 8px var(--u4); border-bottom: var(--hair) solid var(--line); background: var(--panel); }
+.large-reader-status { display: flex; align-items: baseline; gap: var(--u3); min-width: 0; font-size: var(--fs-xs); color: var(--ink-3); }
+.large-reader-status strong { flex: none; color: var(--ink); font-size: var(--fs-sm); }
+.large-reader-pages { display: flex; align-items: center; gap: 6px; flex: none; font: 500 var(--fs-xs)/1.2 var(--font-mono); color: var(--ink-2); }
+.large-reader-pages button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: var(--hair) solid var(--line); border-radius: 3px; color: var(--ink-2); background: var(--paper); cursor: pointer; }
+.large-reader-pages button:disabled { opacity: .35; cursor: default; }
+.large-reader-pages button:focus-visible, .large-reader-pages input:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.large-reader-pages input { width: 48px; height: 28px; padding: 0 3px; border: var(--hair) solid var(--line); border-radius: 3px; color: var(--ink); background: var(--paper); font: inherit; text-align: center; }
+.large-reader-body { max-width: var(--prose-w); margin: 0 auto; padding: 40px var(--u6) 140px; color: var(--ink); font: 17.5px/2.14 var(--font-prose); overflow-wrap: anywhere; }
+.large-reader-body p { margin: 0 0 1.05em; white-space: pre-wrap; }
+@media (max-width: 700px) {
+  .large-reader-nav { flex-wrap: wrap; padding: 8px var(--u3); }
+  .large-reader-status { flex-wrap: wrap; gap: 2px 8px; }
+  .large-reader-body { padding: 28px var(--u4) 90px; }
+}
 .paper-history-button {
   display: grid;
   place-items: center;
