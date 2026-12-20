@@ -6,6 +6,7 @@ from db.models_long_generation import GenerationSegment
 from services.long_generation_executor import (
     SegmentBusyError,
     SegmentCheckpointConflictError,
+    SegmentExecutionError,
     SegmentLeaseLostError,
     SegmentMergeBlockedError,
     accept_ready_segment,
@@ -16,6 +17,7 @@ from services.long_generation_executor import (
     heartbeat_segment,
     merge_new_segment_outputs,
     merge_segment_outputs,
+    reset_failed_segment,
     validate_claimed_segment,
 )
 
@@ -211,6 +213,39 @@ async def test_validation_persists_evidence_and_allows_retry(async_db_session, e
     # columns and current timestamptz columns in PostgreSQL.
     assert row.completed_at.tzinfo is None
     assert row.context_manifest["lastValidation"]["status"] == "ready"
+
+
+async def test_reset_failed_checkpoint_fences_and_preserves_plan(async_db_session, executor_scope):
+    row = await _segment(async_db_session, status="failed", content="这段超出字数上限。" * 100)
+    row.generated_words = 1000
+    row.error_code = "validation_failed"
+    row.context_manifest = {"qualityPolicy": {"maxRatio": 1.4}, "lastValidation": {"status": "blocked"}}
+    original_hash = checkpoint_hash(row.content_text)
+
+    with pytest.raises(SegmentCheckpointConflictError):
+        await reset_failed_segment(
+            async_db_session, row.id,
+            expected_revision=row.revision, expected_checkpoint_hash=checkpoint_hash("别的内容"),
+        )
+    original_revision = row.revision
+    reset = await reset_failed_segment(
+        async_db_session, row.id,
+        expected_revision=original_revision, expected_checkpoint_hash=original_hash,
+    )
+    assert reset.status == "pending"
+    assert reset.content_text == ""
+    assert reset.generated_words == 0
+    assert reset.revision == original_revision + 1
+    assert reset.context_manifest["qualityPolicy"] == {"maxRatio": 1.4}
+    assert reset.context_manifest["lastReset"]["checkpointHash"] == original_hash
+    assert "lastValidation" not in reset.context_manifest
+    with pytest.raises(SegmentExecutionError):
+        await reset_failed_segment(
+            async_db_session, row.id,
+            expected_revision=original_revision, expected_checkpoint_hash=original_hash,
+        )
+    claim = await claim_segment(async_db_session, row.id)
+    assert claim.resumed is False
 
 
 async def test_incremental_merge_can_start_after_accepted_prefix(async_db_session, executor_scope):

@@ -140,6 +140,12 @@ async function loadNotes() {
 }
 
 const longNextSegment = computed(() => longPlan.value?.segments.find((segment) => segment.status === 'pending' || segment.status === 'failed') ?? null)
+const longFailedNeedsReset = computed(() => {
+  const segment = longNextSegment.value
+  if (segment?.status !== 'failed') return false
+  const length = segment.validation?.checks.find((check) => check.id === 'length')
+  return Boolean(length && !length.ok && length.actual && length.target && length.actual > length.target)
+})
 const longRunning = computed(() => Boolean(longPlan.value?.segments.some((segment) => segment.status === 'running')))
 const longPlanLocked = computed(() => Boolean(longPlan.value?.segments.some((segment) => ['running', 'ready', 'accepted'].includes(segment.status))))
 const longReadyCount = computed(() => longPlan.value?.segments.filter((segment) => segment.status === 'ready').length ?? 0)
@@ -208,6 +214,10 @@ async function createLongPlan() {
 async function queueLongNext() {
   const segment = longNextSegment.value
   if (!segment || longPlanBusy.value) return
+  if (longFailedNeedsReset.value) {
+    longPlanError.value = '这段已超出计划字数，继续续写无法通过校验。请先清空失败候选并重写。'
+    return
+  }
   longPlanBusy.value = true
   longPlanError.value = ''
   try {
@@ -227,6 +237,22 @@ async function queueLongNext() {
     scheduleLongPoll()
   } catch (error) {
     longPlanError.value = error instanceof Error ? error.message : '长篇分段排队失败'
+  } finally {
+    longPlanBusy.value = false
+  }
+}
+
+async function resetLongFailedSegment() {
+  const segment = longNextSegment.value
+  if (!segment || segment.status !== 'failed' || longPlanBusy.value) return
+  if (!window.confirm(`清空第 ${segment.index + 1} 段的失败候选并重新生成？已生成的 ${segment.generatedWords.toLocaleString()} 字将无法在此恢复。`)) return
+  longPlanBusy.value = true
+  longPlanError.value = ''
+  try {
+    await longGenerationApi.resetSegment(segment)
+    if (project.activeId) longPlan.value = await longGenerationApi.getPlan(project.activeId)
+  } catch (error) {
+    longPlanError.value = error instanceof Error ? error.message : '重写准备失败，请刷新计划后重试'
   } finally {
     longPlanBusy.value = false
   }
@@ -1033,10 +1059,10 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             <div v-for="segment in longPlan.segments" :key="segment.id" class="long-generation-segment" :data-status="segment.status">
               <span class="long-generation-index">{{ String(segment.index + 1).padStart(2, '0') }}</span>
               <span class="long-generation-segment-main"><strong>{{ segment.status === 'running' ? '生成中' : segment.status === 'ready' ? '待合并' : segment.status === 'accepted' ? '已采纳' : segment.status === 'failed' ? '需要重试' : segment.status === 'skipped' ? '已跳过' : '待生成' }}</strong><small>{{ segment.generatedWords.toLocaleString() }} / {{ segment.targetWords.toLocaleString() }} 字</small></span>
-              <span v-if="segment.errorCode" class="long-generation-segment-error">{{ segment.errorCode }}</span>
+              <span v-if="segment.errorCode" class="long-generation-segment-error">{{ segment.validation?.checks.some((check) => check.id === 'length' && !check.ok) ? '字数未通过校验' : segment.errorCode }}</span>
             </div>
           </div>
-          <div class="long-generation-actions"><button v-if="!longPlanLocked" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="createLongPlan">更新计划</button><button class="wk-btn" type="button" :disabled="longPlanBusy || longRunning || !longNextSegment" @click="queueLongNext">{{ longPlanBusy ? '排队中…' : longRunning ? '当前段生成中…' : longNextSegment?.status === 'failed' ? '重试当前段' : '生成下一段' }}</button><button class="wk-btn" type="button" :disabled="longPlanBusy || (!longAutoRun && (longRunning || !longNextSegment))" @click="toggleLongAutoRun">{{ longAutoRun ? '暂停连续生成' : '连续生成剩余' }}</button><button class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || !longReadyCount" @click="mergeLongPlan">{{ longComplete ? '合并全部候选' : '合并已完成段落' }}</button></div>
+          <div class="long-generation-actions"><button v-if="!longPlanLocked" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="createLongPlan">更新计划</button><button class="wk-btn" type="button" :disabled="longPlanBusy || longRunning || !longNextSegment || longFailedNeedsReset" @click="queueLongNext">{{ longPlanBusy ? '排队中…' : longRunning ? '当前段生成中…' : longNextSegment?.status === 'failed' ? '重试当前段' : '生成下一段' }}</button><button v-if="longNextSegment?.status === 'failed' && longNextSegment.generatedWords > 0" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="resetLongFailedSegment">清空并重写</button><button class="wk-btn" type="button" :disabled="longPlanBusy || (!longAutoRun && (longRunning || !longNextSegment))" @click="toggleLongAutoRun">{{ longAutoRun ? '暂停连续生成' : '连续生成剩余' }}</button><button class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || !longReadyCount" @click="mergeLongPlan">{{ longComplete ? '合并全部候选' : '合并已完成段落' }}</button></div>
           <p v-if="longAutoRun" class="long-generation-state" role="status">连续生成已开启：每段完成后自动排队下一段，遇到失败会暂停。</p>
         </template>
         <button v-else class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || longPlanLoading || !project.activeId" @click="createLongPlan">{{ longPlanBusy ? '创建中…' : '创建长篇计划' }}</button>

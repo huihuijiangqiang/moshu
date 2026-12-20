@@ -282,6 +282,46 @@ async def fail_segment(
     await db.flush()
 
 
+async def reset_failed_segment(
+    db: AsyncSession,
+    segment_id: str,
+    *,
+    expected_revision: int,
+    expected_checkpoint_hash: str,
+    now: datetime | None = None,
+) -> GenerationSegment:
+    """Discard a rejected checkpoint so the author can generate a fresh candidate."""
+    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
+    if row is None:
+        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    if row.status != "failed":
+        raise SegmentExecutionError(f"only failed segments can be reset: status={row.status}")
+    if row.revision != expected_revision or checkpoint_hash(row.content_text) != expected_checkpoint_hash:
+        raise SegmentCheckpointConflictError("segment changed since the reset was requested")
+    current = now or datetime.now(UTC)
+    manifest = dict(row.context_manifest or {})
+    manifest["lastReset"] = {
+        "checkpointHash": expected_checkpoint_hash,
+        "generatedWords": row.generated_words,
+        "errorCode": row.error_code,
+        "resetAt": current.isoformat(),
+    }
+    manifest.pop("lastValidation", None)
+    row.context_manifest = manifest
+    row.content_text = ""
+    row.generated_words = 0
+    row.status = "pending"
+    row.error_code = None
+    row.revision += 1
+    row.lease_owner = None
+    row.lease_expires_at = None
+    row.heartbeat_at = None
+    row.completed_at = None
+    row.updated_at = current
+    await db.flush()
+    return row
+
+
 async def validate_claimed_segment(
     db: AsyncSession,
     segment_id: str,

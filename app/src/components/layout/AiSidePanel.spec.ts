@@ -350,6 +350,36 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('offers a fenced rewrite when a failed long segment is already over length', async () => {
+    const failed = {
+      id: 'segment-overflow', index: 0, targetWords: 12000, status: 'failed' as const,
+      revision: 4, generatedWords: 20172, contentHash: 'a'.repeat(64), errorCode: 'validation_failed',
+      validation: { checks: [{ id: 'length', ok: false, actual: 20172, target: 12000 }] }
+    }
+    vi.spyOn(generationApi.longGenerationApi, 'getPlan').mockResolvedValue({
+      chapterId: 'ch87', totalSegments: 1, acceptedSegments: 0, segments: [failed]
+    })
+    const reset = vi.spyOn(generationApi.longGenerationApi, 'resetSegment').mockResolvedValue({
+      ...failed, status: 'pending', revision: 5, generatedWords: 0
+    })
+    const confirm = vi.fn(() => true)
+    ;(window as unknown as { confirm: typeof confirm }).confirm = confirm
+    const { wrapper } = await mountPanel()
+    const longTab = wrapper.findAll('.wk-tab').find((button) => button.text() === '长篇')
+    if (!longTab) throw new Error('long-generation tab not found')
+    await longTab.trigger('click')
+    await flushPromises()
+    const retry = wrapper.findAll('.long-generation-actions button').find((button) => button.text() === '重试当前段')
+    expect(retry?.attributes('disabled')).toBeDefined()
+    const rewrite = wrapper.findAll('.long-generation-actions button').find((button) => button.text() === '清空并重写')
+    if (!rewrite) throw new Error('rewrite button not found')
+    await rewrite.trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(reset).toHaveBeenCalledWith(failed)
+    wrapper.unmount()
+  })
+
   it('persists paragraph decisions and inserts only accepted draft text', async () => {
     const summary: GenerationDraftSummary = {
       id: 'draft-review', runId: 'run-review', projectId: 'p1', chapterId: 'ch87', kind: 'chapter',

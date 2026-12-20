@@ -101,6 +101,10 @@ export interface LongGenerationSegment {
   heartbeatAt?: string | null
   errorCode?: string | null
   contentHash?: string
+  validation?: {
+    checks: Array<{ id: string; ok: boolean; actual?: number; target?: number; missing?: string[] }>
+    effectivePolicy?: { maxRatio?: number }
+  } | null
   manifest?: Record<string, unknown>
 }
 
@@ -280,6 +284,15 @@ export const longGenerationApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(longGenerationPayload(options))
+    })
+  },
+
+  async resetSegment(segment: LongGenerationSegment): Promise<LongGenerationSegment> {
+    if (USE_MOCK) throw new GenerationError('long_generation_requires_real_service', '长篇分段需要连接真实服务')
+    if (!segment.contentHash) throw new GenerationError('segment_hash_missing', '刷新计划后再重写这段')
+    return request<LongGenerationSegment>(`/generate/long-segments/${encodeURIComponent(segment.id)}/reset`, {
+      method: 'POST',
+      body: JSON.stringify({ expectedRevision: segment.revision, expectedCheckpointHash: segment.contentHash })
     })
   },
 

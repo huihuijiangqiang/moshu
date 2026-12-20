@@ -62,6 +62,7 @@ from services.long_generation_executor import (
     fail_segment,
     heartbeat_segment,
     merge_new_segment_outputs,
+    reset_failed_segment,
     validate_claimed_segment,
 )
 from services.long_generation_runner import LONG_SEGMENT_LEASE_SECONDS
@@ -181,6 +182,13 @@ class LongSegmentFailRequest(BaseModel):
     lease_revision: int = Field(alias="leaseRevision", ge=1)
     error_code: str = Field("segment_failed", alias="errorCode", min_length=1, max_length=100)
     lease_owner: str | None = Field(None, alias="leaseOwner", min_length=1, max_length=100)
+
+
+class LongSegmentResetRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    expected_revision: int = Field(alias="expectedRevision", ge=1)
+    expected_checkpoint_hash: str = Field(alias="expectedCheckpointHash", min_length=64, max_length=64)
 
 
 class LongSegmentValidateRequest(BaseModel):
@@ -862,6 +870,8 @@ async def get_long_chapter_plan(
                 "leaseExpiresAt": row.lease_expires_at.isoformat() if row.lease_expires_at else None,
                 "heartbeatAt": row.heartbeat_at.isoformat() if row.heartbeat_at else None,
                 "errorCode": row.error_code,
+                "contentHash": checkpoint_hash(row.content_text),
+                "validation": (row.context_manifest or {}).get("lastValidation"),
             }
             for row in segments
         ],
@@ -1116,6 +1126,28 @@ async def fail_long_generation_segment(
         raise _segment_error(exc) from exc
     row = await db.get(GenerationSegment, segment_id)
     return _segment_payload(row) if row else {"segmentId": segment_id, "status": "failed"}
+
+
+@router.post("/long-segments/{segment_id}/reset")
+async def reset_long_generation_segment(
+    segment_id: str,
+    request: LongSegmentResetRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await _load_segment_scope(segment_id, user, db, ProjectPermission.GENERATE)
+    try:
+        row = await reset_failed_segment(
+            db,
+            segment_id,
+            expected_revision=request.expected_revision,
+            expected_checkpoint_hash=request.expected_checkpoint_hash,
+        )
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        raise _segment_error(exc) from exc
+    return _segment_payload(row)
 
 
 @router.post("/long-segments/{segment_id}/validate")

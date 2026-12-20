@@ -102,6 +102,36 @@ async def test_long_segment_lifecycle_merge_and_author_acceptance(
     assert saved_draft is not None and saved_draft.status == "accepted"
 
 
+async def test_failed_long_segment_can_be_reset_only_at_matching_revision(
+    app_client, async_db_session, seed_project, auth_headers
+):
+    await seed_project(
+        user_id="reset_writer", project_id="reset_project", chapter_ids=("reset_chapter",),
+    )
+    row = GenerationSegment(
+        id="reset_segment", project_id="reset_project", chapter_id="reset_chapter",
+        segment_index=0, target_words=800, status="failed",
+        content_text="已失败的候选正文。", generated_words=10,
+        revision=3, error_code="validation_failed", context_manifest={},
+    )
+    async_db_session.add(row)
+    await async_db_session.flush()
+    path = "/generate/long-segments/reset_segment/reset"
+    headers = auth_headers("reset_writer")
+    reset = await app_client.post(path, headers=headers, json={
+        "expectedRevision": 3, "expectedCheckpointHash": _hash(row.content_text),
+    })
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["status"] == "pending"
+    assert reset.json()["generatedWords"] == 0
+    assert reset.json()["revision"] == 4
+    assert row.content_text == ""
+    repeat = await app_client.post(path, headers=headers, json={
+        "expectedRevision": 3, "expectedCheckpointHash": _hash("已失败的候选正文。"),
+    })
+    assert repeat.status_code == 409
+
+
 async def test_long_plan_blocks_stale_accepted_ledger_after_body_restore(
     app_client, async_db_session, seed_project, auth_headers
 ):
