@@ -77,6 +77,11 @@ onMounted(async () => {
       <span class="agent-badge">{{ pendingActions.length }} 个待确认动作</span>
     </header>
 
+    <p v-if="projectId" class="agent-project-context">
+      已关联当前作品：规划时会参考卷纲、近期章节、最新正文结尾和已确认设定。
+      <RouterLink :to="`/projects/${encodeURIComponent(projectId)}/outline`">返回大纲</RouterLink>
+    </p>
+
     <section ref="transcript" class="agent-transcript" aria-live="polite">
       <div v-if="!messages.length" class="agent-empty">
         例如：为当前作品创建三章章纲，或新增一个“人物”设定。<br>
@@ -122,6 +127,8 @@ onMounted(async () => {
 .agent-head h1 { margin: 6px 0 8px; font-size: 30px; font-weight: 700; letter-spacing: 0; }
 .agent-head p { margin: 0; color: var(--ink-3); line-height: 1.7; }
 .agent-badge { border: 1px solid var(--primary-line); color: var(--primary); padding: 7px 10px; white-space: nowrap; font-size: var(--fs-sm); }
+.agent-project-context { color: var(--ink-3); line-height: 1.7; }
+.agent-project-context a { color: var(--primary); margin-left: 8px; }
 .agent-transcript { min-height: 240px; max-height: 52vh; overflow: auto; padding: 28px 0; }
 .agent-empty { color: var(--ink-3); line-height: 1.8; padding: 24px; background: var(--panel-sunken); border-left: 3px solid var(--primary-line); }
 .agent-message { display: flex; gap: 12px; margin: 0 0 18px; align-items: flex-start; }

@@ -75,7 +75,7 @@ const railFoot = computed<RailEntry[]>(() => projectId.value ? [
   { to: projectPath(projectId.value, 'access'), icon: 'team', label: orgs.teamLabel, shortLabel: '团队' },
   { to: '/usage', icon: 'usage', label: '用量与计费', shortLabel: '用量' },
   { to: '/tasks', icon: 'history', label: '任务中心', shortLabel: '任务' },
-  { to: '/agent', icon: 'agent', label: 'AI 助手 · 受控任务', shortLabel: '助手' },
+  { to: `/agent?project=${encodeURIComponent(projectId.value)}`, icon: 'agent', label: 'AI 助手 · 受控任务', shortLabel: '助手' },
   { to: '/model-settings', icon: 'key', label: '我的模型服务', shortLabel: '模型' },
   { to: '/account/security', icon: 'key', label: '账户安全', shortLabel: '安全' },
   ...(isSystemAdmin ? [{ to: '/admin', icon: 'guard' as IconName, label: '系统管理', shortLabel: '系统' }] : [])
