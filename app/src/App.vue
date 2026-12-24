@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/http'
+import { getSessionUser } from '@/api/session'
+import { readManuscriptPosition } from '@/composables/useManuscriptPosition'
 import AppShell from '@/components/layout/AppShell.vue'
 import CommandPalette from '@/components/layout/CommandPalette.vue'
 import { useProjectStore } from '@/stores/project'
@@ -37,13 +39,16 @@ watch(
     // WorkspaceView consumes the chapter query after it positions the
     // editor, so capture the deep-link target before any async preload can
     // let that query disappear.
-    const requestedChapterId = typeof route.query.chapter === 'string' ? route.query.chapter : null
+    const requestedChapterId = typeof route.query.chapter === 'string' ? route.query.chapter
+      : route.meta.section === 'write' && !route.query.scene && !route.query.paragraph && !route.query.autoGenerate
+        ? readManuscriptPosition(getSessionUser()?.id, value)?.chapterId : null
     const codexLoad = codex.load(value)
     const guardLoad = guard.load(value)
     try {
       // The editor only needs the project structure and active body for first paint.
       // Sidebar counts and guard data continue in the background.
       await project.load(value)
+      if (route.params.projectId !== value || project.loadedProjectId !== value) return
       // A deep link may target a specific chapter (new-book creation does
       // this for the first chapter). Respect it so the app-level preload does
       // not race WorkspaceView and replace the requested body with the last

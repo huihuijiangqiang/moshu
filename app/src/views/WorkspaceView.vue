@@ -12,7 +12,9 @@ import AppIcon from '@/components/ui/AppIcon.vue'
 import { useNovelEditor } from '@/editor/use-novel-editor'
 import { findParagraphTextSelection } from '@/editor/paragraph-selection'
 import { useAutosave } from '@/composables/use-autosave'
+import { useManuscriptPosition } from '@/composables/useManuscriptPosition'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
+import { getSessionUser } from '@/api/session'
 import { useProjectStore } from '@/stores/project'
 import { useShellStore } from '@/stores/shell'
 import { BodyConflictError, contentApi } from '@/api/content'
@@ -89,6 +91,7 @@ watch(editor, (current) => {
 const {
   state: saveState,
   savedAt,
+  savedRevision,
   online,
   recoveryDraft,
   conflict: saveConflict,
@@ -109,6 +112,25 @@ const requestedChapterId = computed(() => typeof route.query.chapter === 'string
 const requestedSceneId = computed(() => typeof route.query.scene === 'string' ? route.query.scene : null)
 const autoGenerateRequested = computed(() => route.query.autoGenerate === '1')
 const projectId = computed(() => store.project?.id)
+
+watch(savedRevision, (saved) => {
+  if (!saved) return
+  const chapter = store.chapters.find((item) => item.id === saved.chapterId)
+  if (chapter) chapter.rev = saved.rev
+})
+
+const manuscriptPosition = useManuscriptPosition({
+  userId: getSessionUser()?.id,
+  projectId,
+  chapter: () => store.active,
+  editor,
+  clean: () => !recoveryDraft.value && !saveConflict.value &&
+    (saveState.value === 'idle' || saveState.value === 'saved'),
+  bodyVisible: () => paneTab.value === 'body',
+  largeChapter,
+  readerPage,
+  setPage: setReaderPage
+})
 
 function hasRenderableChapterContent(content: string) {
   const body = new DOMParser().parseFromString(content, 'text/html').body
@@ -141,15 +163,34 @@ function highlightSentenceParagraph(paragraphId: string) {
 
 // 切章或跨页打开指定章节：正文返回后再写入同一个编辑器实例。
 watch(
-  [() => store.activeId, () => store.chapters.length, requestedChapterId, requestedSceneId],
+  [() => store.activeId, () => store.chapters.length, requestedChapterId, requestedSceneId, () => route.path, projectId],
   async ([activeId, , requestedId, requestedScene]) => {
-    if (route.path !== toProject('write')) return
+    if (route.path !== toProject('write') || projectId.value !== route.params.projectId || !activeId) {
+      chapterLoadSequence++
+      manuscriptPosition.leave()
+      if (projectId.value === route.params.projectId && !store.loading && !store.chapters.length) {
+        manuscriptPosition.forgetEmptyBook()
+      }
+      return
+    }
     if (suppressRouteCleanupWatch && !requestedId) return
     const sequence = ++chapterLoadSequence
+    manuscriptPosition.detach()
+    const explicit = !!(requestedId || requestedScene || route.query.paragraph || autoGenerateRequested.value || locateParagraphId)
+    const resumeId = manuscriptPosition.enter(store.chapters, explicit)
     const id = requestedId && store.chapters.some((chapter) => chapter.id === requestedId)
       ? requestedId
-      : activeId
-    if (!id) return
+      : resumeId ?? activeId
+    if (id !== activeId) {
+      store.activeId = id
+      return
+    }
+    // Re-entering a kept-alive editor must not replace unsaved text or AI candidates.
+    if (!explicit && editorChapterId === id && store.active?.content === html.value) {
+      await nextTick()
+      if (!disposed && sequence === chapterLoadSequence) await manuscriptPosition.attach(true)
+      return
+    }
     const sentenceTarget = requestedId === id ? sentenceRouteTarget() : null
     await store.openChapter(id)
     if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
@@ -175,6 +216,9 @@ watch(
     replaceEditorContent(content)
     syncReviewAnchor()
     await nextTick()
+    if (disposed || sequence !== chapterLoadSequence) return
+    await manuscriptPosition.attach()
+    if (disposed || sequence !== chapterLoadSequence) return
     if (locateParagraphId) {
       if (largeChapter.value) showReaderParagraph(locateParagraphId)
       await nextTick()

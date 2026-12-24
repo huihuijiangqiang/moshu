@@ -25,6 +25,7 @@ interface StoredDraft {
 export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, throttleMs = 3000) {
   const state = ref<SaveState>('idle')
   const savedAt = ref<Date | null>(null)
+  const savedRevision = ref<{ chapterId: string; rev: number }>()
   const online = ref(navigator.onLine)
   const recoveryDraft = ref<RecoveryDraft | null>(null)
   const conflict = ref<BodyConflict | null>(null)
@@ -67,7 +68,8 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     saving = true
     state.value = 'saving'
     try {
-      await contentApi.saveChapter(draft.chapterId, { content: draft.html })
+      const result = await contentApi.saveChapter(draft.chapterId, { content: draft.html })
+      savedRevision.value = { chapterId: draft.chapterId, rev: result.rev }
       cleanByChapter.set(draft.chapterId, draft.html)
       const latest = pendingByChapter.get(draft.chapterId)
       if (latest?.html === draft.html) {
@@ -230,7 +232,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   })
 
   return {
-    state, savedAt, online, recoveryDraft, conflict, storageWarning, flush, flushAll, retry, markClean,
+    state, savedAt, savedRevision, online, recoveryDraft, conflict, storageWarning, flush, flushAll, retry, markClean,
     prepareChapter, restoreLocalDraft, discardLocalDraft, acceptServerVersion, keepLocalVersion,
     recordConflict
   }
