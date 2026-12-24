@@ -1,11 +1,3 @@
-/* 密集工具台 · token 层
-   —————————————————————————————————————————————————————————
-   在 modernist.css 之后加载，只覆盖不删除：modernist 的 .btn/.input/.tag
-   还被未改造的 7 屏使用，不能动。这里定义两套语义色：
-     chrome-*  深色工具外壳（左侧图标轨、顶栏、底部状态条、命令面板）
-     canvas / paper / panel / line / ink-*  浅色工作区
-   规则：任何颜色都必须是变量。深色模式的钩子已经预留在文件末尾，
-   届时只改这些变量的值，组件不需要动。 */
 /* Local OFL-1.1 fonts keep the writing workspace usable without a third-party
    font request. The imports are bundled by Vite and served from this origin. */
 @import '@fontsource-variable/inter';
@@ -17,33 +9,31 @@
 :root {
   color-scheme: light;
 
-  /* — 深色工具外壳 — */
-  --chrome-bg: #f0f3f3;
-  --chrome-bg-raised: #e7ecec;
-  --chrome-bg-active: #dce7e6;
-  --chrome-line: #d5dddd;
-  --chrome-ink: #4e5b5f;
-  --chrome-ink-dim: #7a8589;
-  --chrome-ink-strong: #202729;
+  --chrome-bg: #f2f5f8;
+  --chrome-bg-raised: #e8edf2;
+  --chrome-bg-active: #dcece9;
+  --chrome-line: #dde4ea;
+  --chrome-ink: #46596c;
+  --chrome-ink-dim: #607285;
+  --chrome-ink-strong: #182839;
 
-  /* — 浅色工作区 — */
-  --canvas: #eef1f2; /* 面板之间的槽，露出来当分隔用 */
-  --paper: #fbfcfc; /* 正文纸面 */
-  --panel: #ffffff; /* 侧栏、卡片 */
-  --panel-sunken: #f4f6f6; /* 表头、次级行 */
-  --line: #e0e5e5;
-  --line-strong: #cbd3d4;
-  --ink: #202426;
-  --ink-2: #4c575b;
-  --ink-3: #707b7f;
-  --ink-4: #9ba4a7;
+  --canvas: #f5f7f9;
+  --paper: #fff;
+  --panel: #fff;
+  --panel-sunken: #f5f7f9;
+  --line: #e3e9ee;
+  --line-strong: #cdd7e0;
+  --ink: #182839;
+  --ink-2: #46596c;
+  --ink-3: #5c6d7e;
+  --ink-4: #687887;
 
-  /* 主操作、告警、成功各负其责，避免整页被一种状态色统治。 */
-  --primary: #2f666b;
-  --primary-hover: #24565a;
-  --primary-soft: #e5f0ef;
-  --primary-line: #b7d2cf;
-  --alert: #b34a58;
+  --primary: #146c67;
+  --primary-hover: #0b5853;
+  --primary-soft: #e5f3f0;
+  --primary-line: #adcfc9;
+  --on-primary: #fff;
+  --alert: #a03b44;
   --alert-ink: #923743;
   --alert-soft: #faecef;
   --alert-line: #e5b8bf;
@@ -56,29 +46,27 @@
   /* — 字体 —
      All named fonts below are distributed under the SIL Open Font License 1.1.
      Generic families remain only as a last-resort fallback for missing glyphs. */
-  --font-ui: 'Inter', 'Noto Sans SC', sans-serif;
-  --font-prose: 'Noto Serif SC', serif;
-  --font-mono: 'JetBrains Mono', monospace;
+  --font-ui: 'Inter Variable', 'Noto Sans SC Variable', sans-serif;
+  --font-prose: 'Noto Serif SC Variable', serif;
+  --font-mono: 'JetBrains Mono Variable', monospace;
   --font-serif: var(--font-prose);
 
-  /* — 密度 —
-     13px 基准、26px 行高：一屏能放下 88 章而不用滚两次。 */
-  --fs-xs: 11px;
-  --fs-sm: 12px;
-  --fs: 13px;
-  --fs-md: 14px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs: 14px;
+  --fs-md: 15px;
   --fs-lg: 17px;
   --fs-xl: 22px;
 
-  --row-h: 30px;
-  --row-h-md: 36px;
-  --ctl-h: 32px;
+  --row-h: 34px;
+  --row-h-md: 44px;
+  --ctl-h: 34px;
 
-  --rail-w: 84px;
-  --topbar-h: 46px;
-  --statusbar-h: 28px;
-  --left-w: 232px;
-  --right-w: 312px;
+  --rail-w: 72px;
+  --topbar-h: 52px;
+  --statusbar-h: 30px;
+  --left-w: 248px;
+  --right-w: 320px;
   --prose-w: 720px;
 
   --u1: 4px;
@@ -88,8 +76,6 @@
   --u5: 20px;
   --u6: 24px;
 
-  /* 结构分隔线 2px（沿用界面设计的实现约定），
-     列表内部行线 1px —— 否则 88 行 × 2px 的线自己就成了噪音。 */
   --rule: 1px;
   --hair: 1px;
 
@@ -128,10 +114,10 @@
 
   --chrome-bg: #15171a;
   --chrome-bg-raised: #1c1f23;
-  --chrome-bg-active: #262a30;
+  --chrome-bg-active: #203935;
   --chrome-line: #282c31;
   --chrome-ink: #b7bdc5;
-  --chrome-ink-dim: #6d747d;
+  --chrome-ink-dim: #9ba8b7;
   --chrome-ink-strong: #eef1f4;
 
   --canvas: #101215;
@@ -142,13 +128,14 @@
   --line-strong: #3a3f47;
   --ink: #e6e9ed;
   --ink-2: #b0b6be;
-  --ink-3: #868d96;
-  --ink-4: #656c75;
+  --ink-3: #a2acb9;
+  --ink-4: #929ead;
 
-  --primary: #6f8cff;
-  --primary-hover: #88a0ff;
-  --primary-soft: #242d4f;
-  --primary-line: #41568f;
+  --primary: #78d6c7;
+  --primary-hover: #97e2d7;
+  --primary-soft: #203935;
+  --primary-line: #39665f;
+  --on-primary: #102827;
   --alert: #ff7269;
   --alert-ink: #ff948d;
   --alert-soft: #311d1d;

@@ -28,6 +28,10 @@ export type IconName =
   | 'history'
   | 'key'
   | 'team'
+  | 'sun'
+  | 'moon'
+  | 'logout'
+  | 'bookmark'
   | 'agent'
 
 /**
@@ -63,5 +67,9 @@ export const ICON_PATHS: Record<IconName, string> = {
   history: 'M4 5.5h8.5M4 9.5h8.5M4 13.5h5.5M14.5 11.5v5M12 14h5',
   key: 'M12 7a4 4 0 11-1.2-2.8L17 4v3h-2v2h-2l-1.2 1.2A4 4 0 0112 7z',
   team: 'M6.5 9a2.5 2.5 0 110-5 2.5 2.5 0 010 5zM13.5 9a2.5 2.5 0 110-5 2.5 2.5 0 010 5zM2.8 16.5c.4-3 1.7-4.5 3.7-4.5s3.3 1.5 3.7 4.5M9.8 16.5c.4-3 1.7-4.5 3.7-4.5s3.3 1.5 3.7 4.5',
+  sun: 'M10 6a4 4 0 1 0 .01 0M10 1.5V3M10 17v1.5M1.5 10H3M17 10h1.5M4 4l1 1M15 15l1 1M4 16l1-1M15 5l1-1',
+  moon: 'M16.8 12.2A7.4 7.4 0 0 1 7.8 3.2a7.3 7.3 0 1 0 9 9z',
+  logout: 'M9 3H3v14h6M8 10h9m-3.5-3.5L17 10l-3.5 3.5',
+  bookmark: 'M5 3h10v14l-5-3.8L5 17z',
   agent: 'M5 4.5h10a2 2 0 012 2v7a2 2 0 01-2 2h-3l-2 2-2-2H5a2 2 0 01-2-2v-7a2 2 0 012-2zM6.5 9h.1M10 9h.1M13.5 9h.1'
 }
