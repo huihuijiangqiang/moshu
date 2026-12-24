@@ -7,8 +7,9 @@ import { contentApi } from '@/api/content'
 import { generationDraftApi } from '@/api/generation'
 import * as generationApi from '@/api/generation'
 import { useCodexStore } from '@/stores/codex'
+import { useGuardStore } from '@/stores/guard'
 import { useProjectStore } from '@/stores/project'
-import type { CodexStateHistoryItem, GenerationDraftDetail, GenerationDraftSummary, ProjectNote } from '@/types'
+import type { CodexStateHistoryItem, GenerationDraftDetail, GenerationDraftSummary, GuardIssue, ProjectNote } from '@/types'
 
 function authorState(id: string, chapterIndex: number, value: string): CodexStateHistoryItem {
   return {
@@ -81,6 +82,55 @@ describe('writing reference side panel', () => {
     await flushPromises()
     expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('笔记')
     expect(wrapper.emitted('generate')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps the chapter plan readable and restores the compact view on a chapter change', async () => {
+    const { wrapper } = await mountPanel()
+    const project = useProjectStore()
+    const beats = ['雪停了。'.repeat(35), '沈砚入兵器坊', '老周头拒修', '拿出半块玄铁令', '城头信号又亮了']
+    project.active!.outline = [...beats]
+    wrapper.vm.openTab('ai')
+    await flushPromises()
+    expect(wrapper.get('.generation-settings').attributes('open')).toBeUndefined()
+    expect(wrapper.get('.generation-settings summary').text()).toContain('3,000 字')
+    expect(wrapper.findAll('.plan-beats li')).toHaveLength(4)
+    expect(wrapper.get('.plan-beats').text()).not.toContain(beats[0])
+    await wrapper.get('.plan-expand').trigger('click')
+    expect(wrapper.get('.plan-expand').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.get('.plan-beats').text()).toContain(beats[0])
+    expect(wrapper.get('.plan-beats').text()).toContain(beats[4])
+    await wrapper.get('.assistant-plan header button').trigger('click')
+    expect(wrapper.emitted('editOutline')).toHaveLength(1)
+    expect(project.active!.outline).toEqual(beats)
+    project.activeId = 'ch88'
+    project.active!.outline = [...beats]
+    await flushPromises()
+    expect(wrapper.get('.plan-expand').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('prioritizes the active chapter and opens its specific guard category', async () => {
+    const { wrapper, router } = await mountPanel()
+    const guard = useGuardStore()
+    guard.loadedProjectId = 'p1'
+    const conflict: GuardIssue = {
+      id: 'g1', kind: 'conflict', severity: 'high', category: '人物能力', title: '越级使用第七境手段',
+      chapterRef: '第 84 章', chapterId: 'ch84', evidence: [], actions: [], resolved: false,
+      arbitrationStatus: 'not_requested'
+    }
+    guard.issues = [conflict, {
+      ...conflict, id: 'g2', severity: 'mid', kind: 'pending-entry', category: '新设定',
+      title: '师父尚未入库', chapterId: 'ch87', chapterRef: '第 87 章'
+    }]
+    wrapper.vm.openTab('ai')
+    await flushPromises()
+    expect(wrapper.get('.issue-row').text()).toContain('师父尚未入库')
+    await wrapper.get('.issue-row').trigger('click')
+    await flushPromises()
+    expect(guard.tab).toBe('pending-entry')
+    expect(router.currentRoute.value.fullPath).toBe('/projects/p1/guard?chapter=ch87')
     wrapper.unmount()
   })
 

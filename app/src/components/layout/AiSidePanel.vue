@@ -6,7 +6,7 @@ import { useProjectStore } from '@/stores/project'
 import { codexEntrySearchText, useCodexStore } from '@/stores/codex'
 import { useGuardStore } from '@/stores/guard'
 import { useStylesStore } from '@/stores/styles'
-import { CODEX_KIND_LABEL, type CodexEntry, type CodexStateHistoryItem, type ContextLayer, type ContextMode, type GenerationControls, type ProjectNote } from '@/types'
+import { CODEX_KIND_LABEL, type CodexEntry, type CodexStateHistoryItem, type ContextLayer, type ContextMode, type GenerationControls, type GuardIssue, type ProjectNote } from '@/types'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
 import AppIcon from '@/components/ui/AppIcon.vue'
@@ -66,6 +66,16 @@ type PanelTab = keyof typeof tabLabels
 const tab = ref<PanelTab>('ai')
 const tabsEl = ref<HTMLElement>()
 const panelId = useId()
+const outlineExpanded = ref(false)
+const outlinePreview = computed(() => {
+  const outline = project.active?.outline ?? []
+  const items = outline.slice(0, 4).map(item => {
+    const characters = Array.from(item)
+    return characters.length > 42 ? characters.slice(0, 42).join('') + '…' : item
+  })
+  return { items, shortened: items.length < outline.length || items.some((item, i) => item !== outline[i]) }
+})
+const visibleOutline = computed(() => outlineExpanded.value ? project.active?.outline : outlinePreview.value.items)
 const targetWords = ref(3000)
 const model = ref<'basic' | 'advanced'>('basic')
 const contextMode = ref<ContextMode>('smart')
@@ -572,6 +582,21 @@ function contextModeLabel(mode?: ContextMode) {
 }
 
 const cost = computed(() => (model.value === 'advanced' ? 35 : 18))
+const goalLabel = computed(() => generationOptions().targetWords.toLocaleString('zh-CN'))
+
+const guardRows = computed(() => {
+  if (guard.loadedProjectId !== project.project?.id) return []
+  const active = project.activeId
+  const rank = (issue: GuardIssue) => (issue.chapterId === active ? 2 : 0) + (issue.severity === 'high' ? 1 : 0)
+  return [...guard.open].sort((a, b) => rank(b) - rank(a)).slice(0, 3)
+})
+
+function openGuard(issue?: GuardIssue) {
+  if (issue) guard.tab = issue.kind
+  const query = issue?.chapterId ? { chapter: issue.chapterId } : {}
+  router.push({ path: toProject('guard'), query })
+}
+
 const canRetryGeneration = computed(() => Boolean(props.generationError && props.lastGenerationOptions))
 const canDowngradeGeneration = computed(() => Boolean(
   canRetryGeneration.value && (
@@ -649,6 +674,7 @@ const effectiveReferenceStates = computed(() => {
 watch(() => project.activeId, () => {
   ++referenceStateRequest
   ++previewRequest
+  outlineExpanded.value = false
   selectedDraft.value = null
   draftDetailError.value = ''
   selectedReferenceId.value = null
@@ -915,39 +941,73 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
     </div>
 
     <template v-if="tab === 'ai'">
-      <!-- 章纲：生成的依据，放最上面 -->
-      <section class="wk-sec">
-        <div class="wk-label" :style="{ marginBottom: 'var(--u2)' }">本章章纲</div>
-        <ol
-          v-if="project.active?.outline.length"
-          :style="{ margin: '0 0 var(--u3)', padding: '0 0 0 18px', fontSize: 'var(--fs)', lineHeight: 1.85, color: 'var(--ink-2)' }"
-        >
-          <li v-for="(o, i) in project.active.outline" :key="i">{{ o }}</li>
+      <section class="assistant-section assistant-plan" aria-label="本章章纲">
+        <header class="assistant-heading">
+          <h2>本章章纲</h2>
+          <button class="assistant-link" type="button" :disabled="!project.active" @click="emit('editOutline')">
+            <AppIcon name="edit" :size="14" />{{ project.active?.outline.length ? '修改章纲' : '编写章纲' }}
+          </button>
+        </header>
+        <p v-if="project.active?.bodyNeedsRevision" class="assistant-warning">章纲已更新，正文待调整。</p>
+        <ol v-if="visibleOutline?.length" class="plan-beats">
+          <li v-for="(beat, i) in visibleOutline" :key="i">
+            <span aria-hidden="true">{{ i + 1 }}</span><span>{{ beat }}</span>
+          </li>
         </ol>
-        <p v-else :style="{ margin: '0 0 var(--u3)', color: 'var(--ink-3)', lineHeight: 1.7 }">
-          本章还没有章纲，先写一句你想发生什么。
-        </p>
-
+        <p v-else class="assistant-empty">写下本章要发生的事，动笔时可以随时对照。</p>
         <button
-          v-if="props.generating"
-          class="wk-btn wk-btn-block"
-          type="button"
-          @click="emit('stop')"
+          v-if="outlinePreview.shortened"
+          class="assistant-link plan-expand" type="button" :aria-expanded="outlineExpanded"
+          @click="outlineExpanded = !outlineExpanded"
+        >
+          {{ outlineExpanded ? '收起章纲' : '展开完整章纲' }}
+          <AppIcon name="chevron" :size="13" />
+        </button>
+      </section>
+
+      <section class="assistant-section assistant-generation" aria-label="AI 助手">
+        <header class="assistant-heading">
+          <h2>AI 助手</h2>
+          <button
+            v-if="!props.generating" class="assistant-link" type="button" :disabled="previewLoading || !project.active"
+            @click="openPromptPreview"
+          >预览提示词</button>
+        </header>
+        <details class="assistant-details generation-settings">
+          <summary>
+            <span>生成参数</span>
+            <span class="assistant-metric">{{ model === 'basic' ? '基础档' : '高级档' }} · {{ goalLabel }} 字 · 约 {{ cost }} 积分</span>
+            <AppIcon name="chevron" :size="13" />
+          </summary>
+          <div class="generation-fields">
+            <label>模型档位
+              <select v-model="model" class="wk-input">
+                <option value="basic">基础档</option>
+                <option value="advanced">高级档</option>
+              </select>
+            </label>
+            <label>目标字数
+              <input v-model.number="targetWords" class="wk-input" type="number" min="200" max="20000" step="100">
+            </label>
+            <div class="context-mode-field">
+              <span>上下文范围</span>
+              <div class="context-mode-control" role="radiogroup" aria-label="上下文范围">
+                <button
+                  v-for="item in CONTEXT_MODES" :key="item.value" type="button" role="radio"
+                  :aria-checked="contextMode === item.value" :title="item.title" @click="contextMode = item.value"
+                >{{ item.label }}</button>
+              </div>
+            </div>
+            <div class="row-between"><span>风格档</span><span>{{ styleName }}</span></div>
+          </div>
+        </details>
+        <button
+          v-if="props.generating" class="wk-btn wk-btn-block" type="button" @click="emit('stop')"
         >停止生成</button>
         <button
-          v-else
-          class="wk-btn wk-btn-block"
-          type="button"
-          data-primary="true"
-          :disabled="previewLoading"
-          @click="requestGeneration"
+          v-else class="wk-btn wk-btn-block" type="button" data-primary="true"
+          :disabled="previewLoading || !project.active" @click="requestGeneration"
         >{{ previewLoading ? '正在检查本章…' : '按章纲生成整章' }}</button>
-        <button
-          v-if="!props.generating"
-          class="wk-btn wk-btn-block"
-          type="button"
-          @click="openPromptPreview"
-        >预览提示词</button>
         <div v-if="props.generationError" class="generation-recovery" role="alert">
           <div class="generation-recovery-title">
             <strong>{{ generationErrorLabel }}</strong>
@@ -977,119 +1037,50 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         </div>
       </section>
 
-      <!-- 生成参数 -->
-      <section class="wk-sec">
-        <div class="wk-label" :style="{ marginBottom: 'var(--u2)' }">生成参数</div>
-        <div :style="{ display: 'grid', gap: '6px', fontSize: 'var(--fs)' }">
-          <label class="row-between">
-            <span :style="{ color: 'var(--ink-2)' }">模型档位</span>
-            <select v-model="model" class="wk-input" :style="{ width: '120px', height: '22px' }">
-              <option value="basic">基础档</option>
-              <option value="advanced">高级档</option>
-            </select>
-          </label>
-          <label class="row-between">
-            <span :style="{ color: 'var(--ink-2)' }">目标字数</span>
-            <input v-model.number="targetWords" class="wk-input" type="number" step="500"
-                   :style="{ width: '120px', height: '22px', fontFamily: 'var(--font-mono)' }">
-          </label>
-          <div class="context-mode-field">
-            <span>上下文范围</span>
-            <div class="context-mode-control" role="radiogroup" aria-label="上下文范围">
-              <button
-                v-for="item in CONTEXT_MODES"
-                :key="item.value"
-                type="button"
-                role="radio"
-                :aria-checked="contextMode === item.value"
-                :title="item.title"
-                @click="contextMode = item.value"
-              >{{ item.label }}</button>
-            </div>
-          </div>
+      <details class="assistant-section assistant-details context-budget">
+        <summary>
+          <span>上下文预算 · {{ contextModeLabel(contextMode) }}</span>
+          <span v-if="loadingContext" class="assistant-metric">装配中…</span>
+          <span v-else-if="contextError" class="assistant-warning">读取失败</span>
+          <span v-else class="assistant-metric" :class="{ 'assistant-warning': over }">{{ k(total) }} / {{ k(contextBudgetLimit) }}</span>
+          <AppIcon name="chevron" :size="13" />
+        </summary>
+        <p v-if="contextError" class="assistant-warning">{{ contextError }}</p>
+        <div v-for="layer in layers" :key="layer.key" class="budget-layer">
           <div class="row-between">
-            <span :style="{ color: 'var(--ink-2)' }">风格档</span>
-            <span>{{ styleName }}</span>
+            <span :title="layer.detail">{{ layer.label }}</span><span class="assistant-metric">{{ k(layer.tokens) }}</span>
           </div>
-          <div class="row-between">
-            <span :style="{ color: 'var(--ink-2)' }">预估消耗</span>
-            <span :style="{ fontFamily: 'var(--font-mono)' }">{{ cost }} 积分</span>
-          </div>
+          <div class="bar" :data-layer="layer.key"><span :style="{ width: layerShare(layer.tokens) + '%' }" /></div>
         </div>
-      </section>
+      </details>
 
-      <!-- 当前上下文素材 -->
-      <section class="wk-sec">
-        <div class="row-between" :style="{ marginBottom: 'var(--u2)' }">
-          <span class="wk-label">上下文预算 · {{ contextModeLabel(contextMode) }}</span>
-          <span
-            :style="{
-              fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)',
-              color: over ? 'var(--alert-ink)' : 'var(--ink-3)',
-              fontWeight: over ? 700 : 400
-            }"
-          >{{ k(total) }} / {{ k(contextBudgetLimit) }}</span>
-        </div>
-
-        <div :style="{ display: 'grid', gap: 'var(--u2)' }">
-          <div v-for="l in layers" :key="l.key">
-            <div class="row-between" :style="{ fontSize: 'var(--fs-sm)', marginBottom: '3px' }">
-              <span :title="l.detail" :style="{ color: 'var(--ink-2)' }">{{ l.label }}</span>
-              <span :style="{ fontFamily: 'var(--font-mono)', color: 'var(--ink-3)' }">
-                {{ k(l.tokens) }}
-              </span>
-            </div>
-            <div class="bar" :data-layer="l.key">
-              <span :style="{ width: layerShare(l.tokens) + '%' }" />
-            </div>
-          </div>
-        </div>
-        <p v-if="loadingContext" :style="{ margin: 'var(--u2) 0 0', color: 'var(--ink-3)', fontSize: 'var(--fs-sm)' }">正在装配本章上下文…</p>
-        <p v-else-if="contextError" :style="{ margin: 'var(--u2) 0 0', color: 'var(--alert-ink)', fontSize: 'var(--fs-sm)' }">{{ contextError }}</p>
-      </section>
-
-      <!-- 守卫提醒：只取最紧要的三条 -->
-      <section class="wk-sec">
-        <div class="row-between" :style="{ marginBottom: 'var(--u2)' }">
-          <span class="wk-label" :style="{ color: guard.open.length ? 'var(--alert-ink)' : 'var(--ink-3)' }">
-            守卫提醒
+      <section class="assistant-section assistant-guard" aria-label="守卫提醒">
+        <header class="assistant-heading">
+          <h2>守卫提醒</h2>
+          <button class="assistant-link" type="button" @click="openGuard()">
+            查看全部<AppIcon name="chevron" :size="13" />
+          </button>
+        </header>
+        <button
+          v-for="issue in guardRows" :key="issue.id" type="button" class="issue-row"
+          :data-severity="issue.severity" @click="openGuard(issue)"
+        >
+          <span class="issue-meta">
+            <span><small v-if="issue.severity === 'high'">优先核对 · </small>{{ issue.category }}</span>
+            <small>{{ issue.chapterId === project.activeId ? '本章' : issue.chapterRef }}</small>
           </span>
-          <button class="wk-btn wk-btn-xs" type="button" @click="router.push(toProject('guard'))">
-            全部 {{ guard.open.length }}
-          </button>
-        </div>
-
-        <div :style="{ display: 'grid', gap: '6px' }">
-          <button
-            v-for="i in guard.topThree"
-            :key="i.id"
-            type="button"
-            :style="{
-              display: 'grid', gap: '3px', width: '100%', textAlign: 'left', cursor: 'pointer',
-              padding: '6px var(--u2)', fontSize: 'var(--fs-sm)', lineHeight: 1.55,
-              background: 'var(--panel-sunken)', border: 0,
-              borderLeft: '2px solid ' + (i.severity === 'high' ? 'var(--alert)' : 'var(--ink-4)')
-            }"
-            @click="router.push(toProject('guard'))"
-          >
-            <span class="row" :style="{ gap: '6px' }">
-              <span class="pill" :class="i.severity === 'high' ? 'pill-alert' : ''">
-                {{ i.severity === 'high' ? '高' : '中' }}
-              </span>
-              <span :style="{ fontWeight: 700, color: 'var(--ink)' }">{{ i.category }}</span>
-              <span :style="{ marginLeft: 'auto', color: 'var(--ink-4)' }">{{ i.chapterRef }}</span>
-            </span>
-            <span :style="{ color: 'var(--ink-2)' }">{{ i.title }}</span>
-          </button>
-          <p v-if="!guard.open.length" :style="{ margin: 0, color: 'var(--ink-3)' }">暂无提醒。</p>
-        </div>
+          <span>{{ issue.title }}</span>
+        </button>
+        <p v-if="!guardRows.length" class="assistant-empty">
+          {{ guard.scanning ? '检查中…' : guard.overview.completed ? '暂无待处理的提醒。' : '暂无检查记录。' }}
+        </p>
       </section>
     </template>
 
     <template v-else-if="tab === 'long'">
       <div class="wk-head"><span>长篇分段</span><span class="wk-head-push">整本可累计至 100 万字</span><button class="draft-refresh" type="button" title="刷新长篇计划" aria-label="刷新长篇计划" @click="loadLongPlan"><AppIcon name="restore" :size="14" /></button></div>
       <section class="long-generation-card" aria-label="长篇分段生成">
-        <p class="long-generation-intro">当前计划只生成这一章；整本百万字通过多章累计。每章拆成可恢复的小段，逐段校验后再合并到候选区，关闭页面也不会丢失已保存的段落。</p>
+        <p class="long-generation-intro">本章可以分段生成，逐段核对后再合并到候选区。离开页面后，可从已保存的进度继续。</p>
         <div class="long-generation-fields">
           <label><span>目标字数</span><input v-model.number="longTargetWords" type="number" min="800" max="1000000" step="1000" :disabled="longPlanLocked" /></label>
           <label><span>每段字数</span><input v-model.number="longSegmentWords" type="number" min="800" max="32000" step="200" :disabled="longPlanLocked" /></label>
@@ -1370,9 +1361,125 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .assistant-tabs .wk-tab[aria-selected="true"] { color: var(--primary); }
 .assistant-count { color: var(--primary); font: 600 var(--fs-xs)/1 var(--font-ui); }
 .assistant-pane :deep(.wk-head) { position: static; font-size: var(--fs-sm); }
+.assistant-section {
+  margin-inline: var(--u5);
+  padding-block: var(--u4);
+  border-bottom: var(--hair) solid var(--line);
+}
+.assistant-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--u2);
+}
+.assistant-heading h2 {
+  margin: 0;
+  font: 650 var(--fs-md)/1.6 var(--font-ui);
+  color: var(--ink);
+}
+.assistant-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--u1);
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  color: var(--primary);
+  background: transparent;
+  font: 500 var(--fs-sm)/1.5 var(--font-ui);
+  cursor: pointer;
+}
+.assistant-link:hover { color: var(--primary-hover); text-decoration: underline; text-underline-offset: 4px; }
+.assistant-link:disabled { color: var(--ink-3); text-decoration: none; cursor: default; }
+.assistant-empty, p.assistant-warning { margin: var(--u2) 0 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.8; }
+.plan-beats { margin: var(--u3) 0 var(--u1); padding: 0; list-style: none; }
+.plan-beats li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: var(--u2);
+  position: relative;
+  padding-bottom: var(--u3);
+  color: var(--ink);
+  line-height: 1.8;
+}
+.plan-beats li:last-child { padding-bottom: 0; }
+.plan-beats li:not(:last-child)::after {
+  position: absolute;
+  content: "";
+  top: 23px;
+  bottom: 0;
+  left: 9px;
+  border-left: var(--hair) solid var(--primary-line);
+}
+.plan-beats li > span:first-child {
+  color: var(--primary);
+  font: 600 var(--fs-sm)/23px var(--font-mono);
+  text-align: center;
+}
+.plan-beats li > span:last-child { white-space: pre-line; }
+.plan-expand { margin: var(--u1) 0 0 26px; }
+.plan-expand svg { transform: rotate(90deg); }
+.plan-expand[aria-expanded="true"] svg { transform: rotate(-90deg); }
+.assistant-details { color: var(--ink-2); font-size: var(--fs-sm); }
+.assistant-details summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--u1);
+  min-height: 36px;
+  cursor: pointer;
+  list-style: none;
+}
+.assistant-details summary::-webkit-details-marker { display: none; }
+.assistant-details summary:hover { color: var(--primary); }
+.assistant-details summary > :first-child { flex-shrink: 0; }
+.assistant-details summary > :nth-child(2) { margin-left: auto; text-align: right; }
+.assistant-details summary > svg { flex: none; color: var(--primary); }
+.assistant-details[open] summary > svg { transform: rotate(90deg); }
+.assistant-metric { font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.assistant-pane .assistant-warning { color: var(--alert-ink); }
+.generation-settings { margin-bottom: var(--u2); }
+.generation-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--u3);
+  padding-block: var(--u2);
+}
+.generation-fields label { display: grid; gap: var(--u1); }
+.generation-fields .wk-input { min-width: 0; font-size: var(--fs-sm); }
+.generation-fields > div { grid-column: 1 / -1; }
+.generation-fields .row-between > :last-child { max-width: 75%; text-align: right; }
+.context-budget { padding-block: var(--u1); }
+.context-budget[open] { padding-bottom: var(--u4); }
+.budget-layer { display: grid; gap: var(--u1); margin-top: var(--u2); }
+.assistant-guard { border-bottom: 0; }
+.issue-row {
+  display: grid;
+  gap: var(--u1);
+  width: 100%;
+  padding: var(--u3) 0;
+  border: 0;
+  border-bottom: var(--hair) solid var(--line);
+  background: transparent;
+  color: var(--ink-2);
+  text-align: left;
+  font: var(--fs)/1.7 var(--font-ui);
+  cursor: pointer;
+}
+.issue-row:last-child { border: 0; }
+.issue-row:hover { color: var(--primary); }
+.issue-meta { display: flex; align-items: baseline; justify-content: space-between; gap: var(--u2); }
+.issue-meta span { flex: none; max-width: 60%; color: var(--ink); font-size: var(--fs-sm); font-weight: 600; }
+.issue-meta > small { text-align: right; font-size: var(--fs-xs); color: var(--ink-3); }
+.issue-meta span small { font: inherit; }
+.issue-row[data-severity="high"] .issue-meta span { color: var(--alert-ink); }
 @container (max-width: 288px) {
   .assistant-tabs { padding-inline: var(--u1); }
   .assistant-tabs .wk-tab { padding: 0 2px; font-size: var(--fs-sm); }
+  .assistant-section { margin-inline: var(--u3); }
+  .assistant-details summary { min-height: 40px; }
+  .assistant-metric { font-size: var(--fs-xs); }
 }
 @media (max-width: 840px) {
   .assistant-tabs { padding-right: 32px; }
@@ -1519,7 +1626,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
   border-top: var(--hair) solid var(--line);
   border-bottom: var(--hair) solid var(--line);
 }
-.draft-review-tools { display: flex; justify-content: flex-end; gap: var(--u2); }
+.draft-review-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--u2); }
 .draft-segments { display: grid; gap: var(--u2); max-height: min(52vh, 520px); overflow: auto; }
 .draft-segment {
   display: grid;
@@ -1532,12 +1639,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .draft-segment[data-decision='rejected'] { color: var(--ink-4); border-left-color: var(--alert); }
 .draft-segment p { margin: 0; font-family: var(--font-serif); font-size: var(--fs); line-height: 1.85; white-space: pre-wrap; }
 .draft-segment[data-decision='rejected'] p { text-decoration: line-through; }
-.draft-segment footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--u2); color: var(--ink-4); font-size: var(--fs-xs); }
+.draft-segment footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--u2); color: var(--ink-3); font-size: var(--fs-xs); }
 .draft-segment footer span { margin-right: auto; }
 .draft-segment footer button { padding: 2px 5px; color: var(--ink-2); background: transparent; border: 0; cursor: pointer; }
 .draft-segment footer button:hover { color: var(--ink); background: var(--panel); }
 .draft-segment footer button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
-.long-generation-card { display: grid; gap: var(--u4); padding: var(--u3); border: var(--hair) solid var(--line-strong); background: var(--panel-sunken); }
+.long-generation-card { display: grid; gap: var(--u4); padding: var(--u4); }
 .long-generation-intro { margin: 0; color: var(--ink-3); font-size: var(--fs-sm); line-height: 1.7; }
 .long-generation-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--u3); }
 .long-generation-fields label, .long-generation-instruction { display: grid; gap: 5px; color: var(--ink-3); font-size: var(--fs-xs); }
@@ -1550,7 +1657,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .long-generation-progress-bar { height: 5px; overflow: hidden; background: var(--line); border-radius: 2px; }
 .long-generation-progress-bar span { display: block; height: 100%; background: var(--primary); transition: width .25s ease; }
 .long-generation-segments { display: grid; gap: 5px; max-height: 250px; overflow: auto; }
-.long-generation-segment { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: var(--u2); min-height: 42px; padding: 6px 8px; border: var(--hair) solid var(--line); background: var(--paper); }
+.long-generation-segment { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: var(--u2); min-height: 42px; padding: 6px 8px; border-bottom: var(--hair) solid var(--line); }
 .long-generation-segment[data-status='running'] { border-left: 3px solid var(--primary); }
 .long-generation-segment[data-status='ready'], .long-generation-segment[data-status='accepted'] { border-left: 3px solid var(--success); }
 .long-generation-segment[data-status='failed'] { border-left: 3px solid var(--alert); }
@@ -1562,7 +1669,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .long-generation-actions { display: flex; flex-wrap: wrap; gap: var(--u2); }
 @media (max-width: 420px) { .long-generation-fields { grid-template-columns: 1fr; } }
 .draft-warning { margin: 0; color: var(--alert-ink); font-size: var(--fs-sm); line-height: 1.6; }
-.draft-actions { display: flex; justify-content: flex-end; gap: var(--u2); }
+.draft-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--u2); }
 .generation-recovery {
   display: grid;
   gap: 7px;
@@ -1597,7 +1704,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
   cursor: pointer;
 }
 .context-mode-control button:first-child { border-left: 0; }
-.context-mode-control button[aria-checked='true'] { color: var(--ink); background: var(--panel-sunken); font-weight: 700; }
+.context-mode-control button[aria-checked='true'] { color: var(--primary); background: var(--primary-soft); font-weight: 700; }
 .context-mode-control button:focus-visible { position: relative; outline: 2px solid var(--primary); outline-offset: -2px; }
 .quick-notes { padding: var(--u3); }
 .quick-note-form { padding-bottom: var(--u4); border-bottom: var(--hair) solid var(--line-strong); }
