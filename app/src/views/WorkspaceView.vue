@@ -335,24 +335,38 @@ watch(crumb, (v) => {
 }, { immediate: true })
 onActivated(() => shell.setCrumb(crumb.value))
 
+let layout: 'overlay' | 'single' | 'wide' | undefined
 function syncViewport() {
-  const compact = window.innerWidth <= 840
+  const next = window.innerWidth <= 840 ? 'overlay' : window.innerWidth <= 1200 ? 'single' : 'wide'
   mobileReadOnly.value = window.innerWidth <= 700
   editor.value?.setEditable(bodyReady.value && !mobileReadOnly.value && !largeChapter.value, false)
-  if (compact) {
+  if (next === layout) return
+  const previous = layout
+  layout = next
+  if (shell.zen) return
+  if (next === 'overlay') {
     shell.leftOpen = false
     shell.rightOpen = false
-  } else if (window.innerWidth <= 1200) {
-    shell.rightOpen = false
+  } else {
+    if (previous === 'overlay') shell.leftOpen = true
+    if (next === 'single') shell.rightOpen = false
+    else if (previous) shell.rightOpen = true
   }
 }
 
+// 窄屏只展开一侧，命令面板、快捷键、退出纯净模式同样遵守这个宽度限制。
+watch(() => [shell.leftOpen, shell.rightOpen] as const, ([left, right], [, wasRight]) => {
+  if (layout === 'wide' || !left || !right) return
+  if (wasRight) shell.rightOpen = false
+  else shell.leftOpen = false
+})
+
 function openPanel(side: 'left' | 'right') {
   if (side === 'left') {
-    if (window.innerWidth <= 840) shell.rightOpen = false
+    if (layout !== 'wide') shell.rightOpen = false
     shell.leftOpen = true
   } else {
-    if (window.innerWidth <= 840) shell.leftOpen = false
+    if (layout !== 'wide') shell.leftOpen = false
     shell.rightOpen = true
   }
 }
@@ -1103,7 +1117,7 @@ function openActiveSceneGuard() {
         <AppIcon name="close" />
       </button>
       <ChapterPanel v-if="shell.leftOpen" :create-chapter-action="createChapter" @pick="handleChapterPick" />
-      <button v-else class="wk-stub" type="button" title="展开章节栏 ⌘B" @click="shell.leftOpen = true">
+      <button v-else class="wk-stub" type="button" title="展开章节栏" @click="openPanel('left')">
         章节 {{ store.chapters.length }}
       </button>
     </aside>
@@ -1111,6 +1125,9 @@ function openActiveSceneGuard() {
     <!-- 中：正文。这一栏永不卸载 -->
     <main ref="paper" class="wk-pane wk-pane-paper">
       <div class="paper-bar">
+        <button v-if="shell.leftOpen" type="button" class="panel-collapse icon-button" title="收起章节栏" aria-label="收起章节栏" @click="shell.leftOpen = false">
+          <AppIcon name="panel-left" :size="18" />
+        </button>
         <button class="paper-panel-toggle paper-panel-toggle-left" type="button" title="打开章节" @click="openPanel('left')">
           章节
         </button>
@@ -1150,6 +1167,9 @@ function openActiveSceneGuard() {
         </button>
         <button class="paper-panel-toggle paper-panel-toggle-right" type="button" :title="mobileReadOnly ? '打开灵感速记' : '打开 AI 面板'" @click="openPanel('right')">
           {{ mobileReadOnly ? '速记' : 'AI' }}
+        </button>
+        <button v-if="shell.rightOpen" type="button" class="panel-collapse icon-button" title="收起助手栏" aria-label="收起助手栏" @click="shell.rightOpen = false">
+          <AppIcon name="panel-right" :size="18" />
         </button>
       </div>
 
@@ -1354,7 +1374,7 @@ function openActiveSceneGuard() {
         @decide-review="decideReview"
         @locate-review-comment="locateReviewComment"
       />
-      <button v-else class="wk-stub" type="button" :title="mobileReadOnly ? '打开灵感速记' : '展开 AI 面板 ⌘J'" @click="shell.rightOpen = true">
+      <button v-else class="wk-stub" type="button" :title="mobileReadOnly ? '打开灵感速记' : '展开 AI 面板'" @click="openPanel('right')">
         {{ mobileReadOnly ? '灵感速记' : 'AI 面板' }}
       </button>
     </aside>
@@ -1396,6 +1416,9 @@ function openActiveSceneGuard() {
 .paper-bar .paper-stats { font-variant-numeric: tabular-nums; }
 .paper-bar-tab { padding-inline: 4px; }
 .paper-bar-tab[aria-selected="true"] { color: var(--primary); }
+@media (max-width: 840px) {
+  .paper-bar .panel-collapse { display: none; }
+}
 .chapter-heading, .chapter-end, .wk-pane-paper .prose, .wk-pane-paper .large-reader-body {
   width: 100%; max-width: var(--prose-w); margin-inline: auto; padding: 0 var(--gutter);
 }

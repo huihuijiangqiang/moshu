@@ -32,6 +32,8 @@ export type IconName =
   | 'moon'
   | 'logout'
   | 'bookmark'
+  | 'panel-left'
+  | 'panel-right'
   | 'agent'
 
 /**
@@ -71,5 +73,7 @@ export const ICON_PATHS: Record<IconName, string> = {
   moon: 'M16.8 12.2A7.4 7.4 0 0 1 7.8 3.2a7.3 7.3 0 1 0 9 9z',
   logout: 'M9 3H3v14h6M8 10h9m-3.5-3.5L17 10l-3.5 3.5',
   bookmark: 'M5 3h10v14l-5-3.8L5 17z',
+  'panel-left': 'M2.5 3.5h15v13h-15zM7.5 3.5v13M5 7v1M5 11v1',
+  'panel-right': 'M2.5 3.5h15v13h-15zM12.5 3.5v13M15 7v1M15 11v1',
   agent: 'M5 4.5h10a2 2 0 012 2v7a2 2 0 01-2 2h-3l-2 2-2-2H5a2 2 0 01-2-2v-7a2 2 0 012-2zM6.5 9h.1M10 9h.1M13.5 9h.1'
 }

@@ -89,6 +89,7 @@ const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 const pageLabel = computed(() => rail.value.find(r => isCurrent(r.to))?.label
   ?? (route.path === '/projects/new' ? '新建作品' : '工作台'))
 watch(() => route.fullPath, () => menu.value?.close())
+watch(() => route.path, () => shell.setCrumb(''), { flush: 'sync' })
 
 const goalPct = computed(() => {
   const p = project.project
@@ -181,7 +182,7 @@ async function signOut() {
     <div class="shell-main" :data-library="library" :data-project="inProject">
       <header v-if="!library" class="topbar">
         <span class="topbar-title" :title="inProject ? project.project?.title : pageLabel">{{ inProject ? (project.project?.title ?? '加载作品…') : pageLabel }}</span>
-        <template v-if="shell.crumb && shell.crumb !== pageLabel">
+        <template v-if="inProject && shell.crumb">
           <span class="topbar-sep" />
           <span class="topbar-crumb">{{ shell.crumb }}</span>
         </template>

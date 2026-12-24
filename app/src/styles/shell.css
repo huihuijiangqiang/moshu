@@ -43,6 +43,7 @@ body { font-family: var(--font-ui); font-size: var(--fs); }
   gap: 10px;
   color: var(--ink);
   text-decoration: none;
+  border: 0;
 }
 .rail-mark img { width: 34px; height: 34px; }
 .rail-mark strong, .rail-group, .rail-long { display: none; }
@@ -482,7 +483,7 @@ body { font-family: var(--font-ui); font-size: var(--fs); }
 .ai-bar button { height: 32px; padding: 0 var(--u3); font-size: var(--fs-sm); color: var(--ink-2); }
 .ai-bar button + button { border-left: var(--hair) solid var(--line); }
 .ai-bar button:hover:not([data-primary='true']) { background: var(--panel-sunken); color: var(--ink); }
-.ai-bar button[data-primary='true'] { background: var(--primary); color: var(--on-alert); }
+.ai-bar button[data-primary='true'] { background: var(--primary); color: var(--on-primary); }
 
 .suggest {
   min-width: 240px;
