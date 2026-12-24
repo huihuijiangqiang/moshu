@@ -14,6 +14,18 @@ describe('mock shelf project creation', () => {
     storage.clear()
   })
 
+  it('lists demo works by recency and agrees with the active manuscript and its daily goals', async () => {
+    const books = await shelfApi.listBooks()
+    expect(books.map((book) => book.id)).toEqual(['p1', 'p3', 'p5', 'p4', 'p2'])
+    const project = await mockApi.getProject('p1')
+    const chapters = await mockApi.listChapters('p1')
+    expect(books[0]?.lastChapterTitle).toBe(chapters.find((chapter) => chapter.status === 'drafting')?.title)
+    expect(books[0]?.dailyGoal).toBe(project.dailyGoal)
+    expect(books[0]?.todayWords).toBe(project.dailyWords)
+    expect(books[0]).not.toHaveProperty('progress')
+    expect(books[0]).not.toHaveProperty('targetWords')
+  })
+
   it('keeps a created female farming project and its chapter outlines', async () => {
     const book = await shelfApi.createBook({
       title: '春日田园记',

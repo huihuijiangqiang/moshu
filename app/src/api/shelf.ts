@@ -1,5 +1,5 @@
 import { USE_MOCK, request } from './http'
-import { shelfApi as mockShelfApi, type ShelfBook } from './mock/shelf'
+import { compareShelfUpdates, shelfApi as mockShelfApi, type ShelfBook } from './mock/shelf'
 
 export type { ShelfBook } from './mock/shelf'
 
@@ -46,12 +46,13 @@ interface ProjectCreateDto {
   id: string
   title: string
   genre: string | null
+  created_at: string
   target_words_daily: number
   volumes: Array<{ id: string; title: string; idx: number }>
   first_chapter_id?: string | null
 }
 
-const coverTones: ShelfBook['coverTone'][] = ['mountain', 'city', 'river', 'spring', 'space']
+const updatedDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' })
 
 function statusFromDto(status: string, chapters: number): ShelfBook['status'] {
   if (status === 'archived') return 'archived'
@@ -59,36 +60,33 @@ function statusFromDto(status: string, chapters: number): ShelfBook['status'] {
   return chapters === 0 ? 'planning' : 'ongoing'
 }
 
-function shelfBookFromDto(dto: ProjectListDto, index: number): ShelfBook {
-  const status = statusFromDto(dto.status, dto.chapters)
-  const targetWords = status === 'finished'
-    ? Math.max(dto.words, 1)
-    : Math.max(100_000, Math.ceil(dto.words / 100_000) * 100_000)
-  const touched = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' })
-    .format(new Date(dto.updated_at))
+function shelfBookFromDto(dto: ProjectListDto): ShelfBook {
+  const lastChapterTitle = dto.last_chapter_title?.trim() || undefined
+  const timestamp = Date.parse(dto.updated_at)
+  const touched = Number.isFinite(timestamp) ? updatedDate.format(timestamp) : ''
 
   return {
     id: dto.id,
     title: dto.title,
     genre: dto.genre ?? '题材待补充',
-    status,
+    status: statusFromDto(dto.status, dto.chapters),
     words: dto.words,
     chapters: dto.chapters,
     codexCount: dto.codex_count,
     guardOpen: dto.guard_open,
-    lastTouched: `${touched} · ${dto.last_chapter_title ?? '更新作品资料'}`,
-    targetWords,
-    dailyGoal: dto.target_words_daily,
-    progress: status === 'finished' ? 100 : Math.min(99, Math.round((dto.words / targetWords) * 100)),
-    todayWords: dto.today_words,
-    coverTone: coverTones[index % coverTones.length]
+    updatedAt: Number.isFinite(timestamp) ? dto.updated_at : undefined,
+    lastChapterTitle,
+    lastTouched: [touched, lastChapterTitle].filter(Boolean).join(' · '),
+    dailyGoal: dto.target_words_daily || undefined,
+    todayWords: dto.today_words
   }
 }
 
 const realShelfApi = {
   async listBooks(): Promise<ShelfBook[]> {
     const rows = await request<ProjectListDto[]>('/projects')
-    return rows.map(shelfBookFromDto)
+    // 接口按作品资料更新时间返回，但每行的 updated_at 还计入了章节更新。
+    return rows.map(shelfBookFromDto).sort(compareShelfUpdates)
   },
 
   async createBook(input: CreateBookInput): Promise<ShelfBook> {
@@ -118,15 +116,13 @@ const realShelfApi = {
       genre: project.genre ?? '题材待补充',
       status: 'planning',
       words: 0,
-      chapters: 1,
+      chapters: input.chapters?.length || 1,
       codexCount: [input.protagonist, input.coreHook].filter((value) => value.trim()).length,
       guardOpen: 0,
+      updatedAt: project.created_at,
       lastTouched: '刚刚 · 创建故事骨架',
-      targetWords: 600_000,
-      dailyGoal: project.target_words_daily,
-      progress: 0,
-      todayWords: 0,
-      coverTone: 'mountain'
+      dailyGoal: project.target_words_daily || undefined,
+      todayWords: 0
     }
   },
 
@@ -149,7 +145,7 @@ const realShelfApi = {
       title: project.title,
       genre: project.genre ?? '题材待补充',
       status: statusFromDto(project.status, existing.chapters),
-      dailyGoal: project.target_words_daily
+      dailyGoal: project.target_words_daily || undefined
     }
   }
 }
