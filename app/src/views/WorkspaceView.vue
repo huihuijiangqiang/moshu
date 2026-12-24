@@ -72,10 +72,22 @@ let reviewHighlightTimer: ReturnType<typeof setTimeout> | null = null
 let sentenceHighlightTimer: ReturnType<typeof setTimeout> | null = null
 let locateParagraphId: string | null = null
 let suppressRouteCleanupWatch = false
-let editorChapterId: string | null = null
+const loadedChapter = ref<string | null>(null)
+const bodyFailed = ref(false)
+const bodyAttempt = ref(0)
+const bodyReady = computed(() => !!store.activeId && loadedChapter.value === store.activeId &&
+  store.active?.content !== undefined && !bodyFailed.value)
+async function retryBody() {
+  if (!store.project && typeof route.params.projectId === 'string') {
+    try { await store.load(route.params.projectId) } catch { bodyFailed.value = true }
+  } else {
+    bodyAttempt.value++
+  }
+}
 
 const editor = useNovelEditor(largeChapter.value ? '' : html.value, (next, chars) => {
-  if (largeChapter.value || !editorChapterId || editorChapterId !== store.activeId) return
+  const editorChapterId = loadedChapter.value
+  if (!bodyReady.value || largeChapter.value || !editorChapterId) return
   html.value = next
   store.setWords(editorChapterId, chars)
   store.setContent(editorChapterId, next)
@@ -163,7 +175,7 @@ function highlightSentenceParagraph(paragraphId: string) {
 
 // 切章或跨页打开指定章节：正文返回后再写入同一个编辑器实例。
 watch(
-  [() => store.activeId, () => store.chapters.length, requestedChapterId, requestedSceneId, () => route.path, projectId],
+  [() => store.activeId, () => store.chapters.length, requestedChapterId, requestedSceneId, () => route.path, projectId, bodyAttempt],
   async ([activeId, , requestedId, requestedScene]) => {
     if (route.path !== toProject('write') || projectId.value !== route.params.projectId || !activeId) {
       chapterLoadSequence++
@@ -176,6 +188,7 @@ watch(
     if (suppressRouteCleanupWatch && !requestedId) return
     const sequence = ++chapterLoadSequence
     manuscriptPosition.detach()
+    bodyFailed.value = false
     const explicit = !!(requestedId || requestedScene || route.query.paragraph || autoGenerateRequested.value || locateParagraphId)
     const resumeId = manuscriptPosition.enter(store.chapters, explicit)
     const id = requestedId && store.chapters.some((chapter) => chapter.id === requestedId)
@@ -186,13 +199,21 @@ watch(
       return
     }
     // Re-entering a kept-alive editor must not replace unsaved text or AI candidates.
-    if (!explicit && editorChapterId === id && store.active?.content === html.value) {
+    if (!explicit && loadedChapter.value === id && store.active?.content === html.value) {
       await nextTick()
       if (!disposed && sequence === chapterLoadSequence) await manuscriptPosition.attach(true)
       return
     }
     const sentenceTarget = requestedId === id ? sentenceRouteTarget() : null
-    await store.openChapter(id)
+    loadedChapter.value = null
+    editor.value?.setEditable(false, false)
+    try {
+      await store.openChapter(id)
+      if (store.activeId === id && typeof store.active?.content !== 'string') throw new Error('missing_chapter_body')
+    } catch {
+      if (!disposed && sequence === chapterLoadSequence && store.activeId === id) bodyFailed.value = true
+      return
+    }
     if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
 
     if (requestedScene && requestedId === id) {
@@ -208,8 +229,17 @@ watch(
       activeScene.value = null
     }
 
-    const content = store.chapters.find((chapter) => chapter.id === id)?.content ?? ''
-    await prepareChapter(id, content)
+    const content = store.active?.content
+    if (typeof content !== 'string') {
+      bodyFailed.value = true
+      return
+    }
+    try {
+      await prepareChapter(id, content)
+    } catch {
+      if (!disposed && sequence === chapterLoadSequence && store.activeId === id) bodyFailed.value = true
+      return
+    }
     if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
     const currentEditor = editor.value
     if (!currentEditor || currentEditor.isDestroyed) return
@@ -295,7 +325,7 @@ watch(crumb, (v) => shell.setCrumb(v), { immediate: true })
 function syncViewport() {
   const compact = window.innerWidth <= 840
   mobileReadOnly.value = window.innerWidth <= 700
-  editor.value?.setEditable(!mobileReadOnly.value && !largeChapter.value)
+  editor.value?.setEditable(bodyReady.value && !mobileReadOnly.value && !largeChapter.value, false)
   if (compact) {
     shell.leftOpen = false
     shell.rightOpen = false
@@ -374,6 +404,7 @@ async function handleChapterReplaced(event: Event) {
 }
 
 function handleWorkspaceShortcut(event: KeyboardEvent) {
+  if (route.path !== toProject('write')) return
   if (!mobileReadOnly.value && (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     void openTextReplacement()
@@ -412,6 +443,8 @@ const cols = computed(() => {
 })
 
 const saveLabel = computed(() => {
+  if (bodyFailed.value) return '读取失败'
+  if (!bodyReady.value) return store.activeId ? '读取中…' : '—'
   switch (saveState.value) {
     case 'saving':
       return '保存中…'
@@ -513,15 +546,15 @@ function replaceEditorContent(content: string, rev?: number) {
     readerPage.value = 1
     largeChapter.value = true
     currentEditor.commands.setContent('', { emitUpdate: false })
-    currentEditor.setEditable(false)
+    currentEditor.setEditable(false, false)
   } else {
     readerParagraphs.value = []
     readerPage.value = 1
     largeChapter.value = false
-    currentEditor.setEditable(!mobileReadOnly.value)
+    currentEditor.setEditable(!mobileReadOnly.value, false)
     currentEditor.commands.setContent(content, { emitUpdate: false })
   }
-  editorChapterId = id
+  loadedChapter.value = id
   html.value = content
   store.setContent(id, content, rev)
 }
@@ -770,6 +803,7 @@ function attachDraftIdentity(meta: { draftId?: string }) {
 }
 
 function editorActionBlocked() {
+  if (!bodyReady.value) return true
   if (!largeChapter.value) return false
   generationError.value = '本章已切换分页阅读，不能直接编辑或插入候选。请先将正文拆成常规章节。'
   return true
@@ -1032,13 +1066,6 @@ function openActiveSceneGuard() {
 
     <!-- 中：正文。这一栏永不卸载 -->
     <main class="wk-pane wk-pane-paper">
-      <div v-if="store.loading && !store.active" class="workspace-loading" role="status" aria-live="polite">
-        <span class="workspace-loading-mark" aria-hidden="true" />
-        <div>
-          <strong>正在打开作品</strong>
-          <span>正文先加载，设定库与守卫随后同步。</span>
-        </div>
-      </div>
       <div class="paper-bar">
         <button class="paper-panel-toggle paper-panel-toggle-left" type="button" title="打开章节" @click="openPanel('left')">
           章节
@@ -1163,7 +1190,22 @@ function openActiveSceneGuard() {
         <button v-if="!mobileReadOnly" class="wk-btn wk-btn-xs" type="button" @click="retrySave">重试保存</button>
       </div>
 
-      <section v-if="largeChapter && paneTab === 'body'" class="large-reader" aria-label="超长章节分页阅读">
+      <div v-if="paneTab === 'body' && !bodyReady" class="workspace-loading">
+        <template v-if="bodyFailed || (!store.loading && !store.project)">
+          <strong role="alert">正文暂时无法加载</strong>
+          <button type="button" class="wk-btn" @click="retryBody">重新加载</button>
+        </template>
+        <template v-else-if="!store.loading && !store.chapters.length">
+          <strong>还没有章节</strong>
+          <button type="button" class="wk-btn" @click="router.push(toProject('outline'))">打开大纲</button>
+        </template>
+        <template v-else>
+          <span class="workspace-loading-mark" aria-hidden="true" />
+          <strong role="status">{{ store.active ? '正在读取正文…' : '正在打开作品…' }}</strong>
+        </template>
+      </div>
+
+      <section v-if="bodyReady && largeChapter && paneTab === 'body'" class="large-reader" aria-label="超长章节分页阅读">
         <div class="large-reader-nav">
           <div class="large-reader-status">
             <strong>分页阅读</strong>
@@ -1181,9 +1223,9 @@ function openActiveSceneGuard() {
       </section>
 
       <!-- v-show 而非 v-if：编辑器不能因为切标签被卸载 -->
-      <div v-show="paneTab === 'body' && !largeChapter" class="prose">
+      <div v-show="bodyReady && paneTab === 'body' && !largeChapter" class="prose">
         <EditorContent :editor="editor" />
-        <AiFloatingBar v-if="!mobileReadOnly && !largeChapter" @run="runInline" />
+        <AiFloatingBar v-if="bodyReady && !mobileReadOnly && !largeChapter" @run="runInline" />
       </div>
 
       <div v-if="paneTab === 'outline'" class="prose" :style="{ paddingTop: 'var(--u6)' }">
@@ -1215,6 +1257,7 @@ function openActiveSceneGuard() {
       </button>
       <AiSidePanel
         v-if="shell.rightOpen"
+        :inert="!bodyReady && !mobileReadOnly"
         :generating="generating"
         :generation-error="generationError"
         :generation-error-code="generationErrorCode"
@@ -1321,8 +1364,7 @@ function openActiveSceneGuard() {
 .mobile-readonly-banner button:hover { color: var(--paper); background: var(--primary); }
 .workspace-action-error { display: flex; align-items: center; justify-content: space-between; gap: var(--u3); padding: 7px var(--u4); color: var(--alert-ink); background: var(--alert-soft); border-bottom: var(--hair) solid var(--alert-line); font-size: var(--fs-sm); line-height: 1.5; }
 .workspace-action-error button { flex: none; padding: 2px 6px; color: var(--alert-ink); background: transparent; border: var(--hair) solid var(--alert); border-radius: 3px; font-size: var(--fs-xs); cursor: pointer; }
-.workspace-loading { position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--ink-2); background: color-mix(in srgb, var(--paper) 94%, transparent); pointer-events: none; }
-.workspace-loading > div { display: grid; gap: 4px; }
+.workspace-loading { min-height: 38vh; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--ink-2); }
 .workspace-loading strong { color: var(--ink); font-size: var(--fs-sm); }
 .workspace-loading span { color: var(--ink-3); font-size: var(--fs-xs); }
 .workspace-loading-mark { width: 15px; height: 15px; border: 2px solid var(--line-strong); border-top-color: var(--primary); border-radius: 50%; animation: workspace-loading-spin 720ms linear infinite; }

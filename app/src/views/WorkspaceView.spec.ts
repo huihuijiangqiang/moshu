@@ -262,6 +262,42 @@ describe('mobile writing workspace', () => {
     wrapper.unmount()
   })
 
+  it('protects a pending or failed body and retries without treating it as an empty manuscript', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/projects/:projectId/write', component: WorkspaceView }]
+    })
+    await router.push('/projects/p1/write')
+    const store = useProjectStore()
+    await store.load('p1')
+    const chapter = store.active!
+    chapter.content = undefined
+    let fail!: () => void
+    vi.spyOn(contentApi, 'getChapter')
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('network')) }))
+      .mockResolvedValueOnce({ ...chapter, content: '<p>恢复的章节</p>', rev: 7 })
+    const changes = vi.spyOn(store, 'setWords')
+    const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
+    await flushPromises()
+    expect(wrapper.get('.workspace-loading').text()).toContain('正在读取正文')
+    expect(wrapper.get('.ProseMirror').attributes('contenteditable')).toBe('false')
+    expect(wrapper.find('.ai-bar').exists()).toBe(false)
+    fail()
+    await flushPromises()
+    expect(wrapper.get('.workspace-loading').text()).toContain('正文暂时无法加载')
+    expect(chapter.content).toBeUndefined()
+    await wrapper.get('.workspace-loading button').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('.ProseMirror').text()).toContain('恢复的章节'))
+    expect(wrapper.get('.ProseMirror').attributes('contenteditable')).toBe('true')
+    window.dispatchEvent(new Event('resize'))
+    await flushPromises()
+    expect(changes).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('recovers when continuing a failed draft is rejected before streaming starts', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     const pinia = createPinia()
@@ -297,6 +333,7 @@ describe('mobile writing workspace', () => {
 
     const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
     await flushPromises()
+    await vi.waitFor(() => expect(wrapper.find('.workspace-loading').exists()).toBe(false))
     const draftsTab = wrapper.findAll('.wk-tab').find((button) => button.text().includes('候选'))
     if (!draftsTab) throw new Error('draft tab not found')
     await draftsTab.trigger('click')
