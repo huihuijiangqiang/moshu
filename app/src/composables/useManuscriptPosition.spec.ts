@@ -138,6 +138,21 @@ describe('manuscript positions', () => {
     second.wrapper.unmount()
   })
 
+  it('restores the viewport of a cached editor when the browser resets it while detached', async () => {
+    const { router, editor, pane, wrapper } = await open()
+    editor.commands.setTextSelection(6)
+    pane.scrollTop = 1260
+    pane.dispatchEvent(new Event('scroll'))
+    await router.push('/workspace')
+    await flushPromises()
+    pane.scrollTop = 0
+    await router.push('/projects/p1/write')
+    await flushPromises()
+    expect(editor.state.selection.head).toBe(6)
+    expect(pane.scrollTop).toBe(1260)
+    wrapper.unmount()
+  })
+
   it('keeps the current manuscript intact on a round trip through the shelf and skips unsaved offsets', async () => {
     const { router, editor, pane, wrapper } = await open()
     vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 4 })

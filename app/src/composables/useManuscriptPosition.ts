@@ -148,19 +148,23 @@ export function useManuscriptPosition(options: PositionOptions) {
     bound = current
     const saved = resume
     resume = null
-    const matching = !keepViewport && saved && saved.chapterId === chapter.id && saved.revision !== undefined &&
+    const matching = saved && saved.chapterId === chapter.id && saved.revision !== undefined &&
       saved.revision === chapter.rev && options.clean() && options.bodyVisible()
-    if (matching && options.largeChapter.value && saved.page) {
+    if (!keepViewport && matching && options.largeChapter.value && saved.page) {
       options.setPage(saved.page)
       await nextTick()
       if (bound !== current) return
-    } else if (matching && !options.largeChapter.value && saved.cursor !== undefined) {
+    } else if (!keepViewport && matching && !options.largeChapter.value && saved.cursor !== undefined) {
       const doc = editor.state.doc
       if (saved.cursor <= doc.content.size && doc.resolve(saved.cursor).parent.isTextblock) {
         editor.commands.setTextSelection(saved.cursor)
       }
     }
-    if (!keepViewport && pane && options.bodyVisible()) pane.scrollTop = matching ? saved.scrollTop ?? 0 : 0
+    // KeepAlive preserves the editor's document and selection, but browsers may
+    // reset scrollTop while its container is detached from the document.
+    if (pane && options.bodyVisible() && (matching || !keepViewport)) {
+      pane.scrollTop = matching ? saved.scrollTop ?? 0 : 0
+    }
     pane?.addEventListener('scroll', capture, { passive: true })
     editor.on('selectionUpdate', capture)
     capture()
