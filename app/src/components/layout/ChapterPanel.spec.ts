@@ -116,4 +116,79 @@ describe('ChapterPanel', () => {
     expect(wrapper.emitted('create-chapter')).toHaveLength(1)
     wrapper.unmount()
   })
+
+  it('keeps full volume and chapter names and precise word counts available to assistive technology', async () => {
+    const { wrapper, store } = mountPanel(12, 1)
+    const title = '渡口最后一班船离岸之前，家属签下第三份死亡证明'
+    const volume = '海雾里没有人承认见过那艘船'
+    store.project!.volumes[0].title = volume
+    Object.assign(store.chapters[0], { title, status: 'done', words: 3561 })
+    await flushPromises()
+    const current = wrapper.get('[data-chapter-id="chapter-1"]')
+    expect(current.attributes('aria-label')).toContain(title)
+    expect(current.attributes('title')).toContain((3561).toLocaleString())
+    expect(current.get('.chapter-words').text()).toBe('3.6k')
+    expect(wrapper.get('.chapter-sticky-group').attributes('title')).toContain(volume)
+    wrapper.unmount()
+  })
+
+  it('filters by padded chapter number, Chinese chapter label or volume without stealing input method keys', async () => {
+    const { wrapper, store } = mountPanel(300, 150)
+    store.chapters[16].title = '潮汐'
+    await flushPromises()
+    const input = wrapper.get('input[aria-label="筛选章节"]')
+    for (const query of ['017', '第 17 章', '17章']) {
+      await input.setValue(query)
+      expect(wrapper.findAll('[data-chapter-id]')).toHaveLength(1)
+      expect(wrapper.get('[data-chapter-id="chapter-17"]').text()).toContain('潮汐')
+    }
+    await input.setValue('归途')
+    expect(wrapper.get('.chapter-count').text()).toBe('100 / 300')
+    await input.trigger('keydown', { key: 'Escape', isComposing: true })
+    expect((input.element as HTMLInputElement).value).toBe('归途')
+    await input.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-chapter-id')).toBe('chapter-201')
+    expect(store.activeId).toBe('chapter-150')
+    wrapper.unmount()
+  })
+
+  it('locates the current chapter after an empty search without reopening the manuscript', async () => {
+    const { wrapper, store } = mountPanel(300, 250)
+    await flushPromises()
+    const input = wrapper.get('input[aria-label="筛选章节"]')
+    await input.setValue('无此章名')
+    expect(wrapper.find('.chapter-empty').exists()).toBe(true)
+    await wrapper.get('button[aria-label="定位当前章节"]').trigger('click')
+    await flushPromises()
+    expect((input.element as HTMLInputElement).value).toBe('')
+    expect(wrapper.get('.chapter-viewport').element.scrollTop).toBeGreaterThan(0)
+    expect(document.activeElement?.getAttribute('data-chapter-id')).toBe(store.activeId)
+    expect(wrapper.emitted('pick')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('switches the pinned volume and keeps the tab stop below it, outside the overscan region', async () => {
+    const { wrapper } = mountPanel(300, 1)
+    await flushPromises()
+    const viewport = wrapper.get('.chapter-viewport')
+    const rowHeight = parseFloat((wrapper.element as HTMLElement).style.getPropertyValue('--chapter-height'))
+    viewport.element.scrollTop = 101 * rowHeight
+    await viewport.trigger('scroll')
+    expect(wrapper.get('.chapter-sticky-group').text()).toContain('山河')
+    expect(wrapper.get('[data-chapter-id][tabindex="0"]').attributes('data-chapter-id')).toBe('chapter-101')
+    wrapper.unmount()
+  })
+
+  it('reveals an externally selected chapter even when it is outside the current search', async () => {
+    const { wrapper, store } = mountPanel(300, 1)
+    await flushPromises()
+    const input = wrapper.get('input[aria-label="筛选章节"]')
+    await input.setValue('入局')
+    store.activeId = 'chapter-289'
+    await flushPromises()
+    expect((input.element as HTMLInputElement).value).toBe('')
+    expect(wrapper.get('[aria-selected="true"]').attributes('data-chapter-id')).toBe('chapter-289')
+    wrapper.unmount()
+  })
 })
