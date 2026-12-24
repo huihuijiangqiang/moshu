@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { EditorContent } from '@tiptap/vue-3'
+import ChapterCheck from '@/components/layout/ChapterCheck.vue'
 import ChapterPanel from '@/components/layout/ChapterPanel.vue'
 import AiSidePanel from '@/components/layout/AiSidePanel.vue'
 import AiFloatingBar from '@/components/editor/AiFloatingBar.vue'
@@ -55,6 +56,13 @@ const restoringVersion = ref(false)
 const restoreError = ref('')
 const generationDrafts = ref<GenerationDraftSummary[]>([])
 const draftsLoading = ref(false)
+const draftsError = ref('')
+const aiPanel = ref<InstanceType<typeof AiSidePanel> | null>(null)
+const paper = ref<HTMLElement | null>(null)
+const volume = computed(() => store.project?.volumes.find(vol => vol.id === store.active?.volumeId))
+const activeIndex = computed(() => store.chapters.findIndex(chapter => chapter.id === store.activeId))
+const previousChapter = computed(() => store.chapters[activeIndex.value - 1])
+const nextChapter = computed(() => store.chapters[activeIndex.value + 1])
 const reviewWorkspace = ref<ReviewWorkspace>()
 const reviewAnchor = ref<ReviewAnchor>()
 const reviewLoading = ref(false)
@@ -191,6 +199,7 @@ watch(
     bodyFailed.value = false
     const explicit = !!(requestedId || requestedScene || route.query.paragraph || autoGenerateRequested.value || locateParagraphId)
     const resumeId = manuscriptPosition.enter(store.chapters, explicit)
+    if (resumeId || explicit) paneTab.value = 'body'
     const id = requestedId && store.chapters.some((chapter) => chapter.id === requestedId)
       ? requestedId
       : resumeId ?? activeId
@@ -320,7 +329,10 @@ const crumb = computed(() => {
   return `第${vol?.index ?? 1}卷 · 第 ${c.index} 章 ${c.title || '未命名'}`
 })
 
-watch(crumb, (v) => shell.setCrumb(v), { immediate: true })
+watch(crumb, (v) => {
+  if (route.path === toProject('write')) shell.setCrumb(v)
+}, { immediate: true })
+onActivated(() => shell.setCrumb(crumb.value))
 
 function syncViewport() {
   const compact = window.innerWidth <= 840
@@ -336,10 +348,10 @@ function syncViewport() {
 
 function openPanel(side: 'left' | 'right') {
   if (side === 'left') {
-    shell.rightOpen = false
+    if (window.innerWidth <= 840) shell.rightOpen = false
     shell.leftOpen = true
   } else {
-    shell.leftOpen = false
+    if (window.innerWidth <= 840) shell.leftOpen = false
     shell.rightOpen = true
   }
 }
@@ -437,8 +449,9 @@ onBeforeUnmount(() => {
 
 /** 折叠不用 display:none —— 改列宽，编辑器实例保持挂载 */
 const cols = computed(() => {
-  const l = shell.leftOpen ? 'var(--left-w)' : '18px'
-  const r = shell.rightOpen ? 'var(--right-w)' : '18px'
+  if (shell.zen) return '0px minmax(0, 1fr) 0px'
+  const l = shell.leftOpen ? 'var(--left-w)' : '30px'
+  const r = shell.rightOpen ? 'var(--right-w)' : '30px'
   return `${l} minmax(0, 1fr) ${r}`
 })
 
@@ -667,7 +680,9 @@ const readMinutes = computed(() => Math.max(1, Math.round((store.active?.words ?
 async function loadGenerationDrafts() {
   const id = store.activeId
   const sequence = ++draftLoadSequence
+  draftsError.value = ''
   if (!id) {
+    draftsLoading.value = false
     generationDrafts.value = []
     return
   }
@@ -676,15 +691,19 @@ async function loadGenerationDrafts() {
     const rows = await generationDraftApi.list(id)
     if (!disposed && sequence === draftLoadSequence && store.activeId === id) generationDrafts.value = rows
   } catch (error) {
-    if (!disposed && sequence === draftLoadSequence) {
-      generationError.value = error instanceof Error ? error.message : '候选草稿加载失败'
+    if (!disposed && sequence === draftLoadSequence && store.activeId === id) {
+      generationDrafts.value = []
+      draftsError.value = error instanceof Error ? error.message : '候选草稿加载失败'
     }
   } finally {
     if (!disposed && sequence === draftLoadSequence) draftsLoading.value = false
   }
 }
 
-watch(() => store.activeId, () => void loadGenerationDrafts(), { immediate: true })
+watch(() => store.activeId, () => {
+  generationDrafts.value = []
+  void loadGenerationDrafts()
+}, { immediate: true })
 
 async function loadReviews() {
   const pid = projectId.value
@@ -692,6 +711,7 @@ async function loadReviews() {
   const sequence = ++reviewLoadSequence
   if (!pid || !cid) {
     reviewWorkspace.value = undefined
+    reviewLoading.value = false
     return
   }
   reviewLoading.value = true
@@ -711,6 +731,7 @@ async function loadReviews() {
 
 watch([projectId, () => store.activeId], () => {
   reviewAnchor.value = undefined
+  reviewWorkspace.value = undefined
   void loadReviews()
 }, { immediate: true })
 
@@ -1032,6 +1053,28 @@ function runInline(action: string) {
   )
 }
 
+let bodyOffset = 0
+watch(chapterId, () => { bodyOffset = 0 })
+function showTab(tab: 'body' | 'outline') {
+  if (tab === paneTab.value) return
+  if (tab === 'outline') bodyOffset = paper.value?.scrollTop ?? 0
+  paneTab.value = tab
+  void nextTick(() => { if (paper.value) paper.value.scrollTop = tab === 'body' ? bodyOffset : 0 })
+}
+
+async function openChapterCheckTarget(target: 'outline' | 'drafts' | 'review' | 'hooks' | 'guard') {
+  if (!store.active) return
+  if (target === 'outline') return showTab('outline')
+  if (target === 'guard') return openActiveSceneGuard()
+  if (target === 'hooks') {
+    await router.push({ path: toProject('outline'), query: { mode: 'hooks', chapter: store.active.id } })
+    return
+  }
+  openPanel('right')
+  await nextTick()
+  aiPanel.value?.openTab(target)
+}
+
 function editChapterPlan() {
   if (!store.active) return
   router.push({ path: toProject('outline'), query: { chapter: store.active.id } })
@@ -1052,7 +1095,7 @@ function openActiveSceneGuard() {
 </script>
 
 <template>
-  <div class="wk-cols" :style="{ gridTemplateColumns: cols }">
+  <div class="wk-cols manuscript" :data-zen="shell.zen" :style="{ gridTemplateColumns: cols }">
     <!-- 左：章节 -->
     <aside class="wk-pane wk-pane-left" :data-collapsed="!shell.leftOpen" aria-label="章节">
       <button class="panel-mobile-close" type="button" title="关闭章节" aria-label="关闭章节" @click="shell.leftOpen = false">
@@ -1065,7 +1108,7 @@ function openActiveSceneGuard() {
     </aside>
 
     <!-- 中：正文。这一栏永不卸载 -->
-    <main class="wk-pane wk-pane-paper">
+    <main ref="paper" class="wk-pane wk-pane-paper">
       <div class="paper-bar">
         <button class="paper-panel-toggle paper-panel-toggle-left" type="button" title="打开章节" @click="openPanel('left')">
           章节
@@ -1074,13 +1117,13 @@ function openActiveSceneGuard() {
           class="paper-bar-tab"
           type="button"
           :aria-selected="paneTab === 'body'"
-          @click="paneTab = 'body'"
+          @click="showTab('body')"
         >正文</button>
         <button
           class="paper-bar-tab"
           type="button"
           :aria-selected="paneTab === 'outline'"
-          @click="paneTab = 'outline'"
+          @click="showTab('outline')"
         >章纲 {{ store.active?.outline.length ?? 0 }}</button>
 
         <span class="paper-stats" :style="{ marginLeft: 'auto', fontFamily: 'var(--font-mono)' }">
@@ -1101,7 +1144,7 @@ function openActiveSceneGuard() {
         <button v-if="!mobileReadOnly" class="paper-history-button" type="button" title="全书查找与替换" aria-label="全书查找与替换" @click="openTextReplacement">
           <AppIcon name="search" :size="15" />
         </button>
-        <button class="wk-btn wk-btn-xs" type="button" :title="shell.zen ? '退出纯净模式 ⌘\\' : '纯净模式 ⌘\\'" @click="shell.toggleZen()">
+        <button class="wk-btn wk-btn-xs zen-toggle" type="button" :title="shell.zen ? '退出纯净模式 ⌘\\' : '纯净模式 ⌘\\'" @click="shell.toggleZen()">
           {{ shell.zen ? '退出纯净' : '纯净模式' }}
         </button>
         <button class="paper-panel-toggle paper-panel-toggle-right" type="button" :title="mobileReadOnly ? '打开灵感速记' : '打开 AI 面板'" @click="openPanel('right')">
@@ -1205,6 +1248,10 @@ function openActiveSceneGuard() {
         </template>
       </div>
 
+      <header v-if="store.active && bodyReady && paneTab === 'body'" class="chapter-heading">
+        <div v-if="volume" class="volume-title">第 {{ volume.index }} 卷<span v-if="volume.title">{{ volume.title }}</span></div>
+        <h1><span>第 {{ store.active.index }} 章</span>{{ store.active.title || '未命名章节' }}</h1>
+      </header>
       <section v-if="bodyReady && largeChapter && paneTab === 'body'" class="large-reader" aria-label="超长章节分页阅读">
         <div class="large-reader-nav">
           <div class="large-reader-status">
@@ -1225,8 +1272,23 @@ function openActiveSceneGuard() {
       <!-- v-show 而非 v-if：编辑器不能因为切标签被卸载 -->
       <div v-show="bodyReady && paneTab === 'body' && !largeChapter" class="prose">
         <EditorContent :editor="editor" />
-        <AiFloatingBar v-if="bodyReady && !mobileReadOnly && !largeChapter" @run="runInline" />
+        <AiFloatingBar v-if="bodyReady && !mobileReadOnly && !largeChapter && !shell.zen" @run="runInline" />
       </div>
+
+      <footer v-if="bodyReady && paneTab === 'body' && (!largeChapter || readerPage === readerPageCount)" class="chapter-end">
+        <ChapterCheck v-if="!mobileReadOnly && !shell.zen"
+          :save-label="saveLabel" :online="online" :drafts="generationDrafts" :drafts-loading="draftsLoading"
+          :drafts-error="draftsError" :review-workspace="reviewWorkspace" :review-loading="reviewLoading"
+          :review-error="reviewError" @open="openChapterCheckTarget" />
+        <nav v-if="previousChapter || nextChapter" aria-label="章节翻页">
+          <button v-if="previousChapter" type="button" :disabled="generating" @click="store.activeId = previousChapter.id">
+            <AppIcon name="collapse" /><span>上一章<strong>{{ previousChapter.title || '未命名章节' }}</strong></span>
+          </button>
+          <button v-if="nextChapter" type="button" class="next-chapter" :disabled="generating" @click="store.activeId = nextChapter.id">
+            <span>下一章<strong>{{ nextChapter.title || '未命名章节' }}</strong></span><AppIcon name="chevron" />
+          </button>
+        </nav>
+      </footer>
 
       <div v-if="paneTab === 'outline'" class="prose" :style="{ paddingTop: 'var(--u6)' }">
         <div class="row" :style="{ justifyContent: 'space-between', marginBottom: 'var(--u3)', paddingBottom: 'var(--u3)', borderBottom: 'var(--hair) solid var(--line)' }">
@@ -1257,6 +1319,9 @@ function openActiveSceneGuard() {
       </button>
       <AiSidePanel
         v-if="shell.rightOpen"
+        ref="aiPanel"
+        :drafts-error="draftsError"
+        @edit-outline="editChapterPlan"
         :inert="!bodyReady && !mobileReadOnly"
         :generating="generating"
         :generation-error="generationError"
@@ -1318,6 +1383,53 @@ function openActiveSceneGuard() {
 </template>
 
 <style scoped>
+.manuscript { background: var(--line); }
+.manuscript[data-zen="true"] { gap: 0; }
+.manuscript[data-zen="true"] > aside { visibility: hidden; }
+.manuscript[data-zen="true"] .paper-bar { max-width: var(--prose-w); margin: auto; background: var(--paper); }
+.manuscript[data-zen="true"] .paper-bar > .zen-toggle { display: inline-flex; }
+.manuscript[data-zen="true"] .paper-panel-toggle { display: none; }
+.wk-pane-paper { --gutter: clamp(20px, 3vw, 36px); container-type: inline-size; }
+.paper-bar { background: var(--paper); gap: 12px; white-space: nowrap; }
+.paper-bar .paper-stats { font-variant-numeric: tabular-nums; }
+.paper-bar-tab { padding-inline: 4px; }
+.paper-bar-tab[aria-selected="true"] { color: var(--primary); }
+.chapter-heading, .chapter-end, .wk-pane-paper .prose, .wk-pane-paper .large-reader-body {
+  width: 100%; max-width: var(--prose-w); margin-inline: auto; padding: 0 var(--gutter);
+}
+.chapter-heading { padding-top: clamp(26px, 5.5cqw, 48px); margin-bottom: 28px; }
+.volume-title { display: flex; align-items: center; gap: 12px; color: var(--primary); font-size: 13px; font-weight: 550; }
+.volume-title span { border-left: 1px solid var(--primary-line); padding-left: 12px; line-height: 1.2; }
+.chapter-heading h1 { margin: 10px 0 0; font: 750 clamp(23px, 4.2cqw, 30px)/1.52 var(--font-prose); overflow-wrap: anywhere; }
+.chapter-heading h1 span { margin-right: .65em; white-space: nowrap; }
+.wk-pane-paper .prose :deep(.ProseMirror), .wk-pane-paper .large-reader-body {
+  font: 440 18px/1.95 var(--font-prose);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.wk-pane-paper .prose :deep(.ProseMirror p), .wk-pane-paper .large-reader-body p { margin: 0 0 .65em; line-break: strict; }
+.chapter-end { margin-top: 36px; padding-bottom: 72px; }
+.chapter-end nav { display: flex; justify-content: space-between; gap: 16px; margin-top: 24px; border-top: 1px solid var(--line); padding-top: 24px; }
+.chapter-end button { display: flex; align-items: center; gap: 10px; border: none; padding: 0; min-width: 0; max-width: 48%; text-align: left; cursor: pointer; font-size: 13px; color: var(--ink-3); background: transparent; }
+.chapter-end button:hover, .chapter-end button:hover strong { color: var(--primary); }
+.chapter-end button:disabled { opacity: .6; cursor: wait; }
+.chapter-end .next-chapter { margin-left: auto; text-align: right; }
+.chapter-end nav svg { flex: none; }
+.chapter-end nav span { min-width: 0; }
+.chapter-end nav strong { display: block; font-size: 15px; color: var(--ink); margin-top: 4px; overflow-wrap: anywhere; }
+@container (max-width: 620px) {
+  .paper-bar { gap: 8px; padding: 0 10px; }
+  .paper-bar .paper-read-time, .paper-bar .paper-divider { display: none; }
+  .paper-bar-tab { padding: 0; }
+}
+@container (max-width: 475px) {
+  .paper-bar { font-size: 12px; }
+  .paper-bar .paper-stats { font-size: 11px; }
+  .paper-bar .paper-save-state { display: none; }
+  .chapter-heading { margin-bottom: 22px; }
+  .wk-pane-paper .prose :deep(.ProseMirror), .wk-pane-paper .large-reader-body { font-size: 17px; }
+}
+
 .large-reader { min-height: 100%; }
 .large-reader-nav { position: sticky; top: var(--row-h-md); z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: var(--u3); min-height: 50px; padding: 8px var(--u4); border-bottom: var(--hair) solid var(--line); background: var(--panel); }
 .large-reader-status { display: flex; align-items: baseline; gap: var(--u3); min-width: 0; font-size: var(--fs-xs); color: var(--ink-3); }
