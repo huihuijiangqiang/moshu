@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { useProjectStore } from '@/stores/project'
 import type { Chapter } from '@/types'
@@ -24,6 +24,7 @@ const viewportHeight = ref(DEFAULT_VIEWPORT_HEIGHT)
 const focusIndex = ref(-1)
 const emit = defineEmits<{ pick: []; 'create-chapter': [] }>()
 let resizeObserver: ResizeObserver | null = null
+let suspended = false
 
 const groups = computed(() => {
   const q = filter.value.trim().toLowerCase()
@@ -104,7 +105,7 @@ const stickyGroup = computed(() => {
 
 function chapterLabel(chapter: Chapter) {
   const status = chapter.status === 'outlined' ? (chapter.outline.length ? `章纲 ${chapter.outline.length} 条` : '待写')
-    : `${chapter.status === 'drafting' ? '在写 · ' : ''}${chapter.words.toLocaleString()} 字`
+    : `${chapter.words.toLocaleString()} 字`
   return `第${chapter.index}章 ${chapter.title || '未命名'} · ${status}`
 }
 
@@ -176,7 +177,8 @@ async function focusChapter(index: number) {
 
 function open(chapter: Chapter) {
   focusIndex.value = filteredChapters.value.findIndex((candidate) => candidate.id === chapter.id)
-  void project.openChapter(chapter.id)
+  // 工作台负责加载正文、切章失败提示和重试，目录只改变选中项。
+  project.activeId = chapter.id
   emit('pick')
 }
 
@@ -209,7 +211,7 @@ watch(filter, async () => {
 watch(
   () => project.activeId,
   async (id) => {
-    if (!id) return
+    if (!id || suspended) return
     if (filter.value && !filteredChapters.value.some((chapter) => chapter.id === id)) filter.value = ''
     focusIndex.value = filteredChapters.value.findIndex((chapter) => chapter.id === id)
     await nextTick()
@@ -217,19 +219,38 @@ watch(
   }
 )
 
+function restoreViewport() {
+  measureViewport()
+  handleScroll()
+  if (project.activeId) {
+    focusIndex.value = filteredChapters.value.findIndex((chapter) => chapter.id === project.activeId)
+    revealChapter(project.activeId, true)
+  }
+}
+
 onMounted(async () => {
   await nextTick()
-  measureViewport()
+  if (!viewport.value) return
+  restoreViewport()
   if (typeof ResizeObserver !== 'undefined' && viewport.value) {
     resizeObserver = new ResizeObserver(measureViewport)
     resizeObserver.observe(viewport.value)
   } else {
     window.addEventListener('resize', measureViewport)
   }
-  if (project.activeId) {
-    focusIndex.value = filteredChapters.value.findIndex((chapter) => chapter.id === project.activeId)
-    revealChapter(project.activeId, true)
+})
+
+// KeepAlive 重新插入节点时浏览器可能将 scrollTop 清零，却不会派发 scroll。
+// 首次挂载也会执行 onActivated，仅在实际离开并返回后重新同步。
+onDeactivated(() => { suspended = true })
+onActivated(async () => {
+  if (!suspended) return
+  suspended = false
+  if (filter.value && project.activeId && !filteredChapters.value.some(chapter => chapter.id === project.activeId)) {
+    filter.value = ''
   }
+  await nextTick()
+  if (!suspended && viewport.value) restoreViewport()
 })
 
 onBeforeUnmount(() => {
@@ -315,8 +336,7 @@ onBeforeUnmount(() => {
             >
               <span class="wk-row-num">{{ String(item.chapter.index).padStart(3, '0') }}</span>
               <span class="wk-row-name">{{ item.chapter.title || '未命名' }}</span>
-              <span v-if="item.chapter.status === 'drafting'" class="wk-row-meta chapter-writing">在写</span>
-              <span v-else-if="item.chapter.status === 'outlined'" class="wk-row-meta chapter-outline">{{ item.chapter.outline.length ? `章纲 ${item.chapter.outline.length}` : '待写' }}</span>
+              <span v-if="item.chapter.status === 'outlined'" class="wk-row-meta chapter-outline">{{ item.chapter.outline.length ? `章纲 ${item.chapter.outline.length}` : '待写' }}</span>
               <span v-else class="wk-row-meta chapter-words">{{ item.chapter.words < 1000 ? item.chapter.words : (item.chapter.words / 1000).toFixed(1) + 'k' }}</span>
             </button>
           </template>
@@ -464,7 +484,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   height: var(--chapter-height);
   gap: 8px;
-  padding: 0 7px 0 10px;
+  padding: 0 7px 0 13px;
   border: 0;
   border-radius: 7px;
   color: var(--ink-2);
@@ -509,8 +529,7 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.chapter-panel .wk-row[aria-selected='true'] .wk-row-num,
-.chapter-panel .chapter-writing { color: var(--bookmark); font-weight: 600; }
+.chapter-panel .wk-row[aria-selected='true'] .wk-row-num { color: var(--bookmark); font-weight: 600; }
 .chapter-panel .wk-row-meta { font-family: var(--font-ui); }
 .chapter-empty {
   margin: 0;

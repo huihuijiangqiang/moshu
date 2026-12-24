@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ChapterPanel from './ChapterPanel.vue'
 import { useProjectStore } from '@/stores/project'
 import type { Chapter } from '@/types'
@@ -19,7 +19,7 @@ function makeChapter(index: number, volumeId: string): Chapter {
   }
 }
 
-function mountPanel(chapterCount = 300, activeIndex = 150) {
+function setupProject(chapterCount = 300, activeIndex = 150) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const store = useProjectStore()
@@ -41,6 +41,11 @@ function mountPanel(chapterCount = 300, activeIndex = 150) {
     return makeChapter(index, `volume-${volume}`)
   })
   store.activeId = `chapter-${activeIndex}`
+  return { pinia, store }
+}
+
+function mountPanel(chapterCount = 300, activeIndex = 150) {
+  const { pinia, store } = setupProject(chapterCount, activeIndex)
   const wrapper = mount(ChapterPanel, { attachTo: document.body, global: { plugins: [pinia] } })
   return { wrapper, store }
 }
@@ -55,6 +60,29 @@ describe('ChapterPanel', () => {
     expect(wrapper.findAll('[data-chapter-id]').length).toBeLessThan(40)
     expect(wrapper.get('[data-chapter-id="chapter-150"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('.chapter-viewport').element.scrollTop).toBeGreaterThan(0)
+    wrapper.unmount()
+  })
+
+  it('resynchronizes its virtual viewport when KeepAlive reattaches the same chapter', async () => {
+    const { pinia, store } = setupProject(300, 289)
+    const wrapper = mount({
+      components: { ChapterPanel },
+      data: () => ({ show: true }),
+      template: '<KeepAlive><ChapterPanel v-if="show" /></KeepAlive>'
+    }, { attachTo: document.body, global: { plugins: [pinia] } })
+    await flushPromises()
+    const viewport = wrapper.get('.chapter-viewport').element
+    const originalTop = viewport.scrollTop
+    expect(originalTop).toBeGreaterThan(0)
+    await wrapper.setData({ show: false })
+    viewport.scrollTop = 0 // 浏览器重新挂载时复位，不触发 scroll 事件。
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 320 })
+    await wrapper.setData({ show: true })
+    await flushPromises()
+    expect(wrapper.get('.chapter-viewport').element).toBe(viewport)
+    expect(viewport.scrollTop).toBeGreaterThan(originalTop)
+    expect(wrapper.get('[data-chapter-id][tabindex="0"]').attributes('data-chapter-id')).toBe(store.activeId)
+    expect(wrapper.get('.chapter-sticky-group').text()).toContain('归途')
     wrapper.unmount()
   })
 
@@ -114,6 +142,22 @@ describe('ChapterPanel', () => {
     await flushPromises()
     await wrapper.get('button[aria-label="新建章节"]').trigger('click')
     expect(wrapper.emitted('create-chapter')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('selects a chapter without issuing a second body request or mislabeling a finished manuscript', async () => {
+    const { wrapper, store } = mountPanel(150, 149)
+    const fetchBody = vi.spyOn(store, 'openChapter')
+    store.project!.status = 'finished'
+    store.chapters[149].content = undefined
+    await flushPromises()
+    const last = wrapper.get('[data-chapter-id="chapter-150"]')
+    await last.trigger('click')
+    expect(store.activeId).toBe('chapter-150')
+    expect(wrapper.emitted('pick')).toHaveLength(1)
+    expect(fetchBody).not.toHaveBeenCalled()
+    expect(last.get('.chapter-words').text()).toBe('1.5k')
+    expect(last.attributes('aria-label')).not.toContain('在写')
     wrapper.unmount()
   })
 
