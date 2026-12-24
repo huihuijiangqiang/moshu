@@ -26,11 +26,42 @@ describe('BookCover', () => {
     const book = { ...SHELF_BOOKS[0], title: '迢迢', genre: '', id: 'book-36' }
     const cover = mount(BookCover, { props: { book } })
     const art = cover.get('img').attributes('src')
+    const tint = cover.get('img').attributes('style')
     await cover.setProps({ book: { ...book, coverTone: 'space' }, compact: true })
     expect(cover.get('img').attributes('src')).toBe(art)
+    expect(cover.get('img').attributes('style')).toBe(tint)
     expect(cover.text()).toBe('')
     expect(cover.attributes('aria-hidden')).toBe('true')
     expect(cover.find('button,a').exists()).toBe(false)
+  })
+
+  it('distinguishes books in the same genre by project ID, even with identical titles', async () => {
+    const book = { ...SHELF_BOOKS[0], title: '归途', genre: '星际机甲', id: 'book-36' }
+    const cover = mount(BookCover, { props: { book } })
+    const tint = cover.get('img').attributes('style')
+    expect(cover.get('img').attributes('src')).toBe(space)
+    await cover.setProps({ book: { ...book, id: 'book-37' } })
+    expect(cover.get('img').attributes('src')).toBe(space)
+    expect(cover.get('img').attributes('style')).not.toBe(tint)
+    await cover.setProps({ book: { ...book, title: '新的归途' } })
+    expect(cover.get('img').attributes('style')).toBe(tint)
+  })
+
+  it('distinguishes frontier stories from urban disasters and leaves room for seven characters per line', async () => {
+    const book = { ...SHELF_BOOKS[0], title: '余烬', genre: '末世危机' }
+    const cover = mount(BookCover, { props: { book } })
+    expect(cover.get('img').attributes('src')).toBe(city)
+    const title = '边境来信：他们从风雨中赶回家'
+    await cover.setProps({ book: { ...book, title, genre: '科幻 · 星际机甲' } })
+    expect(cover.get('img').attributes('src')).toBe(mountain)
+    const heading = cover.get<HTMLElement>('.jacket-title')
+    expect(heading.text()).toBe(title)
+    // Seven characters including letter spacing must fit the 84% title area.
+    const size = () => Number.parseFloat(heading.element.style.getPropertyValue('--jacket-title-size'))
+    expect(size() * 1.045 * 7).toBeLessThan(84)
+    // A colon at the start of the second line must fit at the end of the first.
+    await cover.setProps({ book: { ...book, title: '我的山岗与邮局：谁等待那个人' } })
+    expect(size() * 1.045 * 8).toBeLessThan(84)
   })
 
   it('uses the genre when the title is empty and keeps long titles intact for visual clamping', async () => {
