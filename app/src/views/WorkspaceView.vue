@@ -1320,6 +1320,7 @@ function openActiveSceneGuard() {
       <AiSidePanel
         v-if="shell.rightOpen"
         ref="aiPanel"
+        :online="online"
         :drafts-error="draftsError"
         @edit-outline="editChapterPlan"
         :inert="!bodyReady && !mobileReadOnly"
