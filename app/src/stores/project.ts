@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { contentApi } from '@/api/content'
+import { USE_MOCK } from '@/api/http'
 import type { Chapter, ChapterPlanPatch, Project, ProjectPatch, ProjectTrash } from '@/types'
 
 export const useProjectStore = defineStore('project', () => {
@@ -10,6 +11,8 @@ export const useProjectStore = defineStore('project', () => {
   const loadedProjectId = ref<string | null>(null)
   const loading = ref(false)
   let loadGeneration = 0
+  let structureGeneration = 0
+  const pendingBodies = new Map<string, Promise<void>>()
 
   const active = computed(() => chapters.value.find((c) => c.id === activeId.value) ?? null)
 
@@ -28,6 +31,7 @@ export const useProjectStore = defineStore('project', () => {
     const generation = ++loadGeneration
     loading.value = true
     if (loadedProjectId.value !== projectId) {
+      pendingBodies.clear()
       project.value = null
       chapters.value = []
       activeId.value = null
@@ -50,19 +54,23 @@ export const useProjectStore = defineStore('project', () => {
   async function refreshStructure() {
     const projectId = loadedProjectId.value
     if (!projectId) throw new Error('project_not_loaded')
-    // The structure endpoint deliberately omits bodies and body revisions. Preserve each
-    // locally loaded body with its matching revision while refreshing only metadata. A
-    // revision changed in another tab is intentionally resolved by the save-time 409 flow.
-    const loadedBodiesById = new Map(
-      chapters.value
-        .filter((chapter) => chapter.content !== undefined)
-        .map((chapter) => [chapter.id, { content: chapter.content, rev: chapter.rev }])
-    )
+    const generation = loadGeneration
+    const sequence = ++structureGeneration
     const [nextProject, list] = await Promise.all([
       contentApi.getProject(projectId),
       contentApi.listChapters(projectId)
     ])
-    list.forEach((chapter) => Object.assign(chapter, loadedBodiesById.get(chapter.id)))
+    if (generation !== loadGeneration || sequence !== structureGeneration || loadedProjectId.value !== projectId) return
+    // 列表接口没有正文。请求返回时再取本地稿，保留等待期间载入或编辑的正文及其版本。
+    const previous = new Map(chapters.value.map(chapter => [chapter.id, chapter]))
+    for (const chapter of list) {
+      const local = previous.get(chapter.id)
+      if (local?.content !== undefined) {
+        Object.assign(chapter, { content: local.content, rev: local.rev, words: local.words })
+      }
+      previous.delete(chapter.id)
+    }
+    for (const removedId of previous.keys()) pendingBodies.delete(removedId)
     nextProject.wordCount = list.reduce((sum, chapter) => sum + chapter.words, 0)
     nextProject.chapterCount = list.length
     project.value = nextProject
@@ -70,25 +78,54 @@ export const useProjectStore = defineStore('project', () => {
     if (!list.some((chapter) => chapter.id === activeId.value)) activeId.value = list.at(-1)?.id ?? null
   }
 
-  /** 正文按需拉取，切章后不保留旧章正文——避免整本书驻留内存 */
+  /** 首屏预取、工作台切章和其他视图共享同一章的读取；切换作品或正文被替换时使旧请求失效。 */
   async function openChapter(id: string) {
-    activeId.value = id
     const target = chapters.value.find((c) => c.id === id)
-    if (!target || target.content !== undefined) return
-    const full = await contentApi.getChapter(id)
-    if (full) Object.assign(target, { content: full.content ?? '', rev: full.rev })
+    if (!target) throw new Error('chapter_not_found')
+    activeId.value = id
+    if (typeof target.content === 'string') return
+    const pending = pendingBodies.get(id)
+    if (pending) return pending
+
+    const projectId = loadedProjectId.value
+    // 刷新目录可能替换对象，响应只能写入仍属于当前作品、尚无正文的对应章节。
+    function currentTarget() {
+      if (projectId !== loadedProjectId.value || pendingBodies.get(id) !== request) return
+      return chapters.value.find(chapter => chapter.id === id && typeof chapter.content !== 'string')
+    }
+    const request: Promise<void> = contentApi.getChapter(id).then((full) => {
+      const current = currentTarget()
+      if (!current) return
+      if (!full || full.id !== id) throw new Error('chapter_not_found')
+      // 模拟数据的未开写章节没有正文属性。正式接口即便是空章也会返回字符串。
+      const emptyMock = USE_MOCK && full.status === 'outlined' && full.words === 0 && full.rev === undefined
+      const content = emptyMock && full.content === undefined ? '' : full.content
+      if (typeof content !== 'string' || (full.words > 0 && !content.trim())) {
+        throw new Error('chapter_body_missing')
+      }
+      Object.assign(current, { content, rev: full.rev })
+    }).catch((error) => {
+      if (activeId.value === id && currentTarget()) throw error
+    }).finally(() => {
+      if (pendingBodies.get(id) === request) pendingBodies.delete(id)
+    })
+    pendingBodies.set(id, request)
+    return request
   }
 
   async function reloadReplacedChapters(ids: string[]) {
+    const generation = loadGeneration
     const affected = new Set(ids)
     chapters.value.forEach((chapter) => {
       if (!affected.has(chapter.id)) return
+      pendingBodies.delete(chapter.id)
       chapter.content = undefined
       chapter.rev = undefined
     })
     await refreshStructure()
+    if (generation !== loadGeneration) return
     if (activeId.value && affected.has(activeId.value)) await openChapter(activeId.value)
-    if (typeof window !== 'undefined') {
+    if (generation === loadGeneration && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('moshu:chapter-replaced', { detail: { chapterIds: [...affected] } }))
     }
   }

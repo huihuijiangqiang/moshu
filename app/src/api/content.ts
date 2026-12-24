@@ -906,8 +906,15 @@ const realApi = {
 
   async getChapter(id: string): Promise<Chapter | undefined> {
     const dto = await request<ChapterDto>(`/chapters/${id}`)
-    revisions.set(id, dto.rev)
+    // 正文与版本必须来自同一份有效响应。迟到的详情不能让下一次保存退回旧版本号。
+    if (!dto || dto.id !== id) throw new Error('chapter_not_found')
+    if (!Number.isSafeInteger(dto.rev) || dto.rev < 0 || typeof dto.content_html !== 'string' ||
+      !Number.isSafeInteger(dto.words) || dto.words < 0 || (dto.words > 0 && !dto.content_html.trim())) {
+      throw new Error('chapter_body_missing')
+    }
+    if (dto.rev < (revisions.get(id) ?? 0)) throw new Error('chapter_body_stale')
     const chapter = { ...chapterFromDto(dto, dto.words > 0 ? 'done' : 'outlined'), content: dto.content_html, rev: dto.rev }
+    revisions.set(id, dto.rev)
     chapterCache.set(id, chapter)
     return chapter
   },

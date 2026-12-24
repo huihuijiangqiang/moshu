@@ -1,7 +1,151 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { contentApi } from '@/api/content'
+import type { Chapter, Project } from '@/types'
 import { useProjectStore } from './project'
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(finish => { resolve = finish })
+  return { promise, resolve }
+}
+
+describe('project chapter loading', () => {
+  const chapter: Chapter = {
+    id: 'ch', volumeId: 'vol', index: 1, title: '潮声', words: 2,
+    status: 'done', outline: [], outlineNote: ''
+  }
+  const detail = { ...chapter, content: '<p>正文</p>', rev: 3 }
+  const project: Project = {
+    id: 'p1', title: '第一本', dailyGoal: 1000, dailyWords: 0, styleProfile: null,
+    volumes: [{ id: 'vol', index: 1, title: '渡口' }]
+  }
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const store = useProjectStore()
+    store.loadedProjectId = project.id
+    store.project = { ...project }
+    store.chapters = [{ ...chapter }]
+    store.activeId = chapter.id
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  it('coalesces a preload and a workspace request and caches even an empty chapter', async () => {
+    const store = useProjectStore()
+    const read = deferred<Chapter>()
+    const fetchBody = vi.spyOn(contentApi, 'getChapter').mockReturnValue(read.promise)
+    const preload = store.openChapter('ch')
+    const editor = store.openChapter('ch')
+    expect(fetchBody).toHaveBeenCalledTimes(1)
+    expect(store.active?.content).toBeUndefined()
+    read.resolve({ ...chapter, words: 0, content: '', rev: 0 })
+    await Promise.all([preload, editor])
+    await store.openChapter('ch')
+    expect(fetchBody).toHaveBeenCalledTimes(1)
+    expect(store.active).toMatchObject({ content: '', rev: 0 })
+  })
+
+  it('propagates a shared failure, then permits retry without caching a missing body', async () => {
+    const store = useProjectStore()
+    const fetchBody = vi.spyOn(contentApi, 'getChapter')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...detail, id: 'another' })
+      .mockResolvedValueOnce({ ...detail, content: undefined })
+      .mockResolvedValueOnce(detail)
+    const failures = await Promise.allSettled([store.openChapter('ch'), store.openChapter('ch')])
+    expect(failures.map(item => item.status)).toEqual(['rejected', 'rejected'])
+    expect(fetchBody).toHaveBeenCalledTimes(1)
+    await expect(store.openChapter('ch')).rejects.toThrow('chapter_not_found')
+    await expect(store.openChapter('ch')).rejects.toThrow('chapter_not_found')
+    await expect(store.openChapter('ch')).rejects.toThrow('chapter_body_missing')
+    expect(store.active?.content).toBeUndefined()
+    await store.openChapter('ch')
+    expect(store.active).toMatchObject({ content: detail.content, rev: detail.rev })
+    await expect(store.openChapter('missing')).rejects.toThrow('chapter_not_found')
+    expect(store.activeId).toBe('ch')
+  })
+
+  it('keeps edits made while the body or chapter list was in flight', async () => {
+    const store = useProjectStore()
+    const body = deferred<Chapter>()
+    const rows = deferred<Chapter[]>()
+    vi.spyOn(contentApi, 'getChapter').mockReturnValue(body.promise)
+    vi.spyOn(contentApi, 'getProject').mockResolvedValue({ ...project })
+    vi.spyOn(contentApi, 'listChapters').mockReturnValue(rows.promise)
+    const opening = store.openChapter('ch')
+    const refreshing = store.refreshStructure()
+    store.setContent('ch', '<p>编辑中的正文</p>', 6)
+    store.setWords('ch', 6)
+    body.resolve(detail)
+    await opening
+    rows.resolve([{ ...chapter, title: '重命名' }])
+    await refreshing
+    expect(store.active).toMatchObject({ title: '重命名', content: '<p>编辑中的正文</p>', rev: 6, words: 6 })
+  })
+
+  it('applies a pending detail to refreshed metadata and leaves the selected chapter alone', async () => {
+    const store = useProjectStore()
+    const body = deferred<Chapter>()
+    vi.spyOn(contentApi, 'getChapter').mockReturnValue(body.promise)
+    vi.spyOn(contentApi, 'getProject').mockResolvedValue({ ...project })
+    vi.spyOn(contentApi, 'listChapters').mockResolvedValue([
+      { ...chapter, title: '新标题' }, { ...chapter, id: 'next', index: 2 }
+    ])
+    const opening = store.openChapter('ch')
+    await store.refreshStructure()
+    store.activeId = 'next'
+    body.resolve(detail)
+    await opening
+    expect(store.activeId).toBe('next')
+    expect(store.chapters[0]).toMatchObject({ title: '新标题', content: detail.content, rev: 3 })
+  })
+
+  it('does not let an earlier project response overwrite a new project or remove its pending request', async () => {
+    const store = useProjectStore()
+    const oldBody = deferred<Chapter>()
+    const newBody = deferred<Chapter>()
+    const oldRows = deferred<Chapter[]>()
+    vi.spyOn(contentApi, 'getProject')
+      .mockResolvedValueOnce({ ...project })
+      .mockResolvedValueOnce({ ...project, id: 'p2', title: '第二本' })
+    vi.spyOn(contentApi, 'listChapters')
+      .mockReturnValueOnce(oldRows.promise)
+      .mockResolvedValueOnce([{ ...chapter, title: '同编号的另一章' }])
+    const fetchBody = vi.spyOn(contentApi, 'getChapter')
+      .mockReturnValueOnce(oldBody.promise)
+      .mockReturnValueOnce(newBody.promise)
+    const obsolete = [store.openChapter('ch'), store.refreshStructure()]
+    await store.load('p2')
+    const opening = store.openChapter('ch')
+    oldBody.resolve(detail)
+    oldRows.resolve([{ ...chapter }])
+    await Promise.all(obsolete)
+    expect(store.active?.content).toBeUndefined()
+    expect(store.project?.id).toBe('p2')
+    const joining = store.openChapter('ch')
+    expect(fetchBody).toHaveBeenCalledTimes(2)
+    newBody.resolve({ ...detail, content: '<p>新书</p>', rev: 1 })
+    await Promise.all([opening, joining])
+    expect(store.active).toMatchObject({ title: '同编号的另一章', content: '<p>新书</p>', rev: 1 })
+  })
+
+  it('invalidates an outstanding read after a replacement even for the same chapter', async () => {
+    const store = useProjectStore()
+    const oldBody = deferred<Chapter>()
+    vi.spyOn(contentApi, 'getProject').mockResolvedValue({ ...project })
+    vi.spyOn(contentApi, 'listChapters').mockResolvedValue([{ ...chapter }])
+    const fetchBody = vi.spyOn(contentApi, 'getChapter')
+      .mockReturnValueOnce(oldBody.promise)
+      .mockResolvedValueOnce({ ...detail, content: '<p>已替换</p>', rev: 7 })
+    const first = store.openChapter('ch')
+    await store.reloadReplacedChapters(['ch'])
+    oldBody.resolve(detail)
+    await first
+    expect(fetchBody).toHaveBeenCalledTimes(2)
+    expect(store.active).toMatchObject({ content: '<p>已替换</p>', rev: 7 })
+  })
+})
 
 describe('project store editor content', () => {
   beforeEach(() => setActivePinia(createPinia()))

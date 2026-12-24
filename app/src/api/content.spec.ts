@@ -1,7 +1,58 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
-import { ApiError } from './http'
-import { bodyConflictFromError, characterStatisticsFromDto, codexDraftAttrs, codexFromDto, codexStateFromDto, guardIssueFromDto, guardOverviewFromDto, guardResolutionAction, htmlToDocument, temporalReviewFromDto, timelineBoardFromDto, timelineReflowFromDto } from './content'
+import { ApiError, request } from './http'
+import { bodyConflictFromError, characterStatisticsFromDto, codexDraftAttrs, codexFromDto, codexStateFromDto, contentApi, guardIssueFromDto, guardOverviewFromDto, guardResolutionAction, htmlToDocument, temporalReviewFromDto, timelineBoardFromDto, timelineReflowFromDto } from './content'
+
+vi.mock('./http', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./http')>(),
+  USE_MOCK: false,
+  request: vi.fn()
+}))
+
+describe('chapter detail responses', () => {
+  const detail = {
+    id: 'detail-1', volume_id: 'vol', idx: 1, title: '潮声', words: 2,
+    outline: [], summary: null, content_html: '<p>正文</p>', rev: 4
+  }
+
+  it('rejects incomplete responses without changing cached content or the revision used to save', async () => {
+    const http = vi.mocked(request)
+    http.mockResolvedValueOnce(detail)
+    await contentApi.getChapter(detail.id)
+    for (const invalid of [
+      undefined, { ...detail, id: 'wrong' }, { ...detail, rev: undefined },
+      { ...detail, rev: 11, content_html: undefined }, { ...detail, rev: 12, content_html: '' }
+    ]) {
+      http.mockResolvedValueOnce(invalid)
+      await expect(contentApi.getChapter(detail.id)).rejects.toThrow()
+    }
+    http.mockResolvedValueOnce({ title: '新标题', nodes: [], note: '', outline_revision: 2 })
+    const updated = await contentApi.updateChapterPlan(detail.id, {
+      title: '新标题', outline: [], outlineNote: '', baseRevision: 1, bodyNeedsRevision: false
+    })
+    expect(updated).toMatchObject({ content: detail.content_html, rev: 4 })
+    http.mockResolvedValueOnce({ rev: 5 })
+    await contentApi.saveChapter(detail.id, { content: '<p>新稿</p>' })
+    expect(JSON.parse(String(http.mock.calls.at(-1)?.[1]?.body)).base_rev).toBe(4)
+  })
+
+  it('does not roll back to a late response after a newer version was fetched', async () => {
+    let release!: (value: unknown) => void
+    const current = { ...detail, id: 'detail-2', rev: 6 }
+    vi.mocked(request)
+      .mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      .mockResolvedValueOnce(current)
+    const slow = contentApi.getChapter(current.id)
+    await expect(contentApi.getChapter(current.id)).resolves.toMatchObject({ rev: 6 })
+    release({ ...current, rev: 5 })
+    await expect(slow).rejects.toThrow('chapter_body_stale')
+  })
+
+  it('accepts a new empty chapter with revision zero', async () => {
+    vi.mocked(request).mockResolvedValueOnce({ ...detail, id: 'detail-3', words: 0, content_html: '', rev: 0 })
+    await expect(contentApi.getChapter('detail-3')).resolves.toMatchObject({ content: '', rev: 0 })
+  })
+})
 
 describe('htmlToDocument', () => {
   it('uses the backend paragraph pid contract', () => {
