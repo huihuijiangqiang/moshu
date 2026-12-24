@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import AppIcon from '@/components/ui/AppIcon.vue'
 import { projectPath } from '@/router/project-route'
 import { shelfApi } from '@/api/shelf'
 import { planWizard, type WizardPlan } from '@/api/wizard'
@@ -41,6 +42,8 @@ interface ChapterDraft {
 const DRAFT_KEY = 'moshu:new-project-draft'
 const router = useRouter()
 const wizardMain = ref<HTMLElement | null>(null)
+const inspirationInput = ref<HTMLTextAreaElement | null>(null)
+const focusOnEntry = window.matchMedia?.('(pointer: fine)').matches ?? false
 const step = ref(1)
 const highestStep = ref(1)
 const inspiration = ref('')
@@ -84,12 +87,12 @@ let planRequestSequence = 0
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null
 
 const inspirations = [
-  '她穿越成荒年农家的长女，先要保住一亩薄田，再把一家人的日子过成自己的选择。',
-  '她醒来成了被退婚的农家女，带着一间空粮仓和一笔旧账，从种田开始翻身。',
-  '一个守关将军能听见兵器记忆，却发现佩剑一直在替师父撒谎。',
-  '所有人都忘记了昨夜，只有停尸房里的一具尸体记得。',
-  '她替姐姐嫁进敌国，婚书上却写着自己十年前用过的名字。',
-  '末日后的城市按记忆缴税，欠税的人会忘掉最重要的人。'
+  { genre: '荒年求生', text: '她穿越成荒年农家的长女，先要保住一亩薄田，再把一家人的日子过成自己的选择。' },
+  { genre: '种田经营', text: '她醒来成了被退婚的农家女，带着一间空粮仓和一笔旧账，从种田开始翻身。' },
+  { genre: '边关奇谭', text: '一个守关将军能听见兵器记忆，却发现佩剑一直在替师父撒谎。' },
+  { genre: '悬疑探案', text: '所有人都忘记了昨夜，只有停尸房里的一具尸体记得。' },
+  { genre: '古代言情', text: '她替姐姐嫁进敌国，婚书上却写着自己十年前用过的名字。' },
+  { genre: '末日科幻', text: '末日后的城市按记忆缴税，欠税的人会忘掉最重要的人。' }
 ]
 
 const genreGroups: GenreGroup[] = [
@@ -225,17 +228,13 @@ const skeletonValid = computed(() =>
 )
 
 const steps = computed(() => [
-  { n: 1, code: '01', title: '一句灵感', note: inspirationValid.value ? '已填写' : '等待输入' },
-  { n: 2, code: '02', title: '题材与模板', note: choicesValid.value ? `${selectedGenre.value?.label} · ${selectedTemplate.value?.label}` : '等待选择' },
-  { n: 3, code: '03', title: '设定与总纲', note: skeletonValid.value ? '可继续修改' : '等待生成' },
-  { n: 4, code: '04', title: '创建作品', note: step.value === 4 ? '准备创建' : '待开始' }
+  { n: 1, title: '一句灵感', note: inspirationValid.value ? '已填写' : '等待输入' },
+  { n: 2, title: '题材与模板', note: choicesValid.value ? `${selectedGenre.value?.label} · ${selectedTemplate.value?.label}` : '等待选择' },
+  { n: 3, title: '设定与总纲', note: skeletonValid.value ? '可继续修改' : '等待生成' },
+  { n: 4, title: '创建作品', note: step.value === 4 ? '准备创建' : '待开始' }
 ])
 
 const guidance = computed(() => {
-  if (step.value === 1) return [
-    ['只写冲突，不写设定集', '一句话里最好同时出现“谁”“想做什么”和“哪里不对劲”。'],
-    ['保留一个未知数', '不要在灵感阶段解释全部原因，未知数会成为后续总纲的发动机。']
-  ]
   if (step.value === 2) return [
     ['题材决定读者预期', '题材控制世界材料和常见爽点，不会限制具体故事。'],
     ['模板决定推进方式', '同一句灵感用不同模板，会得到完全不同的卷结构和章节钩子。']
@@ -253,6 +252,8 @@ const guidance = computed(() => {
 
 function chooseInspiration(value: string) {
   inspiration.value = value
+  if (wizardMain.value) wizardMain.value.scrollTop = 0
+  if (focusOnEntry) inspirationInput.value?.focus({ preventScroll: true })
 }
 
 function chooseGenreGroup(groupId: string) {
@@ -623,13 +624,14 @@ watch(
 </script>
 
 <template>
-  <div class="wizard-page">
+  <div class="wizard-page" :class="{ 'wizard-intro': step === 1 }">
     <header class="wizard-header">
-      <button class="wizard-brand" type="button" @click="router.push('/')">
+      <button class="wizard-brand" type="button" @click="router.push('/workspace')">
         <img :src="'/brand/moshu-icon.svg'" alt="" />
-        <span>墨枢 · 开新书</span>
+        <AppIcon name="chevron" :size="16" class="back-arrow" />
+        <span>返回作品库</span>
       </button>
-      <span>草稿已自动保留</span>
+      <span>{{ inspiration ? '草稿已自动保留' : '自动保存草稿' }}</span>
       <button class="wk-btn wk-btn-xs" type="button" :disabled="planning || creating" @click="resetDraft">重新开始</button>
     </header>
 
@@ -643,7 +645,7 @@ watch(
         :data-complete="item.n < highestStep"
         @click="goToStep(item.n)"
       >
-        <span class="wizard-step-number">{{ item.code }}</span>
+        <span class="wizard-step-number" aria-hidden="true">{{ item.n }}</span>
         <span><strong>{{ item.title }}</strong><small>{{ item.note }}</small></span>
       </button>
     </nav>
@@ -652,26 +654,22 @@ watch(
       <main ref="wizardMain" class="wizard-main">
         <section v-if="step === 1" class="wizard-stage" aria-labelledby="inspiration-title">
           <header class="wizard-stage-head">
-            <span class="wk-label">故事起点</span>
-            <h1 id="inspiration-title">先写下一句话灵感</h1>
-            <p>不用完整，只要能看见人物、冲突和一个反常之处。</p>
+            <h1 id="inspiration-title">先写下一句灵感</h1>
+            <p>主角想做什么？哪件意外打乱了计划？留一点悬念，后面再展开。</p>
           </header>
 
-          <label class="wizard-field">
-            <span>一句话灵感</span>
+          <div class="wizard-field">
             <textarea
+              ref="inspirationInput"
               v-model="inspiration"
-              rows="5"
+              rows="4"
+              aria-label="一句话灵感"
+              aria-describedby="inspiration-length"
+              minlength="8"
               maxlength="180"
-              autofocus
+              :autofocus="focusOnEntry"
               placeholder="例如：一个守关将军能听见兵器记忆，却发现佩剑一直在替师父撒谎。"
             />
-            <small :data-alert="inspiration.length > 0 && !inspirationValid">{{ inspiration.length }} / 180 字{{ inspiration.length > 0 && !inspirationValid ? ' · 至少写 8 个字' : '' }}</small>
-          </label>
-
-          <div class="wizard-examples">
-            <span class="wk-label">或者从一句开始改</span>
-            <button v-for="item in inspirations" :key="item" type="button" @click="chooseInspiration(item)">{{ item }}</button>
           </div>
         </section>
 
@@ -845,6 +843,9 @@ watch(
         </section>
 
         <footer class="wizard-actions">
+          <small v-if="step === 1" id="inspiration-length" :data-alert="inspiration.length > 0 && !inspirationValid">
+            {{ inspiration.length }} / 180 字{{ inspirationValid ? '' : ' · 至少写 8 个字' }}
+          </small>
           <button v-if="step > 1" class="btn btn-secondary" type="button" :disabled="planning || creating" @click="previous">上一步</button>
           <button v-if="step === 3" class="btn btn-secondary" type="button" :disabled="planning" @click="regenerateAll">重新生成骨架</button>
           <button
@@ -853,11 +854,25 @@ watch(
             type="button"
             :disabled="!canGoToStep(step + 1)"
             @click="next"
-          >{{ planning ? '正在生成…' : step === 3 ? '确认故事骨架' : '继续' }}</button>
+          >{{ planning ? '正在生成…' : step === 3 ? '确认故事骨架' : '继续' }}<AppIcon v-if="step === 1" name="chevron" :size="16" /></button>
         </footer>
+
+        <section v-if="step === 1" class="wizard-examples" aria-labelledby="examples-title">
+          <h2 id="examples-title">也可以选一句，改成你的故事</h2>
+          <button
+            v-for="item in inspirations"
+            :key="item.genre"
+            type="button"
+            :aria-pressed="inspiration === item.text"
+            @click="chooseInspiration(item.text)"
+          >
+            <strong>{{ item.genre }}</strong>
+            <span>{{ item.text }}</span>
+          </button>
+        </section>
       </main>
 
-      <aside class="wizard-aside">
+      <aside v-if="step > 1" class="wizard-aside">
         <span class="wk-label">当前选择</span>
         <blockquote v-if="inspiration">{{ inspiration }}</blockquote>
         <p v-else class="wizard-aside-empty">写下一句话后，它会一直留在这里作为后续选择的判断标准。</p>
@@ -879,19 +894,25 @@ watch(
 </template>
 
 <style scoped>
-.wizard-page { height: 100%; display: grid; grid-template-rows: 52px auto minmax(0, 1fr); overflow: hidden; color: var(--ink); background: var(--canvas); }
-.wizard-header { display: flex; align-items: center; gap: var(--u3); padding: 0 var(--u4); border-bottom: var(--hair) solid var(--line-strong); background: var(--chrome-bg); color: var(--chrome-ink-dim); font-size: var(--fs-sm); }
-.wizard-brand { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; border: 0; background: none; color: var(--chrome-ink); font-weight: 700; cursor: pointer; }
-.wizard-brand img { width: 24px; height: 24px; display: block; border-radius: 6px; }
-.wizard-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: var(--hair) solid var(--line-strong); background: var(--line); gap: var(--hair); }
-.wizard-steps button { min-width: 0; min-height: 72px; display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: var(--u3); padding: var(--u3) var(--u4); border: 0; text-align: left; background: var(--panel-sunken); cursor: pointer; }
-.wizard-steps button[aria-current='step'] { background: var(--paper); box-shadow: inset 0 -3px 0 var(--primary); }
-.wizard-steps button:disabled { cursor: default; opacity: .58; }
-.wizard-step-number { color: var(--ink-4); font-family: var(--font-mono); font-size: 20px; }
-.wizard-steps button[aria-current='step'] .wizard-step-number { color: var(--primary); }
+.wizard-page { --intro-width: 900px; height: 100%; display: grid; grid-template-rows: 56px auto minmax(0, 1fr); overflow: hidden; color: var(--ink); background: var(--paper); }
+.wizard-header { display: flex; align-items: center; gap: var(--u3); padding: 0 clamp(16px, 3vw, 40px); border-bottom: var(--hair) solid var(--line); background: var(--chrome-bg); color: var(--chrome-ink-dim); font-size: var(--fs-sm); }
+.wizard-brand { display: inline-flex; align-items: center; gap: 4px; margin-right: auto; min-height: 44px; padding: 0; border: 0; background: none; color: var(--ink); font-size: var(--fs); font-weight: 600; cursor: pointer; }
+.wizard-brand:hover { color: var(--primary); }
+.wizard-brand img { width: 28px; height: 28px; margin-right: 8px; border-radius: 7px; }
+.back-arrow { transform: rotate(180deg); }
+.wizard-header .wk-btn { min-height: 32px; border-radius: 7px; }
+.wizard-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-inline: max(16px, (100% - var(--intro-width)) / 2); border-bottom: var(--hair) solid var(--line); }
+.wizard-steps button { min-width: 0; min-height: 62px; display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; gap: 10px; padding: 8px var(--u3); border: 0; text-align: left; background: none; color: var(--ink); cursor: pointer; }
+.wizard-steps button:enabled:hover { background: var(--panel-sunken); }
+.wizard-steps button[aria-current='step'] { color: var(--primary); box-shadow: inset 0 -3px 0 var(--primary); }
+.wizard-steps button:disabled { color: var(--ink-3); cursor: default; }
+.wizard-step-number { display: grid; place-items: center; width: 28px; aspect-ratio: 1; border-radius: 50%; background: var(--chrome-bg-raised); color: var(--ink-3); font-family: var(--font-mono); font-size: var(--fs-sm); font-weight: 600; }
+.wizard-steps button:enabled .wizard-step-number { background: var(--primary-soft); color: var(--primary); }
+.wizard-steps button[aria-current='step'] .wizard-step-number { background: var(--primary); color: var(--on-primary); }
+.wizard-steps button > span:last-child { min-width: 0; }
 .wizard-steps strong, .wizard-steps small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wizard-steps strong { font-size: var(--fs-sm); }
-.wizard-steps small { margin-top: 4px; color: var(--ink-4); font-size: var(--fs-xs); font-weight: 400; }
+.wizard-steps small { margin-top: 2px; color: var(--ink-3); font-size: var(--fs-xs); font-weight: 400; }
 .wizard-workspace { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 320px; }
 .wizard-main, .wizard-aside { min-height: 0; overflow: auto; }
 .wizard-main { padding: 38px clamp(28px, 5vw, 72px) 48px; background: var(--paper); }
@@ -904,13 +925,26 @@ watch(
 .wizard-field textarea, .wizard-field input, .wizard-edit-section textarea, .wizard-volumes input, .wizard-volumes textarea { width: 100%; border: var(--hair) solid var(--line-strong); border-radius: 4px; background: var(--paper); color: var(--ink); font: inherit; line-height: 1.75; resize: vertical; }
 .wizard-field textarea { min-height: 130px; padding: var(--u4); font-family: var(--font-prose); font-size: 18px; }
 .wizard-field input { height: 42px; padding: 0 var(--u3); }
-.wizard-field small { justify-self: end; color: var(--ink-4); font-family: var(--font-mono); }
-.wizard-field small[data-alert='true'] { color: var(--alert); }
 .wizard-field-short { max-width: 440px; margin-bottom: var(--u5); }
-.wizard-examples { display: grid; gap: 0; margin-top: 32px; border-top: var(--hair) solid var(--line); }
-.wizard-examples > span { padding: var(--u3) 0; }
-.wizard-examples button { padding: 11px 0; border: 0; border-top: var(--hair) solid var(--line); background: none; color: var(--ink-2); text-align: left; line-height: 1.65; cursor: pointer; }
-.wizard-examples button:hover { color: var(--primary); }
+.wizard-intro .wizard-workspace { grid-template-columns: minmax(0, 1fr); }
+.wizard-intro .wizard-main { padding: clamp(22px, 4vh, 48px) clamp(16px, 4vw, 38px) max(24px, env(safe-area-inset-bottom)); }
+.wizard-intro .wizard-stage, .wizard-intro .wizard-actions, .wizard-examples { width: min(var(--intro-width), 100%); }
+.wizard-intro .wizard-stage-head { margin-bottom: var(--u5); }
+.wizard-intro .wizard-stage-head p, .wizard-examples button span { text-wrap: balance; }
+.wizard-intro h1 { margin: 0 0 10px; font-weight: 700; line-height: 1.25; }
+.wizard-intro .wizard-field textarea { height: clamp(126px, 18vh, 176px); min-height: 110px; border-radius: 12px; background: var(--panel-sunken); line-height: 1.65; }
+.wizard-intro textarea::placeholder { color: var(--ink-4); }
+.wizard-intro textarea:focus { background: var(--paper); border-color: var(--primary); outline: 3px solid var(--primary-soft); outline-offset: 0; }
+.wizard-intro .wizard-actions { margin-top: 12px; padding: 0; border: 0; align-items: center; justify-content: space-between; }
+.wizard-intro .wizard-actions small { font-size: var(--fs-sm); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.wizard-intro .wizard-actions [data-alert='true'] { color: var(--alert-ink); }
+.wizard-intro .wizard-actions .btn { height: 44px; border-radius: 9px; color: var(--on-primary); }
+.wizard-intro .wizard-actions .btn:disabled { background: var(--primary-soft); color: var(--primary); opacity: 1; }
+.wizard-examples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: clamp(20px, 3.6vh, 38px) auto 0; }
+.wizard-examples h2 { grid-column: 1 / -1; margin: 0 0 4px; font-size: 16px; font-weight: 600; line-height: 1.5; }
+.wizard-examples button { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: baseline; padding: 12px 14px; border: var(--hair) solid var(--line); border-radius: 10px; background: var(--paper); color: var(--ink-2); text-align: left; font: inherit; line-height: 1.65; cursor: pointer; }
+.wizard-examples strong { font-size: var(--fs-sm); font-weight: 600; color: var(--primary); }
+.wizard-examples button:hover, .wizard-examples button[aria-pressed='true'] { border-color: var(--primary-line); background: var(--primary-soft); color: var(--ink); }
 .wizard-choice-group { margin: 0 0 30px; padding: 0; border: 0; }
 .wizard-choice-group legend { margin-bottom: var(--u3); }
 .wizard-audience { display: flex; align-items: center; gap: 0; }
@@ -1014,15 +1048,26 @@ watch(
 @media (max-width: 900px) {
   .wizard-workspace { grid-template-columns: minmax(0, 1fr); }
   .wizard-aside { display: none; }
-  .wizard-steps button { grid-template-columns: 28px minmax(0, 1fr); padding-inline: var(--u3); }
+  .wizard-steps button { padding-inline: 8px; }
+  .wizard-examples button { grid-template-columns: 1fr; gap: 4px; }
 }
 
 @media (max-width: 620px) {
   .wizard-page { grid-template-rows: 48px auto minmax(0, 1fr); }
   .wizard-header > span { display: none; }
-  .wizard-steps button { min-height: 52px; display: grid; place-items: center; padding: var(--u2); }
-  .wizard-steps button > span:last-child { display: none; }
-  .wizard-step-number { font-size: 16px; }
+  .wizard-header .wk-btn { min-height: 36px; }
+  .wizard-steps { padding-inline: 4px; }
+  .wizard-steps button { min-height: 60px; grid-template-columns: 1fr; gap: 3px; justify-items: center; padding: 6px 0 8px; }
+  .wizard-steps small { display: none; }
+  .wizard-steps strong { font-size: var(--fs-xs); }
+  .wizard-step-number { width: 22px; font-size: var(--fs-xs); }
+  .wizard-intro .wizard-main { padding-top: 22px; }
+  .wizard-intro .wizard-stage-head { margin-bottom: var(--u4); }
+  .wizard-intro .wizard-field textarea { padding: 12px; font-size: 16px; }
+  .wizard-intro .wizard-actions .btn { min-width: 94px; }
+  .wizard-intro .wizard-actions small { font-size: var(--fs-xs); }
+  .wizard-examples { grid-template-columns: 1fr; }
+  .wizard-examples button { grid-template-columns: auto 1fr; gap: 10px; }
   .wizard-main { padding: 28px var(--u4) 40px; }
   .wizard-stage-head h1 { font-size: 25px; }
   .wizard-genre-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }

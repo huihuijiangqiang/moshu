@@ -26,7 +26,10 @@ async function mountWizard(draft: Record<string, unknown> = selectedDraft) {
   storage.set('moshu:new-project-draft', JSON.stringify(draft))
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/projects/new', component: WizardView }]
+    routes: [
+      { path: '/projects/new', component: WizardView },
+      { path: '/workspace', component: { template: '<div />' } }
+    ]
   })
   await router.push('/projects/new')
   await router.isReady()
@@ -51,6 +54,43 @@ describe('new project wizard', () => {
   beforeEach(() => storage.clear())
   afterEach(() => vi.restoreAllMocks())
   afterAll(() => vi.unstubAllGlobals())
+
+  it('returns directly to the shelf with the current idea retained in the draft', async () => {
+    const wrapper = await mountWizard({ step: 1 })
+    await wrapper.get('textarea[aria-label="一句话灵感"]').setValue(selectedDraft.inspiration)
+    const back = wrapper.get('.wizard-brand')
+    expect(back.text()).toContain('返回作品库')
+    await back.trigger('click')
+    await flushPromises()
+    expect(wrapper.vm.$router.currentRoute.value.path).toBe('/workspace')
+    expect(JSON.parse(storage.get('moshu:new-project-draft')!).inspiration).toBe(selectedDraft.inspiration)
+    wrapper.unmount()
+  })
+
+  it('shows the minimum before typing and lets the author choose and edit an example before continuing', async () => {
+    const wrapper = await mountWizard({ step: 1 })
+    const input = wrapper.get<HTMLTextAreaElement>('textarea[aria-label="一句话灵感"]')
+    expect(wrapper.get('#inspiration-length').text()).toContain('至少写 8 个字')
+    expect(input.attributes('aria-describedby')).toBe('inspiration-length')
+    expect(wrapper.get('.wizard-actions + .wizard-examples').findAll('button')).toHaveLength(6)
+    const next = wrapper.get('.wizard-actions .btn-primary')
+    await input.setValue('短短几字')
+    expect(next.attributes('disabled')).toBeDefined()
+    const main = wrapper.get('.wizard-main').element
+    main.scrollTop = 380
+    const example = wrapper.get('.wizard-examples button')
+    await example.trigger('click')
+    expect(main.scrollTop).toBe(0)
+    expect(example.attributes('aria-pressed')).toBe('true')
+    expect(input.element.value).toBe(example.get('span').text())
+    expect(next.attributes('disabled')).toBeUndefined()
+    await input.setValue(selectedDraft.inspiration)
+    expect(example.attributes('aria-pressed')).toBe('false')
+    await next.trigger('click')
+    expect(wrapper.get('.wizard-aside blockquote').text()).toBe(selectedDraft.inspiration)
+    expect(wrapper.find('.wizard-examples').exists()).toBe(false)
+    wrapper.unmount()
+  })
 
   it('requires a detailed genre and template before building a tagged story skeleton', async () => {
     const router = createRouter({
