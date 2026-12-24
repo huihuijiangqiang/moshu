@@ -88,8 +88,7 @@ const chapterCmds = computed<Cmd[]>(() =>
     label: `第${c.index}章　${c.title || '未命名'}`,
     hint: c.status === 'outlined' ? '有章纲' : (c.words / 1000).toFixed(1) + 'k',
     run: () => {
-      project.openChapter(c.id)
-      router.push(toProject('write'))
+      router.push({ path: toProject('write'), query: { chapter: c.id } })
     }
   })) : []
 )
