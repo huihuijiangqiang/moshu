@@ -3,6 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { useProjectStore } from '@/stores/project'
 import type { Chapter } from '@/types'
+import { shortTitle } from './manuscript-title'
 
 // 卷章统一预留两行标题的高度，滚动时按下标截取视口附近的节点。
 const ROW_HEIGHT = 40
@@ -56,7 +57,7 @@ const layoutItems = computed<LayoutItem[]>(() => {
       key: `volume-${group.volume.id}`,
       top: items.length * ROW_HEIGHT,
       volumeIndex: group.volume.index,
-      title: group.volume.title,
+      title: shortTitle(group.volume.title, '卷'),
       total: group.total
     })
     for (const chapter of group.chapters) {
@@ -106,7 +107,7 @@ const stickyGroup = computed(() => {
 function chapterLabel(chapter: Chapter) {
   const status = chapter.status === 'outlined' ? (chapter.outline.length ? `章纲 ${chapter.outline.length} 条` : '待写')
     : `${chapter.words.toLocaleString()} 字`
-  return `第${chapter.index}章 ${chapter.title || '未命名'} · ${status}`
+  return `第${chapter.index}章 ${shortTitle(chapter.title, '章') || '未命名'} · ${status}`
 }
 
 function measureViewport() {
@@ -335,7 +336,7 @@ onBeforeUnmount(() => {
               @keydown="handleChapterKeydown($event, item.chapter)"
             >
               <span class="wk-row-num">{{ String(item.chapter.index).padStart(3, '0') }}</span>
-              <span class="wk-row-name">{{ item.chapter.title || '未命名' }}</span>
+              <span class="wk-row-name">{{ shortTitle(item.chapter.title, '章') || '未命名' }}</span>
               <span v-if="item.chapter.status === 'outlined'" class="wk-row-meta chapter-outline">{{ item.chapter.outline.length ? `章纲 ${item.chapter.outline.length}` : '待写' }}</span>
               <span v-else class="wk-row-meta chapter-words">{{ item.chapter.words < 1000 ? item.chapter.words : (item.chapter.words / 1000).toFixed(1) + 'k' }}</span>
             </button>

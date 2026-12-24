@@ -3,6 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, shall
 import { useRoute, useRouter } from 'vue-router'
 import { EditorContent } from '@tiptap/vue-3'
 import ChapterCheck from '@/components/layout/ChapterCheck.vue'
+import { shortTitle } from '@/components/layout/manuscript-title'
 import ChapterPanel from '@/components/layout/ChapterPanel.vue'
 import AiSidePanel from '@/components/layout/AiSidePanel.vue'
 import AiFloatingBar from '@/components/editor/AiFloatingBar.vue'
@@ -326,7 +327,7 @@ const crumb = computed(() => {
   const c = store.active
   if (!c) return '写作台'
   const vol = store.project?.volumes.find((v) => v.id === c.volumeId)
-  return `第${vol?.index ?? 1}卷 · 第 ${c.index} 章 ${c.title || '未命名'}`
+  return `第${vol?.index ?? 1}卷 · 第 ${c.index} 章 ${shortTitle(c.title, '章')}`
 })
 
 watch(crumb, (v) => {
@@ -1249,8 +1250,8 @@ function openActiveSceneGuard() {
       </div>
 
       <header v-if="store.active && bodyReady && paneTab === 'body'" class="chapter-heading">
-        <div v-if="volume" class="volume-title">第 {{ volume.index }} 卷<span v-if="volume.title">{{ volume.title }}</span></div>
-        <h1><span>第 {{ store.active.index }} 章</span>{{ store.active.title || '未命名章节' }}</h1>
+        <div v-if="volume" class="volume-title">第 {{ volume.index }} 卷<span v-if="shortTitle(volume.title, '卷')">{{ shortTitle(volume.title, '卷') }}</span></div>
+        <h1><span>第 {{ store.active.index }} 章</span>{{ shortTitle(store.active.title, '章') }}</h1>
       </header>
       <section v-if="bodyReady && largeChapter && paneTab === 'body'" class="large-reader" aria-label="超长章节分页阅读">
         <div class="large-reader-nav">

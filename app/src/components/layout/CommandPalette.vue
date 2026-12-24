@@ -6,6 +6,7 @@ import { useCodexStore } from '@/stores/codex'
 import { useGuardStore } from '@/stores/guard'
 import { useShellStore } from '@/stores/shell'
 import { CODEX_KIND_LABEL } from '@/types'
+import { shortTitle } from './manuscript-title'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
 
 /**
@@ -85,7 +86,7 @@ const chapterCmds = computed<Cmd[]>(() =>
   inProject.value ? project.chapters.map((c) => ({
     id: 'ch-' + c.id,
     group: '章节',
-    label: `第${c.index}章　${c.title || '未命名'}`,
+    label: `第${c.index}章　${shortTitle(c.title, '章') || '未命名'}`,
     hint: c.status === 'outlined' ? '有章纲' : (c.words / 1000).toFixed(1) + 'k',
     run: () => {
       router.push({ path: toProject('write'), query: { chapter: c.id } })

@@ -5,6 +5,7 @@ import { useProjectStore } from '@/stores/project'
 import { useCodexStore } from '@/stores/codex'
 import { useShellStore } from '@/stores/shell'
 import type { Chapter, ProjectTrash } from '@/types'
+import { shortTitle } from '@/components/layout/manuscript-title'
 import { scenesApi, type ChapterScene, type SceneBodyPolicy, type ScenePatch } from '@/api/scenes'
 import { positioningApi, type PositioningPatch, type ProjectPositioning, type TargetPlatform } from '@/api/positioning'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
@@ -761,7 +762,7 @@ async function removeTrashItem(kind: 'volumes' | 'chapters', id: string, title: 
         >
           <button type="button" :aria-pressed="item.volume.id === currentVolume?.volume.id" @click="selectVolume(item.volume.id)">
             <strong>第 {{ item.volume.index }} 卷</strong>
-            <span>{{ item.volume.title }}</span>
+            <span>{{ shortTitle(item.volume.title, '卷') }}</span>
             <small>{{ item.chapters.length }} 章 · {{ (item.chapters.reduce((sum, chapter) => sum + chapter.words, 0) / 10000).toFixed(1) }} 万字</small>
           </button>
           <div v-if="item.volume.id === currentVolume?.volume.id" class="outline-volume-actions">
@@ -779,7 +780,7 @@ async function removeTrashItem(kind: 'volumes' | 'chapters', id: string, title: 
     <div class="app-body outline-workspace">
       <main v-if="outlineMode === 'chapters'" class="pane" :style="{ padding: '24px', background: 'var(--panel)' }">
         <div class="kicker" :style="{ marginBottom: '16px' }">
-          第{{ currentVolume?.volume.index }}卷 · {{ currentVolume?.volume.title }} · {{ currentVolume?.chapters.length }} 章
+          第{{ currentVolume?.volume.index }}卷 · {{ shortTitle(currentVolume?.volume.title, '卷') }} · {{ currentVolume?.chapters.length }} 章
         </div>
 
         <div v-if="view === 'grid'" class="grid-rule" :style="{ gridTemplateColumns: 'repeat(6, 1fr)' }">
@@ -803,7 +804,7 @@ async function removeTrashItem(kind: 'volumes' | 'chapters', id: string, title: 
               {{ String(c.index).padStart(3, '0') }}
             </div>
             <div :style="{ marginTop: '6px', lineHeight: 1.5, color: c.title ? 'inherit' : 'var(--ink-4)' }">
-              {{ c.title || '未命名' }}
+              {{ shortTitle(c.title, '章') || '未命名' }}
             </div>
             <div v-if="c.status === 'outlined'" :style="{ marginTop: '8px', fontSize: '11px', fontWeight: 700, color: 'var(--primary-hover)' }">
               章纲 {{ c.outline.length }} 点
@@ -837,7 +838,7 @@ async function removeTrashItem(kind: 'volumes' | 'chapters', id: string, title: 
             @drop="onChapterDrop($event, c)"
             @dragend="clearDragState"
           >
-            <span><strong>{{ String(c.index).padStart(3, '0') }}</strong>　{{ c.title || '未命名' }}</span>
+            <span><strong>{{ String(c.index).padStart(3, '0') }}</strong>　{{ shortTitle(c.title, '章') || '未命名' }}</span>
             <span class="outline-list-meta">
               <small v-if="povName(c.povEntryId)">视角 · {{ povName(c.povEntryId) }}</small>
               <span :class="c.bodyNeedsRevision ? 'outline-list-warning' : 'muted'">
