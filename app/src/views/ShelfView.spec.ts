@@ -95,6 +95,18 @@ describe('ShelfView', () => {
     expect(contentApi.getWritingProgress).toHaveBeenCalledExactlyOnceWith('p1', 7)
   })
 
+  it('prioritizes active manuscripts but keeps a recently read finished book free of writing goals', async () => {
+    const finished = SHELF_BOOKS.find(book => book.status === 'finished')!
+    vi.mocked(shelfApi.listBooks).mockResolvedValueOnce([finished, ...SHELF_BOOKS.filter(book => book.id !== finished.id)])
+    expect((await openShelf()).wrapper.find('.trend').exists()).toBe(true)
+    bookmark('writer', finished.id, 3)
+    const { wrapper } = await openShelf()
+    expect(wrapper.get('.resume h2').text()).toBe(finished.title)
+    expect(wrapper.get('.book-info').text()).toContain('导出作品')
+    expect(wrapper.find('.trend').exists()).toBe(false)
+    expect(contentApi.getWritingProgress).toHaveBeenCalledTimes(1)
+  })
+
   it('opens finished manuscripts for reading, planning works in outline and issues on their own book', async () => {
     const { wrapper, router } = await openShelf()
     await wrapper.get('article [aria-label="打开《城南旧事簿》"]').trigger('click')

@@ -75,6 +75,8 @@ const railFoot = computed<RailEntry[]>(() => projectId.value ? [
 ] : [])
 
 const library = computed(() => route.name === 'shelf')
+const writingGoal = computed(() => inProject.value && project.project?.status !== 'finished' &&
+  project.project?.status !== 'archived' && project.project?.dailyGoal)
 
 const focused = computed(() => route.name === 'workspace' && shell.zen)
 const menu = ref<HTMLDialogElement>()
@@ -185,7 +187,7 @@ async function signOut() {
         </template>
         <div id="topbar-actions" class="topbar-right" />
         <div class="topbar-tools">
-          <template v-if="inProject && project.project?.dailyGoal">
+          <template v-if="writingGoal && project.project">
             <span class="topbar-goal" title="本书今日新增字数与目标（UTC）">今日 <b>{{ project.project.dailyWords.toLocaleString() }}</b> / {{ project.project.dailyGoal.toLocaleString() }} 字</span>
             <span class="meter" :data-hit="goalPct >= 100" role="img" :aria-label="`今日目标完成 ${goalPct}%`">
               <span :style="{ width: goalPct + '%' }" />
@@ -213,7 +215,7 @@ async function signOut() {
           <span class="dot" /> 守卫 {{ guard.open.length }} 条待处理
         </span>
         <span id="statusbar-slot" class="row" :style="{ gap: 'var(--u4)' }" />
-        <span class="statusbar-push">{{ remaining ? `距今日目标 ${remaining.toLocaleString()} 字` : project.project?.dailyGoal ? '今日目标已达成' : '' }}</span>
+        <span class="statusbar-push"><template v-if="writingGoal">{{ remaining ? `距今日目标 ${remaining.toLocaleString()} 字` : '今日目标已达成' }}</template></span>
         <span>积分 <b>{{ usage.remaining.toLocaleString() }}</b> / {{ usage.quota.toLocaleString() }}</span>
       </footer>
     </div>

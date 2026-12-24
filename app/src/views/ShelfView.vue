@@ -84,9 +84,12 @@ const filtered = computed(() => {
 
 // 搜索、排序和状态只改变下方书架，不应把继续入口或日更统计切换到别的书。
 const currentBook = computed(() => books.value.find(book => book.id === recentId)
+  ?? books.value.find(book => book.status === 'ongoing' && book.words > 0)
+  ?? books.value.find(book => book.status === 'ongoing')
   ?? books.value.find(book => book.status !== 'archived') ?? books.value[0])
 const position = computed(() => readManuscriptPosition(userId, currentBook.value?.id))
-const primaryBookId = computed(() => currentBook.value?.id)
+const primaryBookId = computed(() => currentBook.value?.status === 'ongoing' ? currentBook.value.id : undefined)
+const showChart = ref(false)
 const progressFailed = ref(false)
 const recentProgress = computed(() => writingProgress.value.slice(-7))
 const progressPeak = computed(() => Math.max(currentBook.value?.dailyGoal ?? 0, ...recentProgress.value.map((day) => day.wordsAdded), 1))
@@ -202,7 +205,7 @@ function updatedLabel(book: ShelfBook) {
               <BookCover :book="currentBook" />
             </button>
             <div class="resume-copy">
-              <div class="resume-label"><AppIcon name="bookmark" :size="16" />{{ position ? '最近打开' : '最近更新' }}
+              <div class="resume-label"><AppIcon name="bookmark" :size="16" />{{ position ? '最近打开' : primaryBookId ? '最近创作' : '最近更新' }}
                 <span>{{ statusLabel[currentBook.status] }}</span>
               </div>
               <h2>{{ currentBook.title }}</h2>
@@ -217,9 +220,10 @@ function updatedLabel(book: ShelfBook) {
               </div>
             </div>
           </div>
-          <aside class="trend" aria-label="本书近七日新增字数">
-            <div class="trend-head"><span>本书今日新增</span><button type="button" title="设置每日目标" @click="openSettings(currentBook)">调整目标</button></div>
+          <aside v-if="primaryBookId" class="trend" :data-expanded="showChart" aria-label="本书近七日新增字数">
+            <div class="trend-head"><span>本书今日新增</span><button type="button" class="goal-edit" title="设置每日目标" @click="openSettings(currentBook)">调整目标</button></div>
             <div class="trend-total"><strong>{{ currentBook.todayWords.toLocaleString() }}</strong><span v-if="currentBook.dailyGoal"> / {{ currentBook.dailyGoal.toLocaleString() }}</span> 字</div>
+            <button class="trend-toggle" type="button" :aria-expanded="showChart" @click="showChart = !showChart">{{ showChart ? '收起' : '近七日' }}</button>
             <div v-if="recentProgress.length" class="trend-chart">
               <div v-for="day in recentProgress" :key="day.date" :title="`${progressLabel(day)} · ${day.wordsAdded.toLocaleString()} 字`">
                 <span :aria-label="`${day.wordsAdded.toLocaleString()} 字`" role="img"><i :data-met="day.targetMet" :style="{height: (day.wordsAdded / progressPeak * 100) + '%'}" /></span>
@@ -228,6 +232,14 @@ function updatedLabel(book: ShelfBook) {
             </div>
             <p v-else>{{ progressBusy ? '读取中…' : progressFailed ? '日更记录暂时无法加载' : '暂无日更记录' }}</p>
             <small>按 UTC 日统计，删减不扣回</small>
+          </aside>
+          <aside v-else class="book-info" aria-label="作品资料">
+            <span>最近更新</span>
+            <strong>{{ currentBook.lastTouched }}</strong>
+            <div>
+              <button type="button" @click="router.push(projectPath(currentBook.id, 'codex'))"><AppIcon name="codex" />设定 {{ currentBook.codexCount }} 条</button>
+              <button v-if="currentBook.chapters" type="button" @click="router.push(projectPath(currentBook.id, 'export'))"><AppIcon name="export" />导出作品</button>
+            </div>
           </aside>
         </section>
 
@@ -330,7 +342,13 @@ function updatedLabel(book: ShelfBook) {
 .resume-actions { gap: 10px; margin-top: 20px; }
 .resume-actions .wk-btn:not([data-primary]) { background: transparent; border-color: var(--primary-line); color: var(--primary); }
 .resume-actions .wk-btn:not([data-primary]):hover { background: var(--panel); }
-.trend { border-left: 1px solid var(--primary-line); padding-left: clamp(20px, 2.5cqw, 36px); }
+.trend, .book-info { border-left: 1px solid var(--primary-line); padding-left: clamp(20px, 2.5cqw, 36px); }
+.book-info { display: grid; gap: 10px; font-size: 13px; color: var(--ink-2); }
+.book-info strong { color: var(--ink); font-size: 16px; overflow-wrap: anywhere; }
+.book-info div { display: flex; gap: 22px; margin-top: 12px; }
+.book-info button, .trend-toggle { display: flex; align-items: center; gap: 6px; color: var(--primary); cursor: pointer; background: none; border: 0; padding: 4px 0; font: inherit; }
+.book-info button:hover { text-decoration: underline; }
+.trend-toggle { display: none; }
 .trend-head { justify-content: space-between; color: var(--ink-2); font-size: 13px; }
 .trend-head button { color: var(--primary); font-size: 12px; }
 .trend-head button:hover, .issues:hover { text-decoration: underline; }
@@ -391,12 +409,15 @@ function updatedLabel(book: ShelfBook) {
 }
 @container (max-width: 790px) {
   .resume { grid-template-columns: 1fr; }
-  .trend { display: flex; align-items: center; gap: 8px; padding: 14px 0 0; border: 0; border-top: 1px solid var(--primary-line); }
+  .trend, .book-info { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 14px 0 0; border: 0; border-top: 1px solid var(--primary-line); }
+  .book-info div { margin: 0; width: 100%; justify-content: space-between; }
+  .book-info > span, .book-info > strong { display: none; }
   .trend-total { margin: 0; }
   .trend-total strong { font-size: 16px; }
-  .trend-head button { margin-left: 12px; }
-  .trend-chart { display: none; }
-  .trend small { margin: 0 0 0 auto; }
+  .trend-head .goal-edit { display: none; }
+  .trend-toggle { display: block; margin-left: auto; font-size: 13px; }
+  .trend-chart, .trend small { width: 100%; }
+  .trend:not([data-expanded="true"]) :is(.trend-chart, small) { display: none; }
   .books-tools { flex-wrap: wrap; justify-content: end; gap: 4px; margin-bottom: 18px; }
   .books-tools nav { width: 100%; justify-content: space-between; gap: 12px; overflow-x: auto; }
   .books-tools nav button { height: 42px; }
@@ -413,7 +434,7 @@ function updatedLabel(book: ShelfBook) {
   .resume p { font-size: 12px; }
   .resume-actions { gap: 8px; margin-top: 12px; flex-wrap: wrap; }
   .resume-actions .wk-btn { min-height: 34px; padding: 0 10px; font-size: 13px; }
-  .resume-actions svg, .trend small, .trend-head button { display: none; }
+  .resume-actions svg { display: none; }
   .trend { padding-top: 10px; justify-content: space-between; }
   .books-tools nav { margin-bottom: 4px; border-bottom: 1px solid var(--line); }
   .books-tools nav button { font-size: 13px; gap: 4px; }
