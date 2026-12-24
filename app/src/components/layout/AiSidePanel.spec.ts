@@ -3,6 +3,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AiSidePanel from './AiSidePanel.vue'
+import ChapterCheck from './ChapterCheck.vue'
+import { storyHooksApi } from '@/api/story-hooks'
 import { contentApi } from '@/api/content'
 import { generationDraftApi } from '@/api/generation'
 import * as generationApi from '@/api/generation'
@@ -51,7 +53,7 @@ async function mountPanel() {
   const referenceTab = wrapper.findAll('.wk-tab').find((button) => button.text() === '资料')
   if (!referenceTab) throw new Error('reference tab not found')
   await referenceTab.trigger('click')
-  return { wrapper, router }
+  return { wrapper, router, pinia }
 }
 
 describe('writing reference side panel', () => {
@@ -108,6 +110,45 @@ describe('writing reference side panel', () => {
     await flushPromises()
     expect(wrapper.get('.plan-expand').attributes('aria-expanded')).toBe('false')
     expect(wrapper.emitted('generate')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps the assistant and footer in sync when the current chapter fails but other chapters pass', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    vi.spyOn(storyHooksApi, 'list').mockResolvedValue([])
+    const footer = mount(ChapterCheck, {
+      props: { saveLabel: '就绪', online: true },
+      global: { plugins: [pinia] }
+    })
+    const guard = useGuardStore()
+    guard.loadedProjectId = 'p1'
+    guard.overview.completed = 3
+    guard.overview.failed = 1
+    const run = {
+      chapterId: 'ch87', chapterIndex: 87, chapterTitle: '', bodyRev: 8, status: 'failed', updatedAt: '',
+      phases: { scan: 'failed', extract: 'succeeded', summary: 'succeeded' }
+    }
+    guard.overview.runs = [{ ...run, chapterId: 'ch86', status: 'completed' }]
+    wrapper.vm.openTab('ai')
+    await footer.get('button[aria-expanded]').trigger('click')
+    async function expectBoth(text: string) {
+      await flushPromises()
+      expect(wrapper.get('.guard-status span').text()).toBe(text)
+      expect(footer.get('[data-target="guard"] .check-status').text()).toBe(text)
+    }
+    await expectBoth('尚未检查')
+    guard.overview.runs.push(run)
+    await expectBoth('上次检查失败')
+    guard.overview.runs[1]!.status = 'pending'
+    await expectBoth('等待检查')
+    guard.overview.runs[1]!.status = 'scanning'
+    await expectBoth('检查中…')
+    guard.overview.runs[1]!.status = 'completed'
+    await expectBoth('第 8 版暂无待办')
+    await wrapper.setProps({ online: false })
+    await footer.setProps({ online: false })
+    await expectBoth('离线，尚未检查')
+    footer.unmount()
     wrapper.unmount()
   })
 

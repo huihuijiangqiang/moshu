@@ -5,6 +5,7 @@ import AppIcon from '@/components/ui/AppIcon.vue'
 import { useGuardStore } from '@/stores/guard'
 import { useProjectStore } from '@/stores/project'
 import type { GenerationDraftSummary, ReviewWorkspace, StoryHook } from '@/types'
+import { chapterGuardState } from './chapter-guard-state'
 
 type Target = 'outline' | 'drafts' | 'hooks' | 'guard' | 'review'
 type RecordState = { text: string; attention?: boolean }
@@ -103,18 +104,7 @@ const hookState = computed<RecordState>(() => {
     : { text: '本章没有到期伏笔' }
 })
 
-const guardState = computed<RecordState>(() => {
-  if (!props.online) return offline
-  if (!chapter.value?.words) return { text: '正文为空，尚未检查' }
-  if (guard.loadedProjectId !== projectId.value) return unchecked
-  const count = guard.open.filter(issue => issue.chapterId === chapter.value?.id).length
-  if (count) return { text: `${count} 条记录待核对`, attention: true }
-  const run = guard.overview.runs.find(r => r.chapterId === chapter.value?.id)
-  if (!run) return unchecked
-  if (run.status === 'failed') return { text: '上次检查失败' }
-  if (run.status !== 'completed') return { text: '检查中…' }
-  return { text: `第 ${run.bodyRev} 版暂无待办` }
-})
+const guardState = computed(() => chapterGuardState(chapter.value, projectId.value, guard, props.online))
 
 const rows = computed<Array<{ target: Target; label: string } & RecordState>>(() => [
   { target: 'outline', label: '章纲', ...outlineState.value },

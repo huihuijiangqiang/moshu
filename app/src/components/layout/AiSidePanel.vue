@@ -11,6 +11,7 @@ import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import ReviewPanel from '@/components/editor/ReviewPanel.vue'
+import { chapterGuardState } from './chapter-guard-state'
 import type { GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, ReviewAnchor, ReviewComment, ReviewRound, ReviewWorkspace } from '@/types'
 
 /**
@@ -18,7 +19,8 @@ import type { GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSum
  * 生成会带什么进去（四层预算）、生成前有什么没解决（守卫提醒）。
  * 弹性预算必须逐层可见，作者应知道上下文被哪些材料占用。
  */
-const props = defineProps<{
+const props = withDefaults(defineProps<{
+  online?: boolean
   generating?: boolean
   generationError?: string
   generationErrorCode?: string
@@ -33,7 +35,7 @@ const props = defineProps<{
   reviewError?: string
   reviewSubmitDisabledReason?: string
   mobileReadOnly?: boolean
-}>()
+}>(), { online: true })
 const emit = defineEmits<{
   editOutline: []
   generate: [options: GenerationControls]
@@ -583,9 +585,10 @@ function contextModeLabel(mode?: ContextMode) {
 
 const cost = computed(() => (model.value === 'advanced' ? 35 : 18))
 const goalLabel = computed(() => generationOptions().targetWords.toLocaleString('zh-CN'))
+const guardState = computed(() => chapterGuardState(project.active, project.project?.id, guard, props.online))
 
 const guardRows = computed(() => {
-  if (guard.loadedProjectId !== project.project?.id) return []
+  if (!props.online || guard.loadedProjectId !== project.project?.id) return []
   const active = project.activeId
   const rank = (issue: GuardIssue) => (issue.chapterId === active ? 2 : 0) + (issue.severity === 'high' ? 1 : 0)
   return [...guard.open].sort((a, b) => rank(b) - rank(a)).slice(0, 3)
@@ -1061,6 +1064,9 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             查看全部<AppIcon name="chevron" :size="13" />
           </button>
         </header>
+        <p class="assistant-empty guard-status" role="status" :class="{ 'assistant-warning': guardState.attention }">
+          本章 · <span>{{ guardState.text }}</span>
+        </p>
         <button
           v-for="issue in guardRows" :key="issue.id" type="button" class="issue-row"
           :data-severity="issue.severity" @click="openGuard(issue)"
@@ -1071,9 +1077,6 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           </span>
           <span>{{ issue.title }}</span>
         </button>
-        <p v-if="!guardRows.length" class="assistant-empty">
-          {{ guard.scanning ? '检查中…' : guard.overview.completed ? '暂无待处理的提醒。' : '暂无检查记录。' }}
-        </p>
       </section>
     </template>
 
