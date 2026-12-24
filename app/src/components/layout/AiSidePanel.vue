@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { contentApi } from '@/api/content'
 import { useProjectStore } from '@/stores/project'
@@ -25,6 +25,7 @@ const props = defineProps<{
   lastGenerationOptions?: GenerationControls | null
   drafts?: GenerationDraftSummary[]
   draftsLoading?: boolean
+  draftsError?: string | boolean
   reviewWorkspace?: ReviewWorkspace
   reviewAnchor?: ReviewAnchor
   reviewLoading?: boolean
@@ -34,6 +35,7 @@ const props = defineProps<{
   mobileReadOnly?: boolean
 }>()
 const emit = defineEmits<{
+  editOutline: []
   generate: [options: GenerationControls]
   retryGeneration: []
   downgradeGeneration: []
@@ -59,7 +61,11 @@ const styles = useStylesStore()
 const { toProject } = useProjectNavigation()
 
 const layers = ref<ContextLayer[]>([])
-const tab = ref<'ai' | 'long' | 'drafts' | 'refs' | 'review' | 'notes'>('ai')
+const tabLabels = { ai: 'AI', long: '长篇', drafts: '候选', refs: '资料', review: '审稿', notes: '笔记' }
+type PanelTab = keyof typeof tabLabels
+const tab = ref<PanelTab>('ai')
+const tabsEl = ref<HTMLElement>()
+const panelId = useId()
 const targetWords = ref(3000)
 const model = ref<'basic' | 'advanced'>('basic')
 const contextMode = ref<ContextMode>('smart')
@@ -110,12 +116,45 @@ const CONTEXT_MODES: ReadonlyArray<{ value: ContextMode; label: string; budget: 
 const CONTEXT_MODE_BUDGET = Object.fromEntries(
   CONTEXT_MODES.map((item) => [item.value, item.budget])
 ) as Record<ContextMode, number>
-const availableTabs = computed(() => props.mobileReadOnly
-  ? (['notes'] as const)
-  : (['ai', 'long', 'drafts', 'refs', 'review', 'notes'] as const))
+const availableTabs = computed<PanelTab[]>(() => props.mobileReadOnly
+  ? ['notes']
+  : ['ai', 'long', 'drafts', 'refs', 'review', 'notes'])
+const tabCounts = computed<Partial<Record<PanelTab, number>>>(() => ({
+  drafts: props.draftsLoading || props.draftsError ? undefined : props.drafts?.length,
+  review: props.reviewLoading || props.reviewError ? undefined
+    : props.reviewWorkspace?.rounds[0]?.comments.filter(item => item.status === 'open').length
+}))
+
+function openTab(target: PanelTab) {
+  if (!availableTabs.value.includes(target)) return
+  if (target !== 'ai' && previewOpen.value) closePromptPreview()
+  tab.value = target
+  const pane = tabsEl.value?.closest<HTMLElement>('.wk-pane-right')
+  if (pane) pane.scrollTop = 0
+  void nextTick(() => tabsEl.value?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true }))
+}
+
+function moveTab(event: KeyboardEvent) {
+  const tabs = availableTabs.value
+  const index = tabs.indexOf(tab.value)
+  const next = {
+    ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+    ArrowRight: (index + 1) % tabs.length,
+    Home: 0,
+    End: tabs.length - 1
+  }[event.key]
+  if (next === undefined) return
+  event.preventDefault()
+  openTab(tabs[next])
+}
+
+defineExpose({ openTab })
 
 watch(() => props.mobileReadOnly, (value) => {
-  if (value) tab.value = 'notes'
+  if (value) {
+    tab.value = 'notes'
+    if (previewOpen.value) closePromptPreview()
+  }
 }, { immediate: true })
 
 async function loadNotes() {
@@ -391,8 +430,14 @@ function noteTime(value: string) {
 
 watch(
   () => [project.project?.id, project.activeId, contextMode.value] as const,
-  async ([projectId, chapterId, selectedContextMode]) => {
-    if (!projectId || !chapterId) return
+  async ([projectId, chapterId, selectedContextMode], _, onCleanup) => {
+    let current = true
+    onCleanup(() => { current = false })
+    layers.value = []
+    if (!projectId || !chapterId) {
+      loadingContext.value = false
+      return
+    }
     loadingContext.value = true
     contextError.value = ''
     try {
@@ -400,12 +445,11 @@ watch(
         contentApi.getContextLayers(projectId, chapterId, selectedContextMode),
         styles.load()
       ])
-      layers.value = context
+      if (current) layers.value = context
     } catch (error) {
-      layers.value = []
-      contextError.value = error instanceof Error ? error.message : '上下文加载失败'
+      if (current) contextError.value = error instanceof Error ? error.message : '上下文加载失败'
     } finally {
-      loadingContext.value = false
+      if (current) loadingContext.value = false
     }
   },
   { immediate: true }
@@ -750,22 +794,27 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 </script>
 
 <template>
-  <div>
-    <div class="wk-tabs">
+  <div class="assistant-pane">
+    <div ref="tabsEl" class="wk-tabs assistant-tabs" role="tablist" aria-label="写作助手" @keydown="moveTab">
       <button
         v-for="t in availableTabs"
         :key="t"
+        :id="`${panelId}-${t}`"
+        :aria-controls="panelId"
+        :tabindex="tab === t ? 0 : -1"
         class="wk-tab"
         type="button"
         role="tab"
         :aria-selected="tab === t"
-        @click="tab = t"
+        @click="openTab(t)"
       >
-        {{ t === 'ai' ? 'AI' : t === 'long' ? '长篇' : t === 'drafts' ? `候选 ${props.drafts?.length ?? 0}` : t === 'refs' ? '资料' : t === 'review' ? `审稿 ${props.reviewWorkspace?.rounds[0]?.comments.filter((item) => item.status === 'open').length ?? 0}` : '笔记' }}
+        {{ tabLabels[t] }}
+        <span v-if="tabCounts[t]" class="assistant-count" :title="`${tabCounts[t]} 条`">{{ (tabCounts[t] ?? 0) > 9 ? '9+' : tabCounts[t] }}</span>
       </button>
     </div>
 
-    <div v-if="previewOpen" class="prompt-preview" role="region" aria-label="生成提示词预览">
+    <div :id="panelId" role="tabpanel" :aria-labelledby="`${panelId}-${tab}`">
+    <div v-if="previewOpen && tab === 'ai'" class="prompt-preview" role="region" aria-label="生成提示词预览">
       <div class="prompt-preview-head">
         <div>
           <div class="wk-label">生成前检查</div>
@@ -920,7 +969,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
               data-primary="true"
               @click="emit('downgradeGeneration')"
             >切换基础档重试</button>
-            <button class="wk-btn wk-btn-xs" type="button" @click="tab = 'drafts'">
+            <button class="wk-btn wk-btn-xs" type="button" @click="openTab('drafts')">
               查看已保留片段
             </button>
           </div>
@@ -1072,7 +1121,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
     <template v-else-if="tab === 'drafts'">
       <div class="wk-head">
         <span>生成候选</span>
-        <span class="wk-head-push">{{ props.drafts?.length ?? 0 }} 条</span>
+        <span class="wk-head-push">{{ props.draftsLoading || props.draftsError ? '—' : `${props.drafts?.length ?? 0} 条` }}</span>
         <button class="draft-refresh" type="button" title="刷新候选" aria-label="刷新候选" @click="emit('refreshDrafts')">
           <AppIcon name="restore" :size="14" />
         </button>
@@ -1163,6 +1212,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 
       <div v-else>
         <p v-if="props.draftsLoading || draftDetailLoading" class="draft-state">正在读取候选…</p>
+        <p v-else-if="props.draftsError" class="draft-state draft-state-error" role="alert">候选暂时无法读取，请刷新重试。</p>
         <p v-else-if="draftDetailError" class="draft-state draft-state-error">{{ draftDetailError }}</p>
         <template v-else>
           <button
@@ -1182,7 +1232,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             <span class="draft-time">{{ draftTime(draft.createdAt) }}</span>
           </button>
         </template>
-        <p v-if="!props.draftsLoading && !props.drafts?.length" class="draft-state">
+        <p v-if="!props.draftsLoading && !props.draftsError && !props.drafts?.length" class="draft-state">
           生成结果会保存在这里，刷新页面后仍可找回。
         </p>
       </div>
@@ -1282,10 +1332,51 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <p v-else class="quick-note-state">还没有速记。这里的内容不会进入 AI 上下文。</p>
       </div>
     </template>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.assistant-pane {
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font: var(--fs)/1.6 var(--font-ui);
+}
+.assistant-pane :is(button, summary):focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.assistant-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  align-items: stretch;
+  padding-inline: var(--u2);
+  background: var(--panel);
+}
+.assistant-tabs .wk-tab {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  height: var(--row-h-md);
+  padding: 0 var(--u1);
+  color: var(--ink-2);
+  font-size: var(--fs);
+  white-space: nowrap;
+}
+.assistant-tabs .wk-tab:hover { color: var(--primary); background: var(--primary-soft); }
+.assistant-tabs .wk-tab[aria-selected="true"] { color: var(--primary); }
+.assistant-count { color: var(--primary); font: 600 var(--fs-xs)/1 var(--font-ui); }
+.assistant-pane :deep(.wk-head) { position: static; font-size: var(--fs-sm); }
+@container (max-width: 288px) {
+  .assistant-tabs { padding-inline: var(--u1); }
+  .assistant-tabs .wk-tab { padding: 0 2px; font-size: var(--fs-sm); }
+}
+@media (max-width: 840px) {
+  .assistant-tabs { padding-right: 32px; }
+}
 .prompt-preview {
   position: relative;
   z-index: 2;

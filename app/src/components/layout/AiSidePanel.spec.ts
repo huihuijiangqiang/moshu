@@ -60,6 +60,30 @@ describe('writing reference side panel', () => {
     document.body.innerHTML = ''
   })
 
+  it('opens drafts and reviews from the chapter footer and supports keyboard navigation', async () => {
+    const { wrapper } = await mountPanel()
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(6)
+    wrapper.vm.openTab('drafts')
+    await flushPromises()
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('候选')
+    await wrapper.setProps({ draftsError: true })
+    expect(wrapper.get('[role="alert"]').text()).toContain('刷新重试')
+    expect(wrapper.text()).not.toContain('0 条')
+    wrapper.vm.openTab('review')
+    await flushPromises()
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('审稿')
+    await wrapper.get('[role="tablist"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('笔记')
+    await wrapper.get('[role="tablist"]').trigger('keydown', { key: 'Home' })
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('AI')
+    await wrapper.setProps({ mobileReadOnly: true })
+    wrapper.vm.openTab('drafts')
+    await flushPromises()
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('笔记')
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('keeps the manuscript visible while inspecting only states effective for the active chapter', async () => {
     vi.spyOn(contentApi, 'listCodexStateHistory').mockResolvedValue([
       authorState('state-85', 85, '残锋已经折断，只剩半截'),
