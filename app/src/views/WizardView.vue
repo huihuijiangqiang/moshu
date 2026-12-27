@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { projectPath } from '@/router/project-route'
+import { getSessionUser } from '@/api/session'
 import { shelfApi } from '@/api/shelf'
 import { planWizard, type WizardPlan } from '@/api/wizard'
 import type { TargetPlatform } from '@/api/positioning'
@@ -39,7 +40,11 @@ interface ChapterDraft {
   volumeIndex?: number
 }
 
-const DRAFT_KEY = 'moshu:new-project-draft'
+const account = getSessionUser()?.id
+const DRAFT_KEY = account ? `moshu:new-project-draft:${account}` : 'moshu:new-project-draft'
+const draftStorageError = ref(false)
+const manual = ref(false)
+const pendingCreation = ref<'manual' | 'generate' | null>(null)
 const router = useRouter()
 const wizardMain = ref<HTMLElement | null>(null)
 const inspirationInput = ref<HTMLTextAreaElement | null>(null)
@@ -62,7 +67,6 @@ const firstPayoff = ref('')
 const longTermArc = ref('')
 const volumes = ref<VolumeDraft[]>([])
 const expandedOutline = ref(false)
-const variant = ref(0)
 const creating = ref(false)
 const createError = ref('')
 const planning = ref(false)
@@ -82,9 +86,7 @@ type SkeletonSnapshot = {
 const generatedSnapshot = ref<SkeletonSnapshot | null>(null)
 const lastPlanSignature = ref('')
 const planCache = new Map<string, WizardPlan>()
-let planRequest: { signature: string; promise: Promise<WizardPlan>; controller: AbortController } | null = null
-let planRequestSequence = 0
-let prefetchTimer: ReturnType<typeof setTimeout> | null = null
+let planController: AbortController | null = null
 
 const inspirations = [
   { genre: '荒年求生', text: '她穿越成荒年农家的长女，先要保住一亩薄田，再把一家人的日子过成自己的选择。' },
@@ -130,6 +132,7 @@ const genreGroups: GenreGroup[] = [
     id: 'suspense-scifi', label: '悬疑科幻', genres: [
       { id: 'mystery', label: '悬疑推理', note: '线索、误导与真相还原' },
       { id: 'folk-horror', label: '民俗怪谈', note: '地方传说与未知禁忌' },
+      { id: 'space-mecha', label: '星际机甲', note: '舰队博弈、驾驶代价与战场抉择' },
       { id: 'future-scifi', label: '科幻未来', note: '技术变革与文明选择' },
       { id: 'apocalypse', label: '末世危机', note: '灾变生存与秩序重建' },
       { id: 'infinite-flow', label: '无限流', note: '多世界任务与规则求生' },
@@ -195,18 +198,6 @@ const platformOptions: Array<{ id: TargetPlatform; label: string; note: string }
   { id: 'general', label: '暂不设定', note: '先打磨故事，再决定发布平台' }
 ]
 
-const leadVariants = [
-  ['沈砚 · 三十二岁 · 北境守将', '寡言，认死理，不肯托人情。左肩旧伤遇寒即痛，越想独自承担，越会把身边人推远。'],
-  ['陆沉舟 · 二十七岁 · 兵器坊弃徒', '擅长识器却拒绝佩剑，凡事先算退路。真正的缺陷不是胆小，而是不相信任何承诺能长久。'],
-  ['谢照微 · 二十九岁 · 失籍校尉', '判断快、记仇，也愿意替弱者担责。她最怕身份被揭穿，因此每次立功都让自己更接近暴露。']
-]
-
-const hookVariants = [
-  ['淬铁 · 以器听人', '能听见兵器残留的持有者情绪，但每次倾听都会承受同样的伤痛，听得越深，记忆越容易混入自己。'],
-  ['断铭 · 改写一件兵器的旧主', '可以抹去兵器对旧主的认定，代价是自己也会永久失去一段与旧主有关的记忆。'],
-  ['同断 · 人器共担', '能让持有者与兵器分担致命损伤；兵器一旦彻底折断，所有积压的伤会同时回到人身上。']
-]
-
 const selectedGenreGroup = computed(() => genreGroups.find((group) => group.id === genreGroupId.value))
 const visibleGenres = computed(() => selectedGenreGroup.value?.genres ?? [])
 const selectedGenre = computed<GenreOption | null>(() => {
@@ -214,23 +205,51 @@ const selectedGenre = computed<GenreOption | null>(() => {
     const label = customGenre.value.trim()
     return label ? { id: 'custom', label, note: '作者自定义题材' } : null
   }
-  return genreGroups.flatMap((group) => group.genres).find((item) => item.id === genreId.value) ?? null
+  return visibleGenres.value.find((item) => item.id === genreId.value) ?? null
 })
 const selectedTags = computed(() => contentTags.filter((tag) => tagIds.value.includes(tag.id)))
 const selectedTemplate = computed(() => templates.find((item) => item.id === templateId.value) ?? null)
 const audienceLabel = computed(() => audience.value === 'male' ? '男频' : audience.value === 'female' ? '女频' : '通用')
-const planSignature = computed(() => JSON.stringify({ inspiration: inspiration.value.trim(), audience: audienceLabel.value, genre: selectedGenre.value?.label ?? '', tags: selectedTags.value.map((tag) => tag.label), template: selectedTemplate.value?.label ?? '' }))
-const inspirationValid = computed(() => inspiration.value.trim().length >= 8)
+const planSignature = computed(() => JSON.stringify(planInput()))
+const inspirationValid = computed(() => inspiration.value.trim().length >= 8 && inspiration.value.trim().length <= 180)
 const choicesValid = computed(() => !!selectedGenre.value && !!selectedTemplate.value)
-const skeletonValid = computed(() =>
-  !!bookTitle.value.trim() && !!protagonist.value.trim() && !!coreHook.value.trim() && !!synopsis.value.trim() &&
-  !!firstPayoff.value.trim() && !!longTermArc.value.trim() && chapters.value.length === 3
-)
+const validationIssue = computed(() => {
+  if (!bookTitle.value.trim()) return '请填写暂定书名。'
+  if (bookTitle.value.trim().length > 200) return '书名请控制在 200 字以内。'
+  if (manual.value && !chapters.value.length && !volumes.value.length) return ''
+  if (!protagonist.value.trim()) return '请填写主角设定。'
+  if (!coreHook.value.trim()) return '请填写核心机制。'
+  if (!firstPayoff.value.trim()) return '请填写首个兑现点。'
+  if (!longTermArc.value.trim()) return '请填写长线承诺。'
+  if (!synopsis.value.trim()) return '请填写故事总述。'
+  if (chapters.value.length !== 3 || !volumes.value.length) return '请补齐故事骨架，或重新生成。'
+  for (const [i, chapter] of chapters.value.entries()) {
+    if (!chapter.title.trim() || chapter.title.length > 200) return '第 ' + (i + 1) + ' 章需要 1 到 200 字的标题。'
+    const beats = chapter.outline.split(/\n+/).map(text => text.trim()).filter(Boolean)
+    if (beats.length < 2 || beats.length > 8 || beats.some(beat => beat.length > 500)) {
+      return '第 ' + (i + 1) + ' 章需要 2 到 8 个剧情节点，每行一个，不超过 500 字。'
+    }
+    if (chapter.volumeIndex !== undefined && !volumes.value[chapter.volumeIndex]) {
+      return '第 ' + (i + 1) + ' 章缺少对应分卷，请重新选择。'
+    }
+    if (i && (chapter.volumeIndex ?? 0) < (chapters.value[i - 1]?.volumeIndex ?? 0)) {
+      return '第 ' + (i + 1) + ' 章分卷顺序早于上一章，请按目录顺序选择。'
+    }
+  }
+  for (const [i, volume] of volumes.value.entries()) {
+    if (!volume.title.trim() || volume.title.length > 200) return '第 ' + (i + 1) + ' 卷需要 1 到 200 字的标题。'
+  }
+  return ''
+})
+const skeletonValid = computed(() => !validationIssue.value)
+const currentPlan = computed(() => lastPlanSignature.value === planSignature.value)
+const planningSeconds = ref(0)
+let elapsedTimer: ReturnType<typeof setInterval> | undefined
 
 const steps = computed(() => [
   { n: 1, title: '一句灵感', note: inspirationValid.value ? '已填写' : '等待输入' },
   { n: 2, title: '题材与模板', note: choicesValid.value ? `${selectedGenre.value?.label} · ${selectedTemplate.value?.label}` : '等待选择' },
-  { n: 3, title: '设定与总纲', note: skeletonValid.value ? '可继续修改' : '等待生成' },
+  { n: 3, title: '设定与总纲', note: currentPlan.value ? '可继续修改' : '点击调用 AI 生成' },
   { n: 4, title: '创建作品', note: step.value === 4 ? '准备创建' : '待开始' }
 ])
 
@@ -268,70 +287,59 @@ function planInput(): Parameters<typeof planWizard>[0] {
     audience: audienceLabel.value,
     genre: selectedGenre.value?.label ?? '',
     tags: selectedTags.value.map((tag) => tag.label),
-    template: selectedTemplate.value?.label ?? ''
+    template: selectedTemplate.value?.label ?? '',
+    target_platform: targetPlatform.value
   }
-}
-
-function isAbortError(error: unknown) {
-  return error instanceof DOMException && error.name === 'AbortError'
-}
-
-function requestPlan(signature: string, force = false): Promise<WizardPlan> {
-  if (!force) {
-    const cached = planCache.get(signature)
-    if (cached) return Promise.resolve(cached)
-    if (planRequest?.signature === signature) return planRequest.promise
-  }
-
-  planRequest?.controller.abort()
-  const controller = new AbortController()
-  const sequence = ++planRequestSequence
-  const promise = planWizard(planInput(), controller.signal)
-    .then((plan) => {
-      if (sequence === planRequestSequence && !controller.signal.aborted) planCache.set(signature, plan)
-      return plan
-    })
-    .finally(() => {
-      if (planRequest?.promise === promise) planRequest = null
-    })
-  planRequest = { signature, promise, controller }
-  return promise
 }
 
 async function buildSkeleton(force = false) {
-  if (!force && skeletonValid.value && lastPlanSignature.value === planSignature.value) return
+  if (!force && currentPlan.value) return
   if (planning.value || !selectedGenre.value || !selectedTemplate.value) return
-  if (prefetchTimer) clearTimeout(prefetchTimer)
-  prefetchTimer = null
   const signature = planSignature.value
   planning.value = true
   planningError.value = ''
   planningNotice.value = ''
+  planningSeconds.value = 0
+  const start = Date.now()
+  elapsedTimer = setInterval(() => { planningSeconds.value = Math.floor((Date.now() - start) / 1000) }, 1000)
+  const controller = new AbortController()
+  planController = controller
   try {
-    const plan = await requestPlan(signature, force)
-    // A late response must never overwrite a newer set of author choices.
-    if (signature !== planSignature.value) return
-    applyPlan(plan, force)
+    let plan = force ? undefined : planCache.get(signature)
+    if (!plan) plan = await planWizard(planInput(), controller.signal)
+    if (controller.signal.aborted || signature !== planSignature.value) return
+    planCache.set(signature, plan)
+    applyPlan(plan, true)
+    manual.value = false
     lastPlanSignature.value = signature
-  } catch (error) {
-    if (!isAbortError(error)) planningError.value = '故事骨架生成失败，选择“重试生成”再试一次。'
+  } catch {
+    if (!controller.signal.aborted) planningError.value = '故事骨架生成失败。可重试，也可保留灵感，自己填写设定。'
   } finally {
-    planning.value = false
+    if (planController === controller) {
+      clearInterval(elapsedTimer)
+      planning.value = false
+      planController = null
+    }
   }
 }
 
-function schedulePlanPrefetch() {
-  if (prefetchTimer) clearTimeout(prefetchTimer)
-  const signature = planSignature.value
-  if (planRequest && planRequest.signature !== signature) planRequest.controller.abort()
-  if (step.value !== 2 || !inspirationValid.value || !choicesValid.value) return
-  if (planCache.has(signature) || planRequest?.signature === signature) return
+function stopPlanning() {
+  planController?.abort()
+  planController = null
+  clearInterval(elapsedTimer)
+  planning.value = false
+}
 
-  prefetchTimer = setTimeout(() => {
-    prefetchTimer = null
-    requestPlan(signature)
-      .catch(() => undefined)
-  }, 650)
+function writeManually() {
+  if (!choicesValid.value || creating.value) return
+  const interrupted = planning.value
+  stopPlanning()
+  step.value = 3
+  highestStep.value = Math.max(highestStep.value, 3)
+  manual.value = true
+  planningError.value = ''
+  planningNotice.value = interrupted ? '已停止等待。上游可能已处理请求，不会自动重试。' : ''
+  lastPlanSignature.value = planSignature.value
 }
 
 function applyPlan(plan: WizardPlan, preserveEdits = false) {
@@ -344,7 +352,7 @@ function applyPlan(plan: WizardPlan, preserveEdits = false) {
   }))
   const fallbackFirstPayoff = plan.chapters[0]?.outline.at(-1) ?? ''
   const fallbackLongTermArc = plan.volumes.map((volume) => volume.summary).join('；')
-  const keep = (current: string, original: string | undefined) => preserveEdits && original !== undefined && current !== original
+  const keep = (current: string, original: string | undefined) => preserveEdits && (original === undefined ? !!current.trim() : current !== original)
   const keptTitle = keep(bookTitle.value, previous?.title)
   const keptProtagonist = keep(protagonist.value, previous?.protagonist)
   const keptCoreHook = keep(coreHook.value, previous?.coreHook)
@@ -357,8 +365,8 @@ function applyPlan(plan: WizardPlan, preserveEdits = false) {
   synopsis.value = keptSynopsis ? synopsis.value : plan.synopsis
   firstPayoff.value = keptFirstPayoff ? firstPayoff.value : (plan.firstPayoff?.trim() || fallbackFirstPayoff)
   longTermArc.value = keptLongTermArc ? longTermArc.value : (plan.longTermArc?.trim() || fallbackLongTermArc)
-  const volumesEdited = preserveEdits && previous && JSON.stringify(volumes.value) !== JSON.stringify(previous.volumes)
-  const chaptersEdited = preserveEdits && previous && JSON.stringify(chapters.value) !== JSON.stringify(previous.chapters)
+  const volumesEdited = preserveEdits && volumes.value.length > 0 && JSON.stringify(volumes.value) !== JSON.stringify(previous?.volumes ?? [])
+  const chaptersEdited = preserveEdits && chapters.value.length > 0 && JSON.stringify(chapters.value) !== JSON.stringify(previous?.chapters ?? [])
   if (!volumesEdited) volumes.value = nextVolumes
   if (!chaptersEdited) chapters.value = nextChapters
   generatedSnapshot.value = {
@@ -366,57 +374,14 @@ function applyPlan(plan: WizardPlan, preserveEdits = false) {
     protagonist: plan.protagonist,
     coreHook: plan.coreHook,
     synopsis: plan.synopsis,
-    firstPayoff: firstPayoff.value,
-    longTermArc: longTermArc.value,
+    firstPayoff: plan.firstPayoff?.trim() || fallbackFirstPayoff,
+    longTermArc: plan.longTermArc?.trim() || fallbackLongTermArc,
     volumes: nextVolumes,
     chapters: nextChapters
   }
   if (preserveEdits && (keptTitle || keptProtagonist || keptCoreHook || keptSynopsis || keptFirstPayoff || keptLongTermArc || volumesEdited || chaptersEdited)) {
-    planningNotice.value = '已重新生成；你手动修改过的字段已保留。'
+    planningNotice.value = '已生成新方案，保留了你手动修改的内容。'
   }
-}
-
-function buildLocalSkeleton() {
-  const lead = leadVariants[variant.value % leadVariants.length]
-  const hook = hookVariants[variant.value % hookVariants.length]
-  const genre = selectedGenre.value?.label ?? '幻想'
-  const structure = selectedTemplate.value?.label ?? '谜团追索'
-  const tagDescription = selectedTags.value.length ? `，并重点强化${selectedTags.value.map((tag) => tag.label).join('、')}` : ''
-
-  bookTitle.value = ['残锋照雪', '旧盟无声', '雁回长夜'][variant.value % 3] ?? '未命名作品'
-  protagonist.value = `${lead?.[0]}\n${lead?.[1]}`
-  coreHook.value = `${hook?.[0]}\n${hook?.[1]}`
-  synopsis.value = `${inspiration.value.trim()} 故事采用“${structure}”推进${tagDescription}：主角先因一次无法回避的选择被卷入冲突，再发现个人困境与更大的秩序有关。${genre}题材的规则会服务于人物选择，而不是单独堆砌说明。`
-  firstPayoff.value = '前三章内，主角用第一次选择换来一个看得见的阶段性回报，同时付出会改变关系的代价。'
-  longTermArc.value = '从眼前的生存或身份困境出发，持续推动主角的目标、关系与所处秩序发生变化。'
-  volumes.value = [
-    { title: '第一卷 · 入局', summary: '用一次具体失败立住人物缺陷，抛出核心谜面，并让主角失去原本的退路。' },
-    { title: '第二卷 · 试锋', summary: '外部对手开始主动施压，能力代价第一次造成不可逆后果，旧线索出现矛盾。' },
-    { title: '第三卷 · 旧盟', summary: '阶段真相揭开，主角发现自己一直相信的因果并不完整，被迫作出违背旧原则的选择。' },
-    { title: '第四卷 · 同断', summary: '人物缺陷与核心冲突正面碰撞，付清能力代价，完成这一阶段的关系与谜团回收。' }
-  ]
-  chapters.value = [
-    { title: '第 1 章 · 入局', outline: '建立主角处境\n日常被事件打破\n主角做出第一次选择' },
-    { title: '第 2 章 · 试探', outline: '追查第一条线索\n遭遇具体阻力\n留下新的疑问' },
-    { title: '第 3 章 · 旧痕', outline: '发现关键证据\n关系发生变化\n以未解钩子收束' }
-  ]
-}
-
-function regenerateAll() {
-  variant.value += 1
-  void buildSkeleton(true)
-}
-
-function regenerateLead() {
-  variant.value += 1
-  const lead = leadVariants[variant.value % leadVariants.length]
-  protagonist.value = `${lead?.[0]}\n${lead?.[1]}`
-}
-
-function regenerateHook() {
-  variant.value += 1
-  const hook = hookVariants[variant.value % hookVariants.length]
-  coreHook.value = `${hook?.[0]}\n${hook?.[1]}`
 }
 
 function canGoToStep(target: number) {
@@ -444,6 +409,10 @@ async function goToStep(target: number) {
 }
 
 function resetDraft() {
+  if (inspiration.value.trim() && !window.confirm('清空当前开书草稿并重新开始？')) return
+  stopPlanning()
+  manual.value = false
+  createError.value = ''
   step.value = 1
   highestStep.value = 1
   inspiration.value = ''
@@ -467,28 +436,26 @@ function resetDraft() {
   planningError.value = ''
   planningNotice.value = ''
   expandedOutline.value = false
-  variant.value = 0
   planCache.clear()
-  planRequest?.controller.abort()
-  planRequest = null
-  if (prefetchTimer) clearTimeout(prefetchTimer)
-  prefetchTimer = null
-  localStorage.removeItem(DRAFT_KEY)
+  removeDraft()
 }
 
 watch(step, () => {
   if (wizardMain.value) wizardMain.value.scrollTop = 0
 }, { flush: 'post' })
 
-watch([step, planSignature], schedulePlanPrefetch)
+function removeDraft() {
+  try { localStorage.removeItem(DRAFT_KEY) } catch { draftStorageError.value = true }
+}
 
-async function createProject() {
-  if (creating.value || !skeletonValid.value || !selectedGenre.value) return
+async function createProject(autoGenerate: boolean) {
+  if (creating.value || !currentPlan.value || !skeletonValid.value || !selectedGenre.value) return
+  pendingCreation.value = autoGenerate ? 'generate' : 'manual'
   creating.value = true
   createError.value = ''
   try {
     const book = await shelfApi.createBook({
-      title: bookTitle.value,
+      title: bookTitle.value.trim(),
       genre: [audienceLabel.value, selectedGenre.value.label, ...selectedTags.value.map((tag) => tag.label)].join(' · '),
       inspiration: inspiration.value,
       synopsis: synopsis.value,
@@ -507,27 +474,25 @@ async function createProject() {
       })),
       targetPlatform: targetPlatform.value
     })
-    localStorage.removeItem(DRAFT_KEY)
+    removeDraft()
     const firstChapterId = book.firstChapterId
     await router.push({
       path: projectPath(book.id, 'write'),
-      query: firstChapterId ? { chapter: firstChapterId, autoGenerate: '1' } : undefined
+      query: firstChapterId ? { chapter: firstChapterId, ...(autoGenerate ? { autoGenerate: '1' } : {}) } : undefined
     })
   } catch {
     createError.value = '创建失败，请保留当前草稿后重试。'
   } finally {
     creating.value = false
+    pendingCreation.value = null
   }
 }
 
-onBeforeUnmount(() => {
-  if (prefetchTimer) clearTimeout(prefetchTimer)
-  planRequest?.controller.abort()
-  planRequest = null
-})
+onBeforeUnmount(stopPlanning)
 
 onMounted(() => {
-  const saved = localStorage.getItem(DRAFT_KEY)
+  let saved: string | null
+  try { saved = localStorage.getItem(DRAFT_KEY) } catch { draftStorageError.value = true; return }
   if (!saved) return
   try {
     const draft = JSON.parse(saved)
@@ -556,7 +521,11 @@ onMounted(() => {
     protagonist.value = typeof draft.protagonist === 'string' ? draft.protagonist : ''
     coreHook.value = typeof draft.coreHook === 'string' ? draft.coreHook : ''
     synopsis.value = typeof draft.synopsis === 'string' ? draft.synopsis : ''
-    volumes.value = Array.isArray(draft.volumes) ? draft.volumes : []
+    manual.value = draft.manual === true
+    generatedSnapshot.value = draft.generatedSnapshot && typeof draft.generatedSnapshot === 'object' ? draft.generatedSnapshot : null
+    volumes.value = Array.isArray(draft.volumes)
+      ? draft.volumes.filter((v: VolumeDraft) => typeof v?.title === 'string' && typeof v?.summary === 'string').slice(0, 8)
+      : []
     chapters.value = Array.isArray(draft.chapters)
       ? draft.chapters.flatMap((item: unknown): ChapterDraft[] => {
         if (!item || typeof item !== 'object') return []
@@ -585,13 +554,12 @@ onMounted(() => {
     // A draft saved while a request was in flight must remain recoverable.
     if (!inspirationValid.value) step.value = 1
     else if (!choicesValid.value) step.value = Math.min(step.value, 2)
-    else if (step.value >= 3 && !skeletonValid.value) {
+    else if (step.value >= 3 && (!currentPlan.value || !skeletonValid.value)) {
       step.value = 3
-      planningError.value = '故事骨架尚未完成，请重试生成。'
+      if (!currentPlan.value) planningError.value = '故事骨架尚未完成，重试生成或自己填写设定。'
     }
-    variant.value = Number(draft.variant) || 0
   } catch {
-    localStorage.removeItem(DRAFT_KEY)
+    draftStorageError.value = true
   }
 })
 
@@ -616,9 +584,16 @@ watch(
     volumes: volumes.value,
     chapters: chapters.value,
     lastPlanSignature: lastPlanSignature.value,
-    variant: variant.value
+    manual: manual.value,
+    generatedSnapshot: generatedSnapshot.value
   }),
-  (draft) => localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)),
+  (draft) => {
+    try {
+      if (!draft.inspiration.trim() && !draft.bookTitle.trim()) removeDraft()
+      else localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
+      draftStorageError.value = false
+    } catch { draftStorageError.value = true }
+  },
   { deep: true }
 )
 </script>
@@ -631,7 +606,8 @@ watch(
         <AppIcon name="chevron" :size="16" class="back-arrow" />
         <span>返回作品库</span>
       </button>
-      <span>{{ inspiration ? '草稿已自动保留' : '自动保存草稿' }}</span>
+      <span v-if="draftStorageError" role="alert">草稿未能保存，请保留此页</span>
+      <span v-else>{{ inspiration ? '草稿已自动保留' : '自动保存草稿' }}</span>
       <button class="wk-btn wk-btn-xs" type="button" :disabled="planning || creating" @click="resetDraft">重新开始</button>
     </header>
 
@@ -757,37 +733,46 @@ watch(
         <section v-else-if="step === 3" class="wizard-stage" aria-labelledby="skeleton-title">
           <header class="wizard-stage-head">
             <span class="wk-label">{{ selectedGenre?.label }} · {{ selectedTemplate?.label }}</span>
-            <h1 id="skeleton-title">这是根据你的选择搭出的骨架</h1>
-            <p>这些内容会进入设定库和大纲，现在都可以直接修改。</p>
+            <h1 id="skeleton-title">{{ manual ? '自己填写设定' : planning ? '正在构思故事' : planningError ? '设定与总纲' : '这是根据你的选择搭出的骨架' }}</h1>
+            <p>{{ manual && !chapters.length ? '只需书名即可开书。其余信息可在设定库和大纲中继续完善。' : '这些内容会进入设定库和大纲，现在都可以直接修改。' }}</p>
           </header>
 
-          <div v-if="planning" class="wizard-plan-status" role="status">正在根据你的选择生成故事骨架…</div>
+          <div v-if="planning" class="wizard-plan-status">
+            <span role="status">正在根据你的选择生成故事骨架…</span>
+            <span>{{ planningSeconds }} 秒</span>
+            <button type="button" @click="writeManually">停止等待，自己写</button>
+          </div>
           <div v-else-if="planningError" class="wizard-plan-status" data-error role="alert">
             {{ planningError }}
+            <button type="button" @click="writeManually">自己填写设定</button>
             <button type="button" @click="void buildSkeleton(true)">重试生成</button>
           </div>
           <div v-else-if="planningNotice" class="wizard-plan-status" role="status">{{ planningNotice }}</div>
 
-          <fieldset class="wizard-skeleton-fields" :disabled="planning">
-            <label class="wizard-field wizard-field-short"><span>暂定书名</span><input v-model="bookTitle" type="text"></label>
+          <fieldset v-show="!planning && (currentPlan || bookTitle)" class="wizard-skeleton-fields" :disabled="planning">
+            <label class="wizard-field wizard-field-short"><span>暂定书名</span><input v-model="bookTitle" type="text" maxlength="200" placeholder="写下书名，之后还可以改"></label>
 
             <div class="wizard-edit-section">
-              <div class="wizard-edit-head"><span>主角</span><button type="button" @click="regenerateLead">换一个</button></div>
-              <textarea v-model="protagonist" rows="4" aria-label="主角设定" />
+              <div class="wizard-edit-head"><span>主角</span><button v-if="generatedSnapshot?.protagonist && protagonist !== generatedSnapshot.protagonist" type="button" @click="protagonist = generatedSnapshot.protagonist">恢复生成稿</button></div>
+              <textarea v-model="protagonist" rows="4" maxlength="20000" aria-label="主角设定" placeholder="第一行写姓名，换行写身份、目标与困境。" />
             </div>
 
-            <div class="wizard-edit-section wizard-chapter-plans">
-              <div class="wizard-edit-head"><span>前三章章纲</span><small>创建后可在大纲页持续修改</small></div>
-              <label v-for="(chapter, index) in chapters" :key="index" class="wizard-chapter-plan">
+            <div v-if="chapters.length" class="wizard-edit-section wizard-chapter-plans">
+              <div class="wizard-edit-head"><span>前三章章纲</span><small>每行一个节点，创建后可继续修改</small></div>
+              <div v-for="(chapter, index) in chapters" :key="index" class="wizard-chapter-plan">
                 <span>{{ String(index + 1).padStart(2, '0') }}</span>
-                <input v-model="chapter.title" :aria-label="`第 ${index + 1} 章标题`">
+                <input v-model="chapter.title" maxlength="200" :aria-label="`第 ${index + 1} 章标题`">
                 <textarea v-model="chapter.outline" rows="3" :aria-label="`第 ${index + 1} 章章纲`" />
-              </label>
+                <select v-if="volumes.length > 1" v-model="chapter.volumeIndex" :aria-label="`第 ${index + 1} 章所属卷`">
+                  <option v-if="chapter.volumeIndex === undefined" :value="undefined">默认归入第一卷</option>
+                  <option v-for="(volume, n) in volumes" :key="n" :value="n">{{ volume.title }}</option>
+                </select>
+              </div>
             </div>
 
             <div class="wizard-edit-section">
-              <div class="wizard-edit-head"><span>核心机制</span><button type="button" @click="regenerateHook">换一个</button></div>
-              <textarea v-model="coreHook" rows="4" aria-label="核心机制" />
+              <div class="wizard-edit-head"><span>核心机制</span><button v-if="generatedSnapshot?.coreHook && coreHook !== generatedSnapshot.coreHook" type="button" @click="coreHook = generatedSnapshot.coreHook">恢复生成稿</button></div>
+              <textarea v-model="coreHook" rows="4" maxlength="20000" aria-label="核心机制" placeholder="第一行写机制名称，换行写规则、限制和代价。" />
             </div>
 
             <label class="wizard-field"><span>首个兑现点</span><textarea v-model="firstPayoff" rows="3" placeholder="前三章内，主角最早拿到什么具体回报，又付出了什么代价？" /></label>
@@ -796,9 +781,9 @@ watch(
 
             <label class="wizard-field"><span>故事总述</span><textarea v-model="synopsis" rows="5" /></label>
 
-            <div class="wizard-edit-section">
+            <div v-if="volumes.length" class="wizard-edit-section">
               <div class="wizard-edit-head">
-                <span>四卷总纲</span>
+                <span>分卷总纲 · {{ volumes.length }} 卷</span>
                 <button type="button" @click="expandedOutline = !expandedOutline">{{ expandedOutline ? '收起细纲' : '展开细纲' }}</button>
               </div>
               <div class="wizard-volumes">
@@ -811,6 +796,7 @@ watch(
               </div>
             </div>
           </fieldset>
+          <p v-if="!planning && currentPlan && validationIssue" class="wizard-validation" role="status">{{ validationIssue }}</p>
         </section>
 
         <section v-else class="wizard-stage wizard-review" aria-labelledby="review-title">
@@ -825,7 +811,7 @@ watch(
             <div><dt>题材</dt><dd>{{ selectedGenre?.label }}</dd></div>
             <div><dt>目标平台</dt><dd>{{ platformOptions.find((item) => item.id === targetPlatform)?.label }}</dd></div>
             <div><dt>故事模板</dt><dd>{{ selectedTemplate?.label }}</dd></div>
-            <div><dt>卷数</dt><dd>{{ volumes.length }} 卷</dd></div>
+            <div><dt>初始目录</dt><dd>{{ volumes.length || 1 }} 卷 · {{ chapters.length || 1 }} 章</dd></div>
           </dl>
 
           <div v-if="selectedTags.length" class="wizard-review-tags">
@@ -833,28 +819,36 @@ watch(
             <span v-for="tag in selectedTags" :key="tag.id">{{ tag.label }}</span>
           </div>
 
-          <div class="wizard-review-copy">
+          <div v-if="synopsis" class="wizard-review-copy">
             <strong>故事总述</strong><p>{{ synopsis }}</p>
           </div>
           <p v-if="createError" class="wizard-create-error">{{ createError }}</p>
-          <button class="btn btn-primary wizard-create" type="button" :disabled="creating" @click="createProject">
-            {{ creating ? '创建并准备正文…' : '创建作品并生成第一章' }}
-          </button>
+          <div class="wizard-create-options">
+            <button class="btn btn-secondary wizard-create" type="button" :disabled="creating" @click="createProject(false)">
+              {{ pendingCreation === 'manual' ? '创建中…' : '仅创建作品' }}
+            </button>
+            <button class="btn btn-primary wizard-create" type="button" :disabled="creating" @click="createProject(true)">
+              {{ pendingCreation === 'generate' ? '创建并准备正文…' : '创建作品并生成第一章' }}
+            </button>
+          </div>
+          <p class="wizard-cost">仅创建会直接进入写作台。生成第一章会调用模型并消耗额度，正文由你审阅后采纳。</p>
         </section>
 
         <footer class="wizard-actions">
           <small v-if="step === 1" id="inspiration-length" :data-alert="inspiration.length > 0 && !inspirationValid">
             {{ inspiration.length }} / 180 字{{ inspirationValid ? '' : ' · 至少写 8 个字' }}
           </small>
+          <small v-if="step === 2 && !currentPlan" class="wizard-cost">生成设定与总纲会调用模型，可能产生费用。</small>
           <button v-if="step > 1" class="btn btn-secondary" type="button" :disabled="planning || creating" @click="previous">上一步</button>
-          <button v-if="step === 3" class="btn btn-secondary" type="button" :disabled="planning" @click="regenerateAll">重新生成骨架</button>
+          <button v-if="step === 2 && !currentPlan" class="btn btn-secondary" type="button" :disabled="!choicesValid" @click="writeManually">自己填写设定</button>
+          <button v-if="step === 3 && !planningError" class="btn btn-secondary" type="button" :disabled="planning" @click="buildSkeleton(true)">{{ manual && !chapters.length ? '用 AI 补全骨架' : '重新生成骨架' }}</button>
           <button
             v-if="step < 4"
             class="btn btn-primary"
             type="button"
             :disabled="!canGoToStep(step + 1)"
             @click="next"
-          >{{ planning ? '正在生成…' : step === 3 ? '确认故事骨架' : '继续' }}<AppIcon v-if="step === 1" name="chevron" :size="16" /></button>
+          >{{ planning ? '正在生成…' : step === 3 ? '确认故事骨架' : step === 2 && !currentPlan ? '生成设定与总纲' : '继续' }}<AppIcon v-if="step === 1" name="chevron" :size="16" /></button>
         </footer>
 
         <section v-if="step === 1" class="wizard-examples" aria-labelledby="examples-title">
@@ -1044,6 +1038,17 @@ watch(
 .wizard-review-copy { margin: var(--u5) 0; }
 .wizard-review-copy p { color: var(--ink-2); line-height: 1.8; }
 .wizard-create-error { color: var(--alert); font-size: var(--fs-sm); }
+.wizard-validation { font-size: 14px; color: var(--alert-ink); margin: 12px 0; line-height: 1.7; }
+.wizard-chapter-plan select { grid-column: 2; width: min(100%, 300px); padding: 8px; background: var(--paper); color: var(--ink-2); border: 1px solid var(--line-strong); border-radius: 5px; }
+.wizard-plan-status, .wizard-create-options { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; line-height: 1.65; }
+.wizard-plan-status button:first-of-type { margin-left: auto; }
+.wizard-cost { margin-right: auto; color: var(--ink-3); font-size: 13px; line-height: 1.65; }
+.wizard-actions { align-items: center; flex-wrap: wrap; }
+@media (max-width: 760px) {
+  .wizard-actions .wizard-cost { flex-basis: 100%; }
+  .wizard-actions .btn { min-width: 0; padding-inline: 10px; }
+  .wizard-create-options .btn { width: 100%; }
+}
 
 @media (max-width: 900px) {
   .wizard-workspace { grid-template-columns: minmax(0, 1fr); }

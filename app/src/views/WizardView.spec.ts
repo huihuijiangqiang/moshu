@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { nextTick } from 'vue'
 import WizardView from './WizardView.vue'
 import * as wizardApi from '@/api/wizard'
+import { shelfApi } from '@/api/shelf'
 
 const selectedDraft = {
   step: 2,
@@ -111,7 +112,7 @@ describe('new project wizard', () => {
     await buttonByText(wrapper, '继续')?.trigger('click')
 
     expect(wrapper.text()).toContain('先定题材，再补充故事元素')
-    expect(buttonByText(wrapper, '继续')?.attributes('disabled')).toBeDefined()
+    expect(buttonByText(wrapper, '生成设定与总纲')?.attributes('disabled')).toBeDefined()
 
     await buttonByText(wrapper, '历史军事')?.trigger('click')
     expect(wrapper.text()).toContain('架空历史')
@@ -123,8 +124,8 @@ describe('new project wizard', () => {
     expect(wrapper.get('input[type="checkbox"][value="growth"]').attributes('disabled')).toBeDefined()
     await wrapper.get('input[value="mystery"]').setValue(true)
     await nextTick()
-    expect(buttonByText(wrapper, '继续')?.attributes('disabled')).toBeUndefined()
-    await buttonByText(wrapper, '继续')?.trigger('click')
+    expect(buttonByText(wrapper, '生成设定与总纲')?.attributes('disabled')).toBeUndefined()
+    await buttonByText(wrapper, '生成设定与总纲')?.trigger('click')
     await flushPromises()
 
     expect(wrapper.text()).toContain('这是根据你的选择搭出的骨架')
@@ -172,7 +173,7 @@ describe('new project wizard', () => {
 
     expect(wrapper.get('input[placeholder="例如：民国工业探险"]').element).toHaveProperty('value', '近未来职业寓言')
     expect(wrapper.get('input[value="ensemble"]').element).toHaveProperty('checked', true)
-    expect(buttonByText(wrapper, '继续')?.attributes('disabled')).toBeUndefined()
+    expect(buttonByText(wrapper, '生成设定与总纲')?.attributes('disabled')).toBeUndefined()
   })
 
   it('opens the settings step from the step navigation before planning finishes', async () => {
@@ -203,19 +204,21 @@ describe('new project wizard', () => {
     expect(buttonByText(wrapper, '确认故事骨架')?.attributes('disabled')).toBeUndefined()
   })
 
-  it('prefetches a stable story plan once and reuses it on the settings step', async () => {
+  it('does not send a paid planning request while choosing options', async () => {
     vi.useFakeTimers()
     try {
       const planning = vi.spyOn(wizardApi, 'planWizard').mockResolvedValue(storyPlan())
       const wrapper = await mountWizard()
 
-      await vi.advanceTimersByTimeAsync(650)
+      await vi.advanceTimersByTimeAsync(3000)
       await flushPromises()
-      expect(planning).toHaveBeenCalledTimes(1)
+      expect(planning).not.toHaveBeenCalled()
+      await wrapper.get('input[value="qidian"]').setValue(true)
 
-      await buttonByText(wrapper, '继续')?.trigger('click')
+      await buttonByText(wrapper, '生成设定与总纲')?.trigger('click')
       await flushPromises()
       expect(planning).toHaveBeenCalledTimes(1)
+      expect(planning).toHaveBeenCalledWith(expect.objectContaining({ target_platform: 'qidian' }), expect.anything())
       expect(wrapper.get('input[type="text"]').element).toHaveProperty('value', storyPlan().title)
       wrapper.unmount()
     } finally {
@@ -223,12 +226,71 @@ describe('new project wizard', () => {
     }
   })
 
+  it('keeps a manual book independent of planning and automatic generation', async () => {
+    const plan = vi.spyOn(wizardApi, 'planWizard')
+    const create = vi.spyOn(shelfApi, 'createBook').mockResolvedValue({ id: 'book', firstChapterId: 'c1' } as Awaited<ReturnType<typeof shelfApi.createBook>>)
+    const wrapper = await mountWizard()
+    const push = vi.spyOn(wrapper.vm.$router, 'push').mockResolvedValue(undefined)
+    await buttonByText(wrapper, '自己填写设定')!.trigger('click')
+    await wrapper.get('.wizard-field-short input').setValue('白昼以外')
+    await buttonByText(wrapper, '确认故事骨架')!.trigger('click')
+    await buttonByText(wrapper, '仅创建作品')!.trigger('click')
+    await flushPromises()
+    expect(plan).not.toHaveBeenCalled()
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ title: '白昼以外', chapters: [] }))
+    expect(push).toHaveBeenCalledWith({ path: '/projects/book/write', query: { chapter: 'c1' } })
+  })
+
+  it('preserves manual edits across repeated planning and blocks invalid outlines', async () => {
+    const generated = storyPlan()
+    vi.spyOn(wizardApi, 'planWizard').mockResolvedValue(generated)
+    const wrapper = await mountWizard()
+    await buttonByText(wrapper, '生成设定与总纲')!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="主角设定"]').setValue('程霁')
+    await wrapper.get('textarea[placeholder^="前三章"]').setValue('夺回残骸')
+    for (let i = 0; i < 2; i++) {
+      await buttonByText(wrapper, '重新生成骨架')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[aria-label="主角设定"]').element).toHaveProperty('value', '程霁')
+      expect(wrapper.get('textarea[placeholder^="前三章"]').element).toHaveProperty('value', '夺回残骸')
+    }
+    await wrapper.get('[aria-label="第 1 章章纲"]').setValue('只有一个节点')
+    expect(wrapper.get('.wizard-validation').text()).toContain('第 1 章')
+    expect(buttonByText(wrapper, '确认故事骨架')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('does not show anonymous drafts to a signed-in account or share its new idea', async () => {
+    storage.set('moshu:session-user', JSON.stringify({ id: 'one' }))
+    const first = await mountWizard()
+    expect(first.find('#inspiration-title').exists()).toBe(true)
+    await first.get('textarea').setValue('私有内容只属于第一个作者')
+    expect(storage.get('moshu:new-project-draft:one')).toContain('私有内容')
+    first.unmount()
+    storage.set('moshu:session-user', JSON.stringify({ id: 'two' }))
+    const second = await mountWizard()
+    expect(second.get('textarea').element).toHaveProperty('value', '')
+  })
+
+  it('ignores late replies after the writer stops waiting', async () => {
+    let finish!: (plan: wizardApi.WizardPlan) => void
+    vi.spyOn(wizardApi, 'planWizard').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountWizard()
+    await buttonByText(wrapper, '生成设定与总纲')!.trigger('click')
+    await buttonByText(wrapper, '停止等待，自己写')!.trigger('click')
+    await wrapper.get('.wizard-field-short input').setValue('我自己的书名')
+    finish(storyPlan())
+    await flushPromises()
+    expect(wrapper.get('.wizard-field-short input').element).toHaveProperty('value', '我自己的书名')
+    expect(wrapper.findAll('.wizard-chapter-plan')).toHaveLength(0)
+  })
+
   it('shows planning failures on the current step and lets the author retry', async () => {
     const planning = vi.spyOn(wizardApi, 'planWizard')
       .mockRejectedValueOnce(new Error('upstream unavailable'))
       .mockResolvedValueOnce(storyPlan())
     const wrapper = await mountWizard()
-    await buttonByText(wrapper, '继续')?.trigger('click')
+    await buttonByText(wrapper, '生成设定与总纲')?.trigger('click')
     await flushPromises()
 
     expect(wrapper.find('#skeleton-title').exists()).toBe(true)
@@ -290,7 +352,7 @@ describe('new project wizard', () => {
 
   it('requires an updated skeleton before returning to creation after changing the genre', async () => {
     const wrapper = await mountWizard()
-    await buttonByText(wrapper, '继续')?.trigger('click')
+    await buttonByText(wrapper, '生成设定与总纲')?.trigger('click')
     await flushPromises()
     await buttonByText(wrapper, '确认故事骨架')?.trigger('click')
     await wrapper.get('.wizard-steps button:nth-child(2)').trigger('click')
@@ -310,7 +372,7 @@ describe('new project wizard', () => {
   it('does not unlock the settings step for a removed template in a saved draft', async () => {
     const wrapper = await mountWizard({ ...selectedDraft, templateId: 'removed-template' })
     expect(wrapper.get('.wizard-steps button:nth-child(3)').attributes('disabled')).toBeDefined()
-    expect(buttonByText(wrapper, '继续')?.attributes('disabled')).toBeDefined()
+    expect(buttonByText(wrapper, '生成设定与总纲')?.attributes('disabled')).toBeDefined()
   })
 
   it('offers a visible retry after reloading an unfinished planning request', async () => {

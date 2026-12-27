@@ -1,4 +1,5 @@
 import { request, USE_MOCK } from './http'
+import type { TargetPlatform } from './positioning'
 
 export interface WizardPlan {
   title: string
@@ -17,6 +18,7 @@ export interface WizardPlanInput {
   genre: string
   tags: string[]
   template: string
+  target_platform?: TargetPlatform
 }
 
 /**
