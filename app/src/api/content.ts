@@ -1053,10 +1053,14 @@ const realApi = {
     }
   },
 
-  async insertChapter(projectId: string, volumeId: string, afterIndex: number): Promise<Chapter> {
+  async insertChapter(projectId: string, volumeId: string, afterIndex: number,
+    expected?: { afterId?: string; count: number }): Promise<Chapter> {
     const dto = await request<ChapterListDto>(`/projects/${projectId}/chapters`, {
       method: 'POST',
-      body: JSON.stringify({ volume_id: volumeId, after_index: afterIndex })
+      body: JSON.stringify({
+        volume_id: volumeId, after_index: afterIndex,
+        after_chapter_id: expected?.afterId, expected_chapter_count: expected?.count
+      })
     })
     const chapter = chapterFromDto(dto, 'outlined')
     chapterCache.set(chapter.id, chapter)

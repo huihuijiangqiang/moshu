@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { contentApi } from '@/api/content'
+import { ApiError } from '@/api/http'
 import type { Chapter, Project } from '@/types'
 import { useProjectStore } from './project'
 
@@ -44,6 +45,47 @@ describe('project chapter loading', () => {
       await store.load('book-' + i)
       expect(store.activeId).toBe(expected)
     }
+  })
+
+  it('中间插章后正文前后页与目录同序，并保留原有正文和修订', async () => {
+    const store = useProjectStore()
+    store.chapters = [detail, { ...chapter, index: 2, id: 'last', volumeId: 'vol2' }]
+    const insert = vi.spyOn(contentApi, 'insertChapter')
+      .mockResolvedValueOnce({ ...chapter, id: 'middle', index: 2 })
+      .mockResolvedValueOnce({ ...chapter, id: 'new-volume', volumeId: 'empty', index: 3 })
+    await store.insertChapterAfter('vol', 1)
+    expect(insert).toHaveBeenCalledWith('p1', 'vol', 1, { afterId: 'ch', count: 2 })
+    await store.insertChapterAfter('empty', 0)
+    expect(store.chapters.map(c => [c.id, c.index])).toEqual([
+      ['ch', 1], ['middle', 2], ['new-volume', 3], ['last', 4]
+    ])
+    expect(store.chapters[0]).toMatchObject({ rev: 3, content: detail.content })
+    expect(store.totalChapters).toBe(4)
+  })
+
+  it('旧目录插章冲突时重新加载，不替作者重试或覆盖当前稿', async () => {
+    const store = useProjectStore()
+    store.chapters = [detail]
+    const insert = vi.spyOn(contentApi, 'insertChapter').mockRejectedValueOnce(new ApiError(409, 'CHAPTER_ORDER_CHANGED'))
+    vi.spyOn(contentApi, 'getProject').mockResolvedValueOnce({ ...project })
+    vi.spyOn(contentApi, 'listChapters').mockResolvedValueOnce([{ ...chapter, id: 'changed' }, { ...chapter, index: 2 }])
+    await expect(store.insertChapterAfter('vol', 1)).rejects.toThrow('chapter_order_changed')
+    expect(insert).toHaveBeenCalledOnce()
+    expect(store.chapters.map(c => c.id)).toEqual(['changed', 'ch'])
+    expect(store.active).toMatchObject({ index: 2, content: detail.content })
+  })
+
+  it('插章返回之前切换作品不会污染另一本书的章节列表', async () => {
+    const store = useProjectStore()
+    const pending = deferred<Chapter>()
+    vi.spyOn(contentApi, 'insertChapter').mockReturnValueOnce(pending.promise)
+    const inserting = store.insertChapterAfter('vol', 1)
+    vi.spyOn(contentApi, 'getProject').mockResolvedValueOnce({ ...project, id: 'p2' })
+    vi.spyOn(contentApi, 'listChapters').mockResolvedValueOnce([{ ...chapter, id: 'other' }])
+    await store.load('p2')
+    pending.resolve({ ...chapter, id: 'middle', index: 2 })
+    await expect(inserting).rejects.toThrow('project_changed')
+    expect(store.chapters.map(c => c.id)).toEqual(['other'])
   })
 
   it('修改章纲响应只更新大纲，不替换尚在编辑中的正文和版本', async () => {

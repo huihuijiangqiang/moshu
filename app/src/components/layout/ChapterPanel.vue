@@ -16,7 +16,7 @@ type LayoutItem =
 
 /** 章节栏只负责作品结构导航；长篇按固定行高只挂载视口附近的节点。 */
 const project = useProjectStore()
-const props = defineProps<{ createChapterAction?: () => void }>()
+const props = defineProps<{ createChapterAction?: () => void; createDisabled?: boolean }>()
 const filter = ref('')
 const search = ref<HTMLInputElement | null>(null)
 const viewport = ref<HTMLElement | null>(null)
@@ -271,7 +271,7 @@ onBeforeUnmount(() => {
           <path d="M10 1.7v3M10 15.3v3M1.7 10h3M15.3 10h3" />
         </svg>
       </button>
-      <button class="chapter-action chapter-create" type="button" title="新建章节" aria-label="新建章节" @click="props.createChapterAction?.(); emit('create-chapter')">
+      <button class="chapter-action chapter-create" type="button" :disabled="props.createDisabled" title="新建章节" aria-label="新建章节" @click="props.createChapterAction?.(); emit('create-chapter')">
         <AppIcon name="plus" :size="17" />
       </button>
     </div>

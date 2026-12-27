@@ -104,10 +104,11 @@ describe('mobile writing workspace', () => {
     expect(wrapper.find('.mobile-readonly-banner').exists()).toBe(false)
 
     await wrapper.get('.wk-pane-left button[aria-label="新建章节"]').trigger('click')
-    await vi.waitFor(() => expect(insert).toHaveBeenCalledWith('p1', current.volumeId, current.index), { timeout: 3000 })
+    await vi.waitFor(() => expect(insert).toHaveBeenCalledTimes(1), { timeout: 3000 })
     await flushPromises()
-    expect(insert).toHaveBeenCalledWith('p1', current.volumeId, current.index)
+    expect(insert).toHaveBeenCalledWith('p1', current.volumeId, current.index, { afterId: current.id, count: 5 })
     expect(store.activeId).toBe(created.id)
+    expect(store.chapters[store.chapters.indexOf(current) + 1]?.id).toBe(created.id)
     wrapper.unmount()
   })
 

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { contentApi } from '@/api/content'
-import { USE_MOCK } from '@/api/http'
+import { ApiError, USE_MOCK } from '@/api/http'
 import type { Chapter, ChapterPlanPatch, Project, ProjectPatch, ProjectTrash } from '@/types'
 
 function initialChapterId(list: Chapter[]) {
@@ -183,12 +183,37 @@ export const useProjectStore = defineStore('project', () => {
   async function insertChapterAfter(volumeId: string, afterIndex: number) {
     const projectId = loadedProjectId.value
     if (!projectId) throw new Error('project_not_loaded')
-    const created = await contentApi.insertChapter(projectId, volumeId, afterIndex)
-    chapters.value.forEach((chapter) => {
-      if (chapter.index > afterIndex) chapter.index += 1
-    })
-    chapters.value.push(created)
-    if (project.value?.chapterCount !== undefined) project.value.chapterCount += 1
+    const generation = loadGeneration
+    const order = structureGeneration
+    const anchor = chapters.value.find(ch => ch.index === afterIndex && ch.volumeId === volumeId)
+    if (afterIndex > 0 && !anchor) throw new Error('chapter_order_changed')
+    let created: Chapter
+    try {
+      created = await contentApi.insertChapter(projectId, volumeId, afterIndex, {
+        afterId: anchor?.id, count: chapters.value.length
+      })
+    } catch (error) {
+      if (generation === loadGeneration && error instanceof ApiError && error.status === 409) {
+        await refreshStructure()
+        throw new Error('chapter_order_changed')
+      }
+      throw error
+    }
+    if (generation !== loadGeneration || projectId !== loadedProjectId.value) throw new Error('project_changed')
+    if (order !== structureGeneration) {
+      await refreshStructure()
+      if (generation !== loadGeneration || !chapters.value.some(ch => ch.id === created.id)) throw new Error('project_changed')
+      return created
+    }
+    // 目录、正文翻页和键盘导航共享同一顺序。以服务端给出的全书位置为准，
+    // 空卷的 afterIndex 为 0，也可能位于其他卷之后。
+    ++structureGeneration
+    // 节选目录可能从第几十章开始，此时保持已有的全书章号。
+    const offset = created.index > chapters.value.length + 1 && anchor
+      ? afterIndex - chapters.value.indexOf(anchor) - 1 : 0
+    chapters.value.splice(created.index - 1 - offset, 0, created)
+    chapters.value.forEach((chapter, position) => { chapter.index = position + 1 + offset })
+    if (project.value) project.value.chapterCount = chapters.value.length
     return created
   }
 

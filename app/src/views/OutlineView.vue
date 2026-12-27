@@ -424,14 +424,23 @@ async function savePlan(markBodyForRevision: boolean) {
 
 async function insertChapter() {
   const volume = currentVolume.value
-  if (!volume || inserting.value) return
+  if (!volume || inserting.value || structureBusy.value) return
   inserting.value = true
+  structureBusy.value = true
+  structureError.value = ''
+  const book = store.loadedProjectId
+  const anchor = selected.value?.id
   try {
     const afterIndex = selected.value?.index ?? volume.chapters.at(-1)?.index ?? 0
     const chapter = await store.insertChapterAfter(volume.volume.id, afterIndex)
-    selectedId.value = chapter.id
+    if (book === store.loadedProjectId && selected.value?.id === anchor) selectedId.value = chapter.id
+  } catch (error) {
+    if (book === store.loadedProjectId) structureError.value = error instanceof Error && error.message === 'chapter_order_changed'
+      ? '目录已变更，未插入新章。请核对最新顺序后再试。'
+      : '未能确认新章是否创建，请先刷新目录核对。'
   } finally {
     inserting.value = false
+    structureBusy.value = false
   }
 }
 

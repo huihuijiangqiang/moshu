@@ -52,6 +52,7 @@ const generationError = ref('')
 const generationErrorCode = ref('')
 const lastGenerationOptions = ref<GenerationControls | null>(null)
 const chapterActionError = ref('')
+const creatingChapter = ref(false)
 const paneTab = ref<'body' | 'outline'>('body')
 const versionOpen = ref(false)
 const replacementOpen = ref(false)
@@ -397,32 +398,31 @@ function handleChapterPick() {
 }
 
 async function createChapter() {
-  if (mobileReadOnly.value || !store.project || !store.project.volumes.length) return
+  if (creatingChapter.value || generating.value || acceptingDraft.value || mobileReadOnly.value || !store.project?.volumes.length) return
+  creatingChapter.value = true
   chapterActionError.value = ''
   const currentId = store.activeId
-  if (currentId) {
-    try {
-      await flush(currentId)
-    } catch {
-      chapterActionError.value = '当前章节保存失败，未创建新章。请先处理保存问题。'
-      return
-    }
-    if (saveState.value === 'offline' || saveState.value === 'error' || saveState.value === 'conflict' || saveState.value === 'saving') {
+  const book = store.loadedProjectId
+  try {
+    if (!online.value || recoveryDraft.value || saveConflict.value || !(await flushAll())) {
       chapterActionError.value = '当前章节尚未安全保存，未创建新章。'
       return
     }
-  }
-  const current = store.active
-  const volume = store.project.volumes.find((item) => item.id === current?.volumeId) ?? store.project.volumes.at(-1)
-  if (!volume) return
-  const afterIndex = current?.volumeId === volume.id
-    ? current.index
-    : (store.chapters.filter((chapter) => chapter.volumeId === volume.id).at(-1)?.index ?? 0)
-  try {
+    if (store.loadedProjectId !== book || currentId !== store.activeId || disposed) return
+    const current = store.active
+    const volume = store.project.volumes.find((item) => item.id === current?.volumeId) ?? store.project.volumes.at(-1)
+    if (!volume) return
+    const afterIndex = current?.volumeId === volume.id
+      ? current.index
+      : (store.chapters.filter((chapter) => chapter.volumeId === volume.id).at(-1)?.index ?? 0)
     const created = await store.insertChapterAfter(volume.id, afterIndex)
-    store.activeId = created.id
+    if (!disposed && currentId === store.activeId && store.loadedProjectId === book) store.activeId = created.id
   } catch (error) {
-    chapterActionError.value = error instanceof Error && error.message ? error.message : '新建章节失败，请稍后重试。'
+    if (store.loadedProjectId === book) chapterActionError.value = error instanceof Error && error.message === 'chapter_order_changed'
+      ? '目录已变更，未插入新章。请核对最新顺序后再试。'
+      : '未能确认新章是否创建，请先刷新目录核对。'
+  } finally {
+    creatingChapter.value = false
   }
 }
 
@@ -1218,7 +1218,8 @@ function openActiveSceneGuard() {
       <button class="panel-mobile-close" type="button" title="关闭章节" aria-label="关闭章节" @click="shell.leftOpen = false">
         <AppIcon name="close" />
       </button>
-      <ChapterPanel v-if="shell.leftOpen" :create-chapter-action="createChapter" @pick="handleChapterPick" />
+      <ChapterPanel v-if="shell.leftOpen" :create-chapter-action="createChapter"
+        :create-disabled="creatingChapter || mobileReadOnly || generating || acceptingDraft" @pick="handleChapterPick" />
       <button v-else class="wk-stub" type="button" title="展开章节栏" @click="openPanel('left')">
         章节 {{ store.chapters.length }}
       </button>
@@ -1405,10 +1406,10 @@ function openActiveSceneGuard() {
           :review-error="reviewError" @open="openChapterCheckTarget" />
         <nav v-if="previousChapter || nextChapter" aria-label="章节翻页">
           <button v-if="previousChapter" type="button" :disabled="generating" @click="store.activeId = previousChapter.id">
-            <AppIcon name="collapse" /><span>上一章<strong>{{ previousChapter.title || '未命名章节' }}</strong></span>
+            <AppIcon name="collapse" /><span>上一章<strong>第 {{ previousChapter.index }} 章 · {{ shortTitle(previousChapter.title, '章') || '未命名章节' }}</strong></span>
           </button>
           <button v-if="nextChapter" type="button" class="next-chapter" :disabled="generating" @click="store.activeId = nextChapter.id">
-            <span>下一章<strong>{{ nextChapter.title || '未命名章节' }}</strong></span><AppIcon name="chevron" />
+            <span>下一章<strong>第 {{ nextChapter.index }} 章 · {{ shortTitle(nextChapter.title, '章') || '未命名章节' }}</strong></span><AppIcon name="chevron" />
           </button>
         </nav>
       </footer>
