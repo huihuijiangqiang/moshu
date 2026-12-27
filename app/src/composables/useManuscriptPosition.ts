@@ -20,8 +20,14 @@ const validNumber = (n: unknown): n is number => Number.isSafeInteger(n) && Numb
 
 export function readManuscriptPosition(userId: Id, projectId: Id): ManuscriptPosition | null {
   if (!userId || !projectId) return null
+  const key = positionKey(userId, projectId)
+  // 同一本书可在不同标签页对照阅读。刷新优先恢复本页，新标签页再读取浏览器书签。
+  return readPosition(() => sessionStorage.getItem(key)) ?? readPosition(() => localStorage.getItem(key))
+}
+
+function readPosition(source: () => string | null): ManuscriptPosition | null {
   try {
-    const data = JSON.parse(localStorage.getItem(positionKey(userId, projectId)) ?? 'null')
+    const data = JSON.parse(source() ?? 'null')
     if (!data || typeof data.chapterId !== 'string' || !data.chapterId ||
       !validNumber(data.chapterIndex) || !validNumber(data.updatedAt)) return null
     const position: ManuscriptPosition = {
@@ -71,8 +77,11 @@ export function useManuscriptPosition(options: PositionOptions) {
     clearTimeout(timer)
     timer = undefined
     if (!userId || !bound || !pending) return
+    const key = positionKey(userId, bound.projectId)
+    const snapshot = JSON.stringify(pending)
+    try { sessionStorage.setItem(key, snapshot) } catch { /* 仍尝试写入持久书签。 */ }
     try {
-      localStorage.setItem(positionKey(userId, bound.projectId), JSON.stringify(pending))
+      localStorage.setItem(key, snapshot)
       if (localStorage.getItem(recentKey(userId)) !== bound.projectId) {
         localStorage.setItem(recentKey(userId), bound.projectId)
       }
@@ -112,6 +121,7 @@ export function useManuscriptPosition(options: PositionOptions) {
   function forgetEmptyBook() {
     const id = options.projectId.value
     if (!userId || !id) return
+    try { sessionStorage.removeItem(positionKey(userId, id)) } catch { /* 存储限制不影响编辑。 */ }
     try {
       localStorage.removeItem(positionKey(userId, id))
       if (localStorage.getItem(recentKey(userId)) === id) localStorage.removeItem(recentKey(userId))
@@ -171,7 +181,7 @@ export function useManuscriptPosition(options: PositionOptions) {
     flush()
   }
 
-  watch([options.readerPage, options.clean, options.bodyVisible, () => options.chapter()?.rev], capture)
+  watch([options.readerPage, options.clean, options.bodyVisible, () => options.chapter()?.rev, () => options.chapter()?.index], capture)
   window.addEventListener('pagehide', flush)
   onBeforeUnmount(() => {
     leave()

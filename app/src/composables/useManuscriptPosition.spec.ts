@@ -57,6 +57,7 @@ async function rememberSecondChapter() {
 describe('manuscript positions', () => {
   beforeEach(() => {
     memory.clear()
+    sessionStorage.clear()
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => memory.get(key) ?? null,
       setItem: (key: string, value: string) => memory.set(key, value),
@@ -90,6 +91,19 @@ describe('manuscript positions', () => {
     await flushPromises()
     expect(position()?.chapterId).toBe('ch87')
     wrapper.unmount()
+  })
+
+  it('keeps each open tab on its own chapter and falls back to the shared bookmark in a fresh tab', async () => {
+    await rememberSecondChapter()
+    const key = [...memory.keys()].find(key => key.startsWith('moshu.position.'))!
+    const fromOtherTab = JSON.stringify({ chapterId: 'ch87', chapterIndex: 87, updatedAt: Date.now() + 500 })
+    memory.set(key, fromOtherTab)
+    expect(position()).toMatchObject({ chapterId: 'ch88', cursor: 5 })
+    expect(sessionStorage.getItem(key)).not.toContain('小说内容')
+    sessionStorage.clear()
+    expect(position()).toMatchObject({ chapterId: 'ch87' })
+    sessionStorage.setItem(key, 'malformed')
+    expect(position()).toMatchObject({ chapterId: 'ch87' })
   })
 
   it('honors an explicit deep link and lets a deleted chapter fall back to the active chapter', async () => {
