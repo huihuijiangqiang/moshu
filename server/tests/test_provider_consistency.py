@@ -748,6 +748,40 @@ async def test_same_statement_on_two_timelines_is_kept_as_two_claims():
     assert len({claim["fingerprint"] for claim in claims}) == 2
 
 
+async def test_numeric_source_anchors_are_validated_against_the_chunk_before_deduplication():
+    rows = [
+        make_claim_payload("甲", source_anchor=0, paragraph_id=0),
+        make_claim_payload("甲", source_anchor="[P0]"),
+        make_claim_payload("甲", source_anchor="001"),
+        make_claim_payload("乙", source_anchor=9),
+        make_claim_payload("丙", source_anchor=True),
+    ]
+    gateway = RecordingGateway([claims_response(*rows)])
+    claims = await ConsistencyProvider(client=gateway.client()).extract_claims(
+        "<p>第一段</p><p>第二段</p>", "p", "c"
+    )
+    assert [claim["source_anchor"] for claim in claims] == ["P0", "P1", None, None]
+    assert claims[0]["paragraph_id"] is None
+    assert '"source_anchor": "P7"' in gateway.prompts[0]
+
+
+async def test_malformed_claim_diagnostic_has_field_names_but_no_private_content():
+    gateway = RecordingGateway([claims_response(make_claim_payload("PRIVATE", object_type="PRIVATE"))])
+    with pytest.raises(ProviderResponseError, match="object_type=1") as caught:
+        await ConsistencyProvider(client=gateway.client()).extract_claims("<p>正文</p>", "p", "c")
+    assert "PRIVATE" not in str(caught.value)
+
+
+async def test_extract_accepts_whole_json_fence_but_not_missing_claims_or_extra_text():
+    gateway = RecordingGateway([summary_response('```json\n{"claims":[]}\n```')])
+    assert await ConsistencyProvider(client=gateway.client()).extract_claims("<p>正文</p>", "p", "c") == []
+    for response in ['{"other":"PRIVATE"}', '解释\n```json\n{"claims":[]}\n```']:
+        gateway = RecordingGateway([summary_response(response)])
+        with pytest.raises(ProviderResponseError, match="unparseable") as caught:
+            await ConsistencyProvider(client=gateway.client()).extract_claims("<p>正文</p>", "p", "c")
+        assert "PRIVATE" not in str(caught.value)
+
+
 async def test_same_fact_in_two_paragraphs_is_kept_as_two_claims():
     """同一条线上不同段落的同语义陈述是两次出现，作者需要分别定位。"""
     # 制造一个有多段的章节
@@ -766,12 +800,14 @@ async def test_same_fact_in_two_paragraphs_is_kept_as_two_claims():
     assert {claim["source_anchor"] for claim in claims} == {"P3", "P7"}
 
 
-async def test_the_same_paragraph_seen_in_two_chunks_is_deduplicated():
+async def test_the_same_paragraph_seen_in_two_chunks_is_deduplicated(monkeypatch):
     """重叠区域重复抽到同一处正文时仍然只保留一条，并保留较高置信度。
 
     这是加入 source_anchor 之后最容易被破坏的性质：如果锚点跟着块走，同一段在
     相邻两块里会拿到不同的号，重叠去重就失效，每个重叠段都会多出一条重复 claim。
     """
+    # 每段 105 字符，500 字符一块。两块共用第 3 号段，避免两个越界段号都被清空造成假阳性。
+    monkeypatch.setattr(settings, "consistency_chunk_overlap_chars", 110)
     responses = [
         claims_response(
             make_claim_payload("李长风", timeline_id="main", source_anchor="3",
@@ -785,10 +821,13 @@ async def test_the_same_paragraph_seen_in_two_chunks_is_deduplicated():
     gateway = RecordingGateway(responses)
     provider = ConsistencyProvider(client=gateway.client())
 
-    claims = await provider.extract_claims(long_html(paragraph_count=8), "proj_a", "ch_a")
+    html = long_html(paragraph_count=7, filler=100)
+    assert [c.paragraph_positions for c in provider.split_content(html)] == [(0, 1, 2, 3), (3, 4, 5, 6)]
+    claims = await provider.extract_claims(html, "proj_a", "ch_a")
 
     matching = [claim for claim in claims if claim["subject_text"] == "李长风"]
     assert len(matching) == 1
+    assert matching[0]["source_anchor"] == "P3"
     assert matching[0]["confidence"] == 0.95
 
 

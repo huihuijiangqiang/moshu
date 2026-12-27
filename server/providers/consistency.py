@@ -21,6 +21,7 @@ import logging
 import math
 import random
 import re
+from collections import Counter
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import httpx
@@ -59,10 +60,9 @@ def _extract_paragraph_position(source_anchor: Optional[str]) -> Optional[int]:
     cleaned = source_anchor.strip().upper()
     if not cleaned.startswith("P"):
         return None
-    try:
-        return int(cleaned[1:])
-    except ValueError:
+    if not re.fullmatch(r"P[0-9]{1,12}", cleaned):
         return None
+    return int(cleaned[1:])
 
 
 def _validate_source_anchor(
@@ -249,6 +249,27 @@ class ClaimOutput(BaseModel):
     valid_from_order: Optional[float] = Field(None)
     valid_to_order: Optional[float] = Field(None)
 
+    @field_validator("source_anchor", mode="before")
+    @classmethod
+    def _normalize_source_anchor(cls, value: Any) -> Optional[str]:
+        # 旧提示要求返回数字。兼容新旧表示，但后续仍须核对本块的全局段号。
+        if type(value) is int:
+            return f"P{value}" if 0 <= value < 10**12 else None
+        if not isinstance(value, str):
+            return None
+        token = value.strip()
+        if re.fullmatch(r"[Pp](?:0|[1-9][0-9]{0,11})", token):
+            return value
+        if re.fullmatch(r"(?:[0-9]{1,12}|[Pp][0-9]{1,12}|\[[Pp][0-9]{1,12}\])", token):
+            return f"P{int(token.strip('[]').lstrip('Pp'))}"
+        return None
+
+    @field_validator("paragraph_id", mode="before")
+    @classmethod
+    def _normalize_paragraph_id(cls, value: Any) -> Optional[str]:
+        # 材料中只包含 P 序号，绝不能把模型猜的数字当成编辑器的段落 ID。
+        return value if isinstance(value, str) and not value.isdecimal() else None
+
     @field_validator("object_value", mode="before")
     @classmethod
     def _normalize_scalar_object_value(cls, value: Any) -> Any:
@@ -297,7 +318,7 @@ class ClaimOutput(BaseModel):
 class ExtractionResponse(BaseModel):
     """Response from extraction endpoint"""
 
-    claims: list[Any] = Field(default_factory=list)
+    claims: list[Any]
 
 
 ARBITRATION_VERSION = "1.0.0"
@@ -699,30 +720,40 @@ class ConsistencyProvider:
         )
 
         try:
-            data = json.loads(content)
+            # 仅容忍完整包裹 JSON 的代码围栏，不从混有额外指令的文本中截取片段。
+            fence = re.fullmatch(r"```(?:json)?\s*([\s\S]+?)\s*```", content.strip(), re.IGNORECASE)
+            data = json.loads(fence[1] if fence else content)
             extraction = ExtractionResponse.model_validate(data)
         except (json.JSONDecodeError, ValidationError) as exc:
+            reason = "invalid JSON" if isinstance(exc, json.JSONDecodeError) else "expected claims array"
             raise ProviderResponseError(
-                f"extraction chunk {chunk.index} returned unparseable payload: {exc}"
-            ) from exc
+                f"extraction chunk {chunk.index} returned unparseable payload: {reason}"
+            ) from None
 
         parsed_claims: list[ClaimOutput] = []
         invalid_indexes: list[int] = []
+        invalid_fields: Counter[str] = Counter()
         for index, raw_claim in enumerate(extraction.claims):
             try:
                 parsed_claims.append(ClaimOutput.model_validate(raw_claim))
-            except ValidationError:
+            except ValidationError as exc:
                 invalid_indexes.append(index)
+                for error in exc.errors(include_input=False, include_context=False, include_url=False):
+                    loc = error["loc"]
+                    field = loc[0] if loc and loc[0] in ClaimOutput.model_fields else "claim"
+                    invalid_fields[field] += 1
+        reasons = ", ".join(f"{key}={count}" for key, count in invalid_fields.most_common(5))
         if extraction.claims and not parsed_claims:
             raise ProviderResponseError(
-                f"extraction chunk {chunk.index} returned only malformed claims"
+                f"extraction chunk {chunk.index} returned only malformed claims ({reasons})"
             )
         if invalid_indexes:
             logger.warning(
-                "extraction chunk %s dropped %s malformed claim(s) at indexes %s",
+                "extraction chunk %s dropped %s malformed claim(s) at indexes %s (%s)",
                 chunk.index,
                 len(invalid_indexes),
-                invalid_indexes,
+                invalid_indexes[:12],
+                reasons,
             )
 
         claims = []
@@ -1005,27 +1036,29 @@ class ConsistencyProvider:
 {{
   "claims": [
     {{
-      "subject_text": "character or entity name",
-      "predicate": "alive|owns|uses_knowledge|acquires_knowledge|located_at|has_ability|uses_ability|acquires_ability|other",
-      "object_type": "scalar|entity|location|ability|timestamp",
-      "object_value": "the value or null",
-      "polarity": "positive|negative",
-      "certainty": "explicit|inferred|uncertain",
-      "paragraph_id": "optional paragraph identifier",
-      "source_anchor": "the [P<n>] number of the paragraph this fact comes from",
+      "subject_text": "沈舟",
+      "predicate": "located_at",
+      "object_type": "location",
+      "object_value": "码头",
+      "polarity": "positive",
+      "certainty": "explicit",
+      "source_anchor": "P7",
       "confidence": 0.9,
-      "timeline_id": "story timeline identifier, or null if unclear",
-      "temporal_anchor_text": "the exact time expression quoted from the text, or null",
-      "temporal_anchor_value": "that time normalized as ISO-8601, or null",
-      "temporal_event_ref": "short exact event label that later relative times can reference, or null",
-      "temporal_relation": "before|after|simultaneous, or null",
-      "temporal_relation_ref": "what the relation is measured against, or null",
-      "order_basis": "absolute_datetime|relative_to_anchor|narration_local|unknown",
+      "timeline_id": null,
+      "temporal_anchor_text": null,
+      "temporal_anchor_value": null,
+      "temporal_event_ref": null,
+      "temporal_relation": null,
+      "temporal_relation_ref": null,
+      "order_basis": "unknown",
       "order_confidence": 0.0
     }}
   ]
 }}
 
+This is an example of the format only. Never copy example facts. Use only the excerpt.
+Keep names and values in the original language. Use JSON null or omit unknown optional fields.
+If no facts are supported return {{"claims":[]}}. Never invent paragraph_id.
 Valid object_type values: scalar, entity, location, ability, timestamp
 Valid polarity values: positive, negative
 Valid certainty values: explicit, inferred, uncertain
@@ -1043,8 +1076,8 @@ PREDICATE ONTOLOGY:
 
 SOURCE ANCHORS:
 
-Each paragraph is prefixed with a marker like [P7]. Set `source_anchor` to that
-number for the paragraph the fact comes from. These numbers are stable across the
+Each paragraph is prefixed with a marker like [P7]. Set `source_anchor` to the
+exact string "P7" for that paragraph, without brackets. These numbers are stable across the
 whole chapter, so the same fact stated in two different paragraphs stays two
 separate records, each pointing at its own place in the text, while the same
 paragraph seen twice (excerpts overlap) stays one record.
