@@ -50,6 +50,7 @@ from config import settings
 from services.embedding import GatewayEmbeddingProvider
 from services.embedding_jobs import fail_job, lock_job, queue_job
 from services.provider_usage import record_platform_usage
+from services.task_errors import public_task_error
 from services.providers import EmbeddingProvider
 
 router = APIRouter()
@@ -290,7 +291,7 @@ async def _embedding_job_response(
         dispatch_attempts=job.dispatch_attempts if job else 0,
         task_id=job.task_id if job else None,
         error_code=job.error_code if show_failure else None,
-        last_error=job.last_error if show_failure else None,
+        last_error=public_task_error(job.last_error) if show_failure else None,
         last_attempt_at=job.last_attempt_at if job else None,
         exhausted_at=job.exhausted_at if show_failure else None,
         can_retry=remaining > 0 and not active,

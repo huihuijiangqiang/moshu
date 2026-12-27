@@ -2734,6 +2734,39 @@ async def test_dispatch_outbox_routes_manual_scan_to_existing_run(
     assert sent == [(7, "lease-7")]
 
 
+async def test_initial_index_dispatch_skips_an_already_published_job(
+    use_test_session, monkeypatch, seed_project,
+):
+    from services.embedding_jobs import queue_job
+    import tasks.codex as codex_tasks
+
+    await seed_project()
+    job = await queue_job(use_test_session, "proj_a", 2)
+    await use_test_session.commit()
+    event = SimpleNamespace(
+        id=70, topic="codex.initial_index_requested", payload={"project_id": "proj_a"}, lease_token="lease",
+    )
+    published = []
+
+    async def lease(*args, **kwargs):
+        return [event]
+
+    async def sent(*args):
+        return True
+
+    def publish(project_id):
+        published.append(project_id)
+        return SimpleNamespace(id="task-new-book")
+
+    monkeypatch.setattr(tasks.OutboxService, "lease_batch", lease)
+    monkeypatch.setattr(tasks.OutboxService, "mark_sent", sent)
+    monkeypatch.setattr(codex_tasks.backfill_codex_embeddings_task, "delay", publish)
+    assert (await tasks._dispatch_outbox_async("initial", 20))["dispatched"] == 1
+    assert job.task_id == "task-new-book"
+    assert (await tasks._dispatch_outbox_async("duplicate", 20))["skipped"] == 1
+    assert published == ["proj_a"]
+
+
 async def test_dispatch_outbox_pins_chunk_embedding_to_saved_revision(
     use_test_session, monkeypatch
 ):

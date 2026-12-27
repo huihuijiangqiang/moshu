@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from db.models_codex import CodexEntry
+from db.models_consistency import OutboxEvent
+from db.models_embedding import CodexEmbeddingJob
 from db.models_core import Chapter, ChapterBody, Project, ProjectNote, Volume
 from db.models_org import ChapterAssignment, Org, OrgMember
 from db.models_usage import GenerationDraft
@@ -409,6 +411,23 @@ async def test_create_project_persists_plan_first_chapter_and_initial_codex(
     assert chapters[0].volume_id == volumes[0].id
     assert chapters[0].outline == ["她带着一本账册穿越到荒年。", "从修水渠开始重建村庄。"]
     assert {(entry.kind, entry.name) for entry in entries} == {("character", "许知微"), ("rule", "功德账")}
+    job = await async_db_session.get(CodexEmbeddingJob, project.id)
+    assert job.status == "queued" and job.remaining_count == 2 and job.task_id is None
+    event = await async_db_session.scalar(select(OutboxEvent).where(
+        OutboxEvent.topic == "codex.initial_index_requested", OutboxEvent.aggregate_id == project.id,
+    ))
+    assert event.status == "pending" and event.payload == {"project_id": project.id}
+
+
+async def test_blank_book_does_not_schedule_embedding(app_client, async_db_session, make_user, auth_headers):
+    async_db_session.add(make_user("user_a"))
+    await async_db_session.flush()
+    result = await app_client.post("/projects", headers=auth_headers("user_a"), json={"title": "空书"})
+    assert result.status_code == 201
+    assert await async_db_session.get(CodexEmbeddingJob, result.json()["id"]) is None
+    assert await async_db_session.scalar(select(OutboxEvent).where(
+        OutboxEvent.topic == "codex.initial_index_requested"
+    )) is None
 
 
 async def test_create_project_assigns_initial_chapters_to_requested_volumes(

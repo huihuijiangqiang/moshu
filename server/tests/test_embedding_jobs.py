@@ -109,11 +109,14 @@ async def test_dead_letter_can_be_queued_again(
         embedded_count=0,
         remaining_count=1,
         error_code="EmbeddingProviderError",
-        last_error="old failure",
+        last_error="502 upstream confidential draft",
     ))
     await async_db_session.commit()
     monkeypatch.setattr(codex_api, "dispatch_embedding_backfill", lambda *_: "task-retry")
 
+    status = await app_client.get("/codex/novel/embedding-status", headers=auth_headers("writer"))
+    assert "confidential" not in status.text
+    assert "不可用" in status.json()["last_error"]
     response = await app_client.post(
         "/codex/novel/embedding-backfill", headers=auth_headers("writer")
     )

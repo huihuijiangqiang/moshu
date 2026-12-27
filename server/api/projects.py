@@ -28,6 +28,8 @@ from db.models_usage import GenerationDraft
 from db.models_writing import ProjectDailyWriting
 from db.session import get_db
 from services.codex import create_entry
+from services.embedding_jobs import queue_job
+from services.outbox import OutboxService
 from services.provider_usage import record_account_platform_usage
 from services.wizard_planning import (
     WizardChapterPlan,
@@ -742,6 +744,14 @@ async def create_project(
             status="confirmed",
         )
 
+    initial_count = int(bool(protagonist)) + int(bool(core_hook))
+    if initial_count:
+        # 与新书同一事务。队列暂时不可用也不丢设定，不在开书请求里等待模型。
+        await queue_job(db, project.id, initial_count)
+        await OutboxService.enqueue(
+            db, topic="codex.initial_index_requested", aggregate_id=project.id,
+            aggregate_rev=1, payload={"project_id": project.id},
+        )
     await db.commit()
     return ProjectCreateOut(
         id=project.id,

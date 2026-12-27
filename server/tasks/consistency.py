@@ -1087,6 +1087,19 @@ async def _dispatch_outbox_async(task_id: str, batch_size: int):
                     process_body_saved.delay(event.payload)
                     await OutboxService.mark_sent(db, event.id, event.lease_token)
                     dispatched += 1
+                elif event.topic == "codex.initial_index_requested":
+                    from services.embedding_jobs import lock_job
+                    from tasks.codex import backfill_codex_embeddings_task
+
+                    project_id = event.payload["project_id"]
+                    job = await lock_job(db, project_id)
+                    # 恢复器或上次投递已经接手的任务不能再发一次。
+                    if job and job.status == "queued" and not job.task_id:
+                        job.task_id = backfill_codex_embeddings_task.delay(project_id).id
+                        dispatched += 1
+                    else:
+                        skipped += 1
+                    await OutboxService.mark_sent(db, event.id, event.lease_token)
                 elif event.topic == "chapter.chunk_embedding_requested":
                     from tasks.codex import backfill_chapter_chunks_task
 
