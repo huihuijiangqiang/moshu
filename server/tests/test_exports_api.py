@@ -3,6 +3,9 @@
 import io
 import json
 import zipfile
+from xml.etree import ElementTree
+
+import pytest
 
 from sqlalchemy import func, select
 
@@ -76,7 +79,7 @@ async def test_split_zip_docx_and_epub_are_valid_archives(
     headers = auth_headers("export_owner")
 
     split = await app_client.get(
-        "/projects/export_project/export?format=markdown&split=zip", headers=headers
+        "/projects/export_project/export?format=markdown&split=zip&include_outline=true&include_codex=true", headers=headers
     )
     docx = await app_client.get(
         "/projects/export_project/export?format=docx", headers=headers
@@ -97,6 +100,63 @@ async def test_split_zip_docx_and_epub_are_valid_archives(
     with zipfile.ZipFile(io.BytesIO(epub.content)) as bundle:
         assert bundle.read("mimetype") == b"application/epub+zip"
         assert "OEBPS/content.opf" in bundle.namelist()
+
+
+@pytest.mark.parametrize("fmt", ["txt", "markdown", "docx", "epub", "zip"])
+async def test_export_keeps_private_material_and_empty_chapters_opt_in(
+    app_client, async_db_session, make_user, make_project, make_chapter, auth_headers, fmt,
+):
+    await _seed_export_project(async_db_session, make_user, make_project, make_chapter)
+    db = async_db_session
+    db.add(make_chapter("planned", project_id="export_project", idx=1536, title="未写转折", outline=["线索"]))
+    await db.flush()
+    db.add(ChapterBody(chapter_id="planned", content_html="<p> &nbsp; </p>", content_json={}, rev=2))
+    # 遗留稿件的字数可能不准确，实际存在的正文仍然要导出。
+    (await db.get(Chapter, "export_ch2")).words = 0
+    await db.commit()
+    headers = auth_headers("export_owner")
+
+    async def export(extra=""):
+        query = "format=txt&split=zip" if fmt == "zip" else "format=" + fmt
+        response = await app_client.get("/projects/export_project/export?" + query + extra, headers=headers)
+        assert response.status_code == 200
+        if fmt in {"txt", "markdown"}:
+            return response.content.decode()
+        with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+            if fmt == "zip":
+                if not extra:
+                    assert [name[:3] for name in bundle.namelist()] == ["001", "003"]
+                return "\n".join(bundle.read(name).decode() for name in bundle.namelist())
+            if fmt == "epub":
+                ElementTree.fromstring(bundle.read("OEBPS/content.opf"))
+            xml = bundle.read("word/document.xml" if fmt == "docx" else "OEBPS/content.xhtml")
+            return "\n".join(ElementTree.fromstring(xml).itertext())
+
+    plain = await export()
+    assert plain.index("春雨落在新田。") < plain.index("天未亮便出门。")
+    assert all(token not in plain for token in ["未写转折", "线索", "沈青禾", "进山"])
+    plans = await export("&include_outline=true")
+    assert "线索" in plans and "沈青禾" not in plans
+    cards = await export("&include_codex=true")
+    assert "沈青禾" in cards and "线索" not in cards and "未写转折" not in cards
+    empty_titles = await export("&include_empty=true")
+    assert "未写转折" in empty_titles and "线索" not in empty_titles
+
+
+async def test_export_reports_empty_or_incomplete_body_instead_of_silent_success(
+    app_client, async_db_session, seed_project, auth_headers,
+):
+    (chapter,) = await seed_project()
+    headers = auth_headers("user_a")
+    url = "/projects/proj_a/export"
+    response = await app_client.get(url, headers=headers)
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "EMPTY_MANUSCRIPT"
+    chapter.words = 16
+    await async_db_session.commit()
+    response = await app_client.get(url, headers=headers)
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"code": "MISSING_CHAPTER_BODY", "chapter_id": chapter.id}
 
 
 async def test_backup_restores_a_new_owned_project_with_revisions_and_codex(

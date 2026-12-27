@@ -11,7 +11,9 @@ from api.projects import ProjectOut, _project_out
 from db.models_core import User
 from db.session import get_db
 from services.exporting import (
+    MissingChapterBody,
     backup_json,
+    collect_manuscript,
     collect_project_archive,
     render_chapter_zip,
     render_docx,
@@ -36,26 +38,40 @@ async def export_project(
     project_id: str,
     format: str = Query(default="txt", pattern="^(txt|markdown|docx|epub)$"),
     split: str = Query(default="single", pattern="^(single|zip)$"),
-    include_outline: bool = True,
-    include_codex: bool = True,
+    include_outline: bool = False,
+    include_codex: bool = False,
+    include_empty: bool = False,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     project = await verify_project_permission(project_id, ProjectPermission.EXPORT, user, db)
-    archive = await collect_project_archive(db, project)
+    if split == "zip" and format not in {"txt", "markdown"}:
+        raise HTTPException(status_code=422, detail={"code": "SPLIT_NOT_SUPPORTED"})
+    try:
+        archive = await collect_manuscript(
+            db, project, include_outline=include_outline, include_codex=include_codex, include_empty=include_empty,
+        )
+    except MissingChapterBody as error:
+        raise HTTPException(status_code=409, detail={"code": "MISSING_CHAPTER_BODY", "chapter_id": str(error)}) from error
+    if not archive["chapters"] and not (include_outline or include_codex):
+        raise HTTPException(status_code=422, detail={"code": "EMPTY_MANUSCRIPT"})
     if split == "zip" and format in {"txt", "markdown"}:
         content = render_chapter_zip(archive, markdown=format == "markdown", include_outline=include_outline, include_codex=include_codex)
         return _download(content, "application/zip", f"{project.title}-分章.zip")
-    if split == "zip":
-        raise HTTPException(status_code=422, detail={"code": "SPLIT_NOT_SUPPORTED"})
     if format in {"txt", "markdown"}:
         content = render_txt_or_markdown(archive, markdown=format == "markdown", include_outline=include_outline, include_codex=include_codex)
         suffix = "md" if format == "markdown" else "txt"
         media_type = "text/markdown; charset=utf-8" if format == "markdown" else "text/plain; charset=utf-8"
         return _download(content, media_type, f"{project.title}.{suffix}")
     if format == "docx":
-        return _download(render_docx(archive), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", f"{project.title}.docx")
-    return _download(render_epub(archive), "application/epub+zip", f"{project.title}.epub")
+        return _download(
+            render_docx(archive, include_outline=include_outline, include_codex=include_codex),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document", f"{project.title}.docx",
+        )
+    return _download(
+        render_epub(archive, include_outline=include_outline, include_codex=include_codex),
+        "application/epub+zip", f"{project.title}.epub",
+    )
 
 
 @router.get("/{project_id}/backup")

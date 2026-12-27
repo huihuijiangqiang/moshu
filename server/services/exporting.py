@@ -6,6 +6,7 @@ import io
 import json
 import re
 import secrets
+import uuid
 import zipfile
 from datetime import UTC, datetime
 from html import escape
@@ -49,6 +50,62 @@ def html_to_text(value: str) -> str:
     parser.feed(value or "")
     parser.close()
     return parser.text()
+
+
+class MissingChapterBody(ValueError):
+    """正文计数与存储不符时中止导出，不能静默漏掉章节。"""
+
+
+async def collect_manuscript(
+    db: AsyncSession, project: Project, *, include_outline: bool, include_codex: bool, include_empty: bool
+) -> dict[str, Any]:
+    """一次读取当前正文，不加载历史版本、编辑器 JSON 或未经选择的附件。"""
+    query = (
+        select(Chapter.id, Chapter.title, Chapter.words, ChapterBody.content_html)
+        .outerjoin(ChapterBody, ChapterBody.chapter_id == Chapter.id)
+        .where(Chapter.project_id == project.id, Chapter.deleted_at.is_(None))
+        .order_by(Chapter.idx, Chapter.id)
+    )
+    if include_outline:
+        query = query.add_columns(Chapter.outline, ChapterOutlineState.note).outerjoin(
+            ChapterOutlineState, ChapterOutlineState.chapter_id == Chapter.id,
+        )
+    chapters, plans = [], []
+    for number, row in enumerate(await db.execute(query), start=1):
+        text = html_to_text(row.content_html or "")
+        if not text and row.words > 0:
+            raise MissingChapterBody(row.id)
+        if text or include_empty:
+            chapters.append({"number": number, "title": row.title, "text": text})
+        if include_outline:
+            plans.append({"title": row.title, "outline": row.outline or [], "note": row.note})
+
+    volumes = []
+    if include_outline:
+        volumes = [dict(row) for row in (await db.execute(
+            select(Volume.title, Volume.summary)
+            .where(Volume.project_id == project.id, Volume.deleted_at.is_(None))
+            .order_by(Volume.idx, Volume.id)
+        )).mappings()]
+
+    entries = {}
+    if include_codex:
+        rows = await db.execute(
+            select(CodexEntry.id, CodexEntry.name, CodexEntry.kind, CodexEntry.description, CodexEntry.attrs)
+            .where(CodexEntry.project_id == project.id)
+            .order_by(CodexEntry.kind, CodexEntry.name, CodexEntry.id)
+        )
+        entries = {row.id: {**dict(row), "aliases": []} for row in rows.mappings()}
+        if entries:
+            for entry_id, alias in await db.execute(
+                select(CodexAlias.entry_id, CodexAlias.alias)
+                .where(CodexAlias.entry_id.in_(entries.keys())).order_by(CodexAlias.id)
+            ):
+                entries[entry_id]["aliases"].append(alias)
+    return {
+        "project": {"title": project.title}, "chapters": chapters, "volumes": volumes,
+        "outline_chapters": plans, "codex_entries": list(entries.values()),
+    }
 
 
 async def collect_project_archive(
@@ -236,8 +293,14 @@ async def collect_project_archive(
 
 def _outline_markdown(archive: dict[str, Any]) -> str:
     lines = [f"# {archive['project']['title']} · 大纲", ""]
-    for chapter in archive["chapters"]:
-        lines.extend([f"## {chapter['title']}", *[f"- {node}" for node in chapter["outline"]], ""])
+    for volume in archive.get("volumes", []):
+        if volume.get("summary"):
+            lines.extend([f"## {volume['title']}", volume["summary"], ""])
+    for chapter in archive.get("outline_chapters", archive["chapters"]):
+        lines.extend([f"## {chapter['title']}", *[f"- {node}" for node in chapter["outline"]]])
+        if chapter.get("note"):
+            lines.append(f"补充说明：{chapter['note']}")
+        lines.append("")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -254,7 +317,7 @@ def _codex_markdown(archive: dict[str, Any]) -> str:
 
 def _chapter_text(chapter: dict[str, Any], markdown: bool) -> str:
     heading = f"# {chapter['title']}" if markdown else chapter["title"]
-    body = html_to_text((chapter.get("body") or {}).get("content_html", ""))
+    body = chapter["text"]
     return f"{heading}\n\n{body}".strip() + "\n"
 
 
@@ -281,17 +344,32 @@ def render_chapter_zip(
             bundle.writestr("000-大纲.md", _outline_markdown(archive))
         if include_codex:
             bundle.writestr("000-设定库.md", _codex_markdown(archive))
-        for index, chapter in enumerate(archive["chapters"], start=1):
+        width = max(3, len(str(archive["chapters"][-1]["number"]))) if archive["chapters"] else 3
+        for chapter in archive["chapters"]:
             safe_title = re.sub(r"[\\/:*?\"<>|]", "_", chapter["title"]).strip()[:80]
-            bundle.writestr(f"{index:03d}-{safe_title}.{suffix}", _chapter_text(chapter, markdown))
+            bundle.writestr(f"{chapter['number']:0{width}d}-{safe_title}.{suffix}", _chapter_text(chapter, markdown))
     return buffer.getvalue()
 
 
-def render_docx(archive: dict[str, Any]) -> bytes:
-    paragraphs: list[tuple[str, bool]] = [(archive["project"]["title"], True)]
+def _document_sections(archive: dict[str, Any], include_outline: bool, include_codex: bool):
+    """Word 和电子书采用与纯文本相同的附件选择，保留内部小标题。"""
+    if include_outline:
+        yield "大纲", _attachment_lines(_outline_markdown(archive))
+    if include_codex:
+        yield "设定库", _attachment_lines(_codex_markdown(archive))
     for chapter in archive["chapters"]:
-        paragraphs.append((chapter["title"], True))
-        paragraphs.extend((line, False) for line in html_to_text((chapter.get("body") or {}).get("content_html", "")).splitlines())
+        yield chapter["title"], chapter["text"].splitlines()
+
+
+def _attachment_lines(markdown: str) -> list[str]:
+    return [line.removeprefix("## ") for line in markdown.splitlines()[1:] if not line.startswith("```")]
+
+
+def render_docx(archive: dict[str, Any], *, include_outline: bool = False, include_codex: bool = False) -> bytes:
+    paragraphs: list[tuple[str, bool]] = [(archive["project"]["title"], True)]
+    for title, lines in _document_sections(archive, include_outline, include_codex):
+        paragraphs.append((title, True))
+        paragraphs.extend((line, False) for line in lines)
     body = []
     for text, heading in paragraphs:
         style = '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>' if heading else ""
@@ -323,23 +401,24 @@ def render_docx(archive: dict[str, Any]) -> bytes:
     return buffer.getvalue()
 
 
-def render_epub(archive: dict[str, Any]) -> bytes:
+def render_epub(archive: dict[str, Any], *, include_outline: bool = False, include_codex: bool = False) -> bytes:
     title = escape(archive["project"]["title"])
     sections = []
     nav = []
-    for index, chapter in enumerate(archive["chapters"], start=1):
+    for index, (heading, lines) in enumerate(_document_sections(archive, include_outline, include_codex), start=1):
         chapter_id = f"chapter-{index}"
-        nav.append(f'<li><a href="content.xhtml#{chapter_id}">{escape(chapter["title"])}</a></li>')
+        nav.append(f'<li><a href="content.xhtml#{chapter_id}">{escape(heading)}</a></li>')
         paragraphs = "".join(
             f"<p>{escape(line)}</p>"
-            for line in html_to_text((chapter.get("body") or {}).get("content_html", "")).splitlines()
+            for line in lines
             if line.strip()
         )
-        sections.append(f'<section id="{chapter_id}"><h2>{escape(chapter["title"])}</h2>{paragraphs}</section>')
+        sections.append(f'<section id="{chapter_id}"><h2>{escape(heading)}</h2>{paragraphs}</section>')
     content = f'<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body><h1>{title}</h1>{"".join(sections)}</body></html>'
     nav_doc = f'<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head><body><nav epub:type="toc"><h1>目录</h1><ol>{"".join(nav)}</ol></nav></body></html>'
-    identifier = f"urn:uuid:{secrets.token_hex(16)}"
-    opf = f'<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">{identifier}</dc:identifier><dc:title>{title}</dc:title><dc:language>zh-CN</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="content" href="content.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="content"/></spine></package>'
+    identifier = uuid.uuid4().urn
+    modified = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    opf = f'<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">{identifier}</dc:identifier><dc:title>{title}</dc:title><dc:language>zh-CN</dc:language><meta property="dcterms:modified">{modified}</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="content" href="content.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="content"/></spine></package>'
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as epub:
         epub.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
