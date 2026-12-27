@@ -4,7 +4,8 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from api.projects import get_wizard_planner
+from api.projects import _initial_entry_name, get_wizard_planner
+from db.models_codex import CodexEntry
 from db.models_core import Chapter
 from db.models_usage import UsageLog
 from main import app
@@ -136,6 +137,24 @@ def test_wizard_plan_flattens_structured_editable_fields():
     assert plan.core_hook == "机制：辨认土壤；代价：每次使用都会高烧"
 
 
+def test_wizard_keeps_platform_direction_and_character_knowledge_in_planning():
+    messages = WizardPlanner.build_messages(
+        inspiration="她驾驶机甲穿过废弃船坞。", audience="女频", genre="星际机甲",
+        tags=["战争"], template="谜团追索", target_platform="qidian",
+    )
+    assert "起点读书" in messages[0]["content"]
+    assert "人物不能预知" in messages[1]["content"]
+    assert "不同的追读理由" in messages[1]["content"]
+    assert "星际机甲" in messages[1]["content"]
+
+
+def test_initial_codex_names_handle_structured_fields_and_long_paragraphs():
+    assert _initial_entry_name("姓名：沈青禾；身份：农学研究员", "主角") == "沈青禾"
+    assert _initial_entry_name("艾琳·诺瓦\n舰队指挥官", "主角") == "艾琳·诺瓦"
+    assert _initial_entry_name("程霁 · 机甲打捞员", "主角") == "程霁"
+    assert _initial_entry_name("无标点的长段文字" * 50, "核心规则") == "核心规则"
+
+
 async def test_wizard_plan_api_is_authenticated_and_records_platform_usage(
     app_client, async_db_session, make_user, auth_headers
 ):
@@ -158,6 +177,7 @@ async def test_wizard_plan_api_is_authenticated_and_records_platform_usage(
             "/projects/wizard/plan",
             headers=auth_headers("wizard_user"),
             json={
+                "target_platform": "fanqie",
                 "inspiration": "她带着种子穿越到荒年。",
                 "audience": "女频",
                 "genre": "穿越种田",
@@ -172,6 +192,7 @@ async def test_wizard_plan_api_is_authenticated_and_records_platform_usage(
     assert response.status_code == 200
     assert response.json()["coreHook"].startswith("随身种植实验室")
     assert fake.calls[0]["genre"] == "穿越种田"
+    assert fake.calls[0]["target_platform"] == "fanqie"
     usage = (await async_db_session.execute(select(UsageLog))).scalar_one()
     assert usage.user_id == "wizard_user"
     assert usage.project_id is None
@@ -217,3 +238,7 @@ async def test_project_creation_persists_three_generated_chapter_plans(
     )
     assert [chapter.title for chapter in chapters] == [item["title"] for item in PLAN["chapters"]]
     assert chapters[2].outline[-1] == "在旧仓发现现代包装袋"
+    entries = (await async_db_session.scalars(
+        select(CodexEntry).where(CodexEntry.project_id == response.json()["id"])
+    )).all()
+    assert {item.name for item in entries} == {"沈青禾", "随身种植实验室"}

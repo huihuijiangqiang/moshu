@@ -1,6 +1,7 @@
 """
 项目（作品）API
 """
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -185,6 +186,7 @@ class WizardPlanRequest(BaseModel):
     genre: str = Field(min_length=1, max_length=100)
     tags: list[str] = Field(default_factory=list, max_length=3)
     template: str = Field(min_length=1, max_length=100)
+    target_platform: Literal["fanqie", "qimao", "qidian", "general"] = "general"
 
 
 class ChapterCreate(BaseModel):
@@ -552,6 +554,7 @@ async def plan_project(
             genre=request.genre.strip(),
             tags=[tag.strip() for tag in request.tags if tag.strip()],
             template=request.template.strip(),
+            target_platform=request.target_platform,
         )
     except WizardPlanningError as exc:
         raise HTTPException(
@@ -566,6 +569,15 @@ async def plan_project(
     )
     await db.commit()
     return plan
+
+
+def _initial_entry_name(description: str, fallback: str) -> str:
+    """Extract a short heading from a wizard card while preserving the full description."""
+    first_line = description.strip().splitlines()[0]
+    first_line = re.sub(r"^(?:姓名|主角|女主|男主|名称|机制|核心机制|规则名)\s*[:：]\s*", "", first_line)
+    name = re.split(r"\s+·\s*|·\s+|[，,；;。:：（(｜|—]", first_line, maxsplit=1)[0]
+    name = name.strip(' *“”「」【】')
+    return name if 0 < len(name) <= 48 else fallback
 
 
 def _first_payoff_for_project(request: ProjectCreate) -> str:
@@ -698,8 +710,7 @@ async def create_project(
 
     protagonist = request.protagonist.strip()
     if protagonist:
-        first_line = protagonist.splitlines()[0]
-        name = first_line.split("·", 1)[0].strip() or "主角"
+        name = _initial_entry_name(protagonist, "主角")
         await create_entry(
             db,
             project_id=project.id,
@@ -711,7 +722,7 @@ async def create_project(
         )
     core_hook = request.core_hook.strip()
     if core_hook:
-        name = core_hook.splitlines()[0].split("·", 1)[0].strip() or "核心规则"
+        name = _initial_entry_name(core_hook, "核心规则")
         await create_entry(
             db,
             project_id=project.id,
