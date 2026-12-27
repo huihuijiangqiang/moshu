@@ -369,8 +369,9 @@ function syncViewport() {
   const previous = layout
   layout = next
   if (shell.zen) return
-  if (next !== 'wide' && shell.rightOpen && aiPanel.value?.reviewingDraft) {
-    // 改变窗口大小时保留当前候选、审阅进度和滚动位置。
+  const reading = aiPanel.value?.reviewingDraft || (aiPanel.value?.previewOpen && !mobileReadOnly.value)
+  if (next !== 'wide' && shell.rightOpen && reading) {
+    // 缩放时保留候选审阅进度和提示词预览。手机仍只展示笔记、候选。
     shell.leftOpen = false
     return
   }

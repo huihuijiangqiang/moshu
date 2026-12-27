@@ -64,6 +64,39 @@ describe('mobile writing workspace', () => {
     wrapper.unmount()
   })
 
+  it('keeps an open prompt when resizing across desktop and tablet layouts, while phones stay read-only', async () => {
+    const resize = async (width: number) => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+      window.dispatchEvent(new Event('resize'))
+      await flushPromises()
+    }
+    await resize(1440)
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/projects/:projectId/write', component: WorkspaceView }]
+    })
+    await router.push('/projects/p1/write')
+    await useProjectStore().load('p1')
+    const shell = useShellStore()
+    shell.rightOpen = true
+    const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '预览提示词')!.trigger('click')
+    await flushPromises()
+    const preview = wrapper.get('.prompt-preview').element
+    for (const width of [1024, 768, 1440]) {
+      await resize(width)
+      expect(wrapper.get('.prompt-preview').element).toBe(preview)
+    }
+    await resize(390)
+    expect(wrapper.find('.prompt-preview').exists()).toBe(false)
+    expect(wrapper.get('.ProseMirror').attributes('contenteditable')).toBe('false')
+    expect(streamChapter).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('creates a chapter from the writing sidebar after the current body is safe', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 })
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: true })

@@ -618,27 +618,34 @@ const previewContextStats = computed(() => {
   }
 })
 
-const previewContextSections = computed(() => {
-  if (!preview.value) return []
-  if (preview.value.sections?.length) {
-    return preview.value.sections.map((section, index) => ({
-      key: section.key ?? `${section.source ?? section.label ?? 'section'}-${index}`,
-      label: section.label ?? section.source ?? section.key ?? '上下文资料',
-      source: section.source,
-      included: section.includedTokens ?? section.included_tokens ?? 0,
-      available: section.availableTokens ?? section.available_tokens,
-      trimReason: section.trimReason ?? section.trim_reason
-    }))
-  }
-  return preview.value.layers.map((layer) => ({
-    key: layer.key,
-    label: layer.label ?? LAYER_LABEL[layer.key] ?? layer.key,
-    source: layer.source,
-    included: layer.tokens,
-    available: layer.availableTokens ?? layer.budgetTokens ?? layer.budget,
-    trimReason: layer.trimReason
-  }))
-})
+const SKILL_LABELS: Record<string, string> = {
+  'base.novel.zh': '中文小说', 'craft.dramatic-motion': '冲突与转折', 'task.chapter': '整章创作',
+  'genre.farming': '种田经营', 'genre.romance': '言情', 'genre.mystery': '悬疑',
+  'genre.fantasy': '幻想冒险', 'genre.historical': '历史',
+  'scene.political': '权谋', 'scene.relationship': '情感关系', 'scene.negotiation': '谈判',
+  'scene.combat': '战斗', 'scene.business': '经营', 'scene.investigation': '调查', 'scene.general': '通用场景'
+}
+
+const previewLayers = computed(() => (preview.value?.layers ?? []).map(layer => {
+  const trimmed = layer.trimReason || preview.value?.tokenBudget.trimmedLayers.includes(layer.key)
+  // 裁剪后的条目清单是估算值，只以实际装配文本为准。
+  const names = [...new Set(layer.items.map(item => item.name)
+    .filter((name): name is string => typeof name === 'string' && !!name.trim()))]
+  const summary = trimmed ? '已按预算裁剪，展开核对保留内容'
+    : !layer.tokens ? '本次没有引用'
+    : names.length ? names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 项` : '')
+    : `共 ${layer.items.length} 项`
+  return { ...layer, label: layer.label ?? LAYER_LABEL[layer.key] ?? layer.key, summary }
+}))
+
+const previewContextSections = computed(() => (preview.value?.sections ?? []).map((section, index) => ({
+  key: section.key ?? `${section.source ?? section.label ?? 'section'}-${index}`,
+  label: section.label ?? section.source ?? section.key ?? '上下文资料',
+  source: section.source,
+  included: section.includedTokens ?? section.included_tokens ?? 0,
+  available: section.availableTokens ?? section.available_tokens,
+  trimReason: section.trimReason ?? section.trim_reason
+})))
 
 function contextModeLabel(mode?: ContextMode) {
   return CONTEXT_MODES.find((item) => item.value === mode)?.label ?? '智能'
@@ -956,10 +963,47 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         </div>
         <div class="prompt-preview-summary">
           <span>{{ preview.chapterTitle }}</span>
-          <span>{{ preview.model.id }} · {{ preview.targetWords }} 字</span>
-          <span>{{ preview.provider.source === 'user' ? '自带模型' : '平台模型' }}</span>
-          <span>{{ preview.tokenBudget.prompt.toLocaleString() }} tokens</span>
+          <span>目标 {{ preview.targetWords.toLocaleString() }} 字</span>
         </div>
+
+        <section class="prompt-preview-section" aria-labelledby="preflight-title">
+          <div class="wk-label" id="preflight-title">写作前检查</div>
+          <p v-if="preview.preflight.blocking" class="prompt-preview-note prompt-preview-warning">提示词超过硬预算，请缩小上下文范围后重试。</p>
+          <p v-else-if="preview.preflight.promptTokens > preview.preflight.budget" class="prompt-preview-note prompt-preview-warning">提示词已占用安全余量，建议缩小上下文范围。</p>
+          <p v-else-if="!preview.preflight.warningCount" class="prompt-preview-note">本次提示词在预算内。</p>
+          <details v-if="preview.preflight.checks.length" class="prompt-layer" :open="preview.preflight.blocking || preview.preflight.checks.length <= 3">
+            <summary>{{ preview.preflight.warningCount ? `有 ${preview.preflight.warningCount} 项需要复核` : '查看检查项' }}<AppIcon name="chevron" :size="14" /></summary>
+            <ul class="prompt-preview-checks">
+              <li v-for="check in preview.preflight.checks" :key="check.id" :title="check.id">{{ check.message }}</li>
+            </ul>
+          </details>
+        </section>
+
+        <section class="prompt-preview-section">
+          <div class="wk-label">本章参考</div>
+          <details v-for="layer in previewLayers" :key="layer.key" class="prompt-layer">
+            <summary>
+              <span class="prompt-reference">
+                <span>{{ layer.label }} <small>{{ layer.tokens.toLocaleString() }} tokens</small></span>
+                <span>{{ layer.summary }}</span>
+              </span>
+              <AppIcon name="chevron" :size="14" />
+            </summary>
+            <pre>{{ layer.content || '（这一层为空）' }}</pre>
+          </details>
+          <p v-if="preview.tokenBudget.trimmedLayers.length" class="prompt-preview-note prompt-preview-warning">
+            已按预算裁剪：{{ preview.tokenBudget.trimmedLayers.map(key => LAYER_LABEL[key] ?? key).join('、') }}
+          </p>
+        </section>
+
+        <section class="prompt-preview-section">
+          <div class="wk-label">写作技能 · {{ preview.skills.length }}</div>
+          <div class="prompt-skill-list">
+            <span v-for="skill in preview.skills" :key="skill.id" class="prompt-skill" :title="`${skill.id} · ${skill.version}`">
+              {{ SKILL_LABELS[skill.id] ?? skill.id }}
+            </span>
+          </div>
+        </section>
 
         <section v-if="previewContextStats" class="prompt-preview-section context-stats" aria-label="上下文用量">
           <div class="row-between">
@@ -983,52 +1027,13 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           </div>
         </section>
 
-        <section class="prompt-preview-section" aria-labelledby="preflight-title">
-          <div class="wk-label" id="preflight-title">生成前检查</div>
-          <p
-            class="prompt-preview-note"
-            :class="preview.preflight.blocking ? 'prompt-preview-warning' : ''"
-          >
-            {{ preview.preflight.blocking ? '提示词超过硬预算，当前请求不应直接生成。' : preview.preflight.warningCount ? `有 ${preview.preflight.warningCount} 项规划需要作者复核。` : '预算、规划和索引检查通过。' }}
+        <section class="prompt-preview-section">
+          <div class="wk-label">完整提示词</div>
+          <p class="prompt-preview-note">
+            {{ preview.provider.source === 'user' ? '自带模型' : '平台模型' }} · {{ preview.model.id }} · {{ preview.tokenBudget.prompt.toLocaleString() }} tokens
           </p>
-          <details v-if="preview.preflight.checks.length" class="prompt-layer">
-            <summary>查看检查项</summary>
-            <ul class="prompt-preview-checks">
-              <li v-for="check in preview.preflight.checks" :key="check.id">
-                <strong>{{ check.id }}</strong><span>{{ check.message }}</span>
-              </li>
-            </ul>
-          </details>
-        </section>
-
-        <section class="prompt-preview-section">
-          <div class="wk-label">已加载技能 · {{ preview.skills.length }}</div>
-          <div class="prompt-skill-list">
-            <span v-for="skill in preview.skills" :key="skill.id" class="prompt-skill">
-              {{ skill.id }} <small>{{ skill.version }}</small>
-            </span>
-          </div>
-          <p class="prompt-preview-note">场景判断：{{ preview.scene }}。技能只影响写法，不会覆盖已确认设定。</p>
-        </section>
-
-        <section class="prompt-preview-section">
-          <div class="row-between">
-            <div class="wk-label">四层上下文</div>
-            <span class="prompt-preview-metric">{{ preview.tokenBudget.context.toLocaleString() }} / {{ preview.tokenBudget.total.toLocaleString() }}</span>
-          </div>
-          <details v-for="layer in preview.layers" :key="layer.key" class="prompt-layer">
-            <summary><span>{{ LAYER_LABEL[layer.key] ?? layer.key }}</span><span>{{ layer.tokens.toLocaleString() }} tokens · {{ layer.items.length }} 项</span></summary>
-            <pre>{{ layer.content || '（这一层为空）' }}</pre>
-          </details>
-          <p v-if="preview.tokenBudget.trimmedLayers.length" class="prompt-preview-note prompt-preview-warning">
-            已按预算裁剪：{{ preview.tokenBudget.trimmedLayers.join('、') }}
-          </p>
-        </section>
-
-        <section class="prompt-preview-section">
-          <div class="wk-label">最终发送消息</div>
           <details v-for="message in preview.messages" :key="message.role" class="prompt-message" :open="message.role === 'user'">
-            <summary>{{ message.role === 'system' ? 'System · 写作规则' : 'User · 本章任务' }}</summary>
+            <summary>{{ message.role === 'system' ? '写作规则' : '本章任务' }}<AppIcon name="chevron" :size="14" /></summary>
             <pre>{{ message.content }}</pre>
           </details>
         </section>
@@ -1595,14 +1600,22 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .prompt-preview {
   position: relative;
   z-index: 2;
-  max-height: min(78vh, 760px);
-  overflow: auto;
-  padding: var(--u3);
+  padding: 0 var(--u5) var(--u3);
   color: var(--ink-2);
   background: var(--panel-sunken);
   border-bottom: var(--hair) solid var(--line-strong);
 }
-.prompt-preview-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--u3); }
+.prompt-preview-head {
+  position: sticky;
+  top: var(--row-h-md);
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--u3);
+  padding-block: var(--u3);
+  background: var(--panel-sunken);
+}
 .prompt-preview-head h2 { margin: 3px 0 0; color: var(--ink); font-family: var(--font-prose); font-size: 20px; font-weight: 600; }
 .prompt-preview-close { width: 26px; height: 26px; padding: 0; color: var(--ink-3); background: transparent; border: 0; font-size: 20px; line-height: 1; cursor: pointer; }
 .prompt-preview-close:hover { color: var(--ink); }
@@ -1611,14 +1624,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .prompt-preview-summary span:first-child { color: var(--ink); font-family: var(--font-prose); font-size: var(--fs); }
 .prompt-preview-section { padding: var(--u3) 0; border-top: var(--hair) solid var(--line); }
 .prompt-skill-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: var(--u2); }
-.prompt-skill { padding: 3px 6px; color: var(--ink-2); background: var(--panel); border: var(--hair) solid var(--line-strong); font: 10px/1.3 var(--font-mono); }
-.prompt-skill small { color: var(--ink-4); }
+.prompt-skill { padding: 3px 6px; color: var(--ink-2); background: var(--panel); border: var(--hair) solid var(--line); font-size: var(--fs-sm); }
 .prompt-preview-note { margin: var(--u2) 0 0; color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.6; }
 .prompt-preview-warning { color: var(--alert-ink); }
-.prompt-preview-checks { display: grid; gap: 6px; margin: 8px 0 0; padding-left: 18px; color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.55; }
+.prompt-preview-checks { display: grid; gap: 6px; margin: 0; padding: 0 10px 10px 24px; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; }
 .prompt-preview-checks li { padding-left: 2px; }
-.prompt-preview-checks strong { display: block; color: var(--ink-2); font-family: var(--font-mono); font-size: 10px; font-weight: 500; }
-.prompt-preview-metric { color: var(--ink-3); font: 10px var(--font-mono); }
+.prompt-preview-metric { color: var(--ink-3); font: var(--fs-xs) var(--font-mono); }
 .context-stat-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1653,8 +1664,14 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .prompt-layer, .prompt-message { margin-top: 5px; background: var(--panel); border: var(--hair) solid var(--line); }
 .prompt-layer summary, .prompt-message summary { display: flex; justify-content: space-between; gap: var(--u2); padding: 7px 8px; color: var(--ink-2); font-size: var(--fs-xs); cursor: pointer; list-style: none; }
 .prompt-layer summary::-webkit-details-marker, .prompt-message summary::-webkit-details-marker { display: none; }
-.prompt-layer summary span:last-child { color: var(--ink-4); font: 10px var(--font-mono); }
-.prompt-layer pre, .prompt-message pre { max-height: 220px; overflow: auto; margin: 0; padding: 8px; color: var(--ink-2); border-top: var(--hair) solid var(--line); font: 11px/1.7 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.prompt-layer summary, .prompt-message summary { align-items: center; font-size: var(--fs-sm); }
+.prompt-layer summary:hover, .prompt-message summary:hover { background: var(--primary-soft); }
+:is(.prompt-layer, .prompt-message) summary > svg { flex: none; color: var(--ink-3); }
+:is(.prompt-layer, .prompt-message)[open] summary > svg { transform: rotate(90deg); }
+.prompt-reference { display: grid; min-width: 0; gap: 2px; }
+.prompt-reference small { margin-left: var(--u2); color: var(--ink-3); font: var(--fs-xs) var(--font-mono); }
+.prompt-reference > span:last-child { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ink-3); font-size: var(--fs-xs); }
+.prompt-layer pre, .prompt-message pre { max-height: min(50vh, 460px); overflow: auto; margin: 0; padding: var(--u3); color: var(--ink-2); border-top: var(--hair) solid var(--line); font: var(--fs-sm)/1.8 var(--font-ui); white-space: pre-wrap; overflow-wrap: anywhere; }
 .prompt-preview-state { margin: var(--u4) 0; color: var(--ink-3); font-size: var(--fs-sm); line-height: 1.7; }
 .prompt-preview-error { color: var(--alert-ink); }
 .prompt-preview-error p { margin: 0 0 var(--u2); }

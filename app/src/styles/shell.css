@@ -205,7 +205,7 @@ body { font-family: var(--font-ui); font-size: var(--fs); }
 .wk-pane[data-collapsed='true'] { overflow: hidden; }
 .wk-pane-paper { background: var(--paper); position: relative; overflow: auto; }
 @media (min-width: 1024px) {
-  .wk-cols:has(.draft-detail) { --right-w: clamp(360px, 31vw, 480px); }
+  .wk-cols:has(.draft-detail, .prompt-preview) { --right-w: clamp(360px, 31vw, 480px); }
 }
 
 /* 折叠后剩下一条 18px 的竖条，点它展开 */
@@ -549,6 +549,7 @@ body { font-family: var(--font-ui); font-size: var(--fs); }
   }
   .wk-pane-left { left: 0; border-right: var(--hair) solid var(--line-strong); }
   .wk-pane-right { right: 0; border-left: var(--hair) solid var(--line-strong); }
+  .wk-pane-right:has(.prompt-preview) { width: min(460px, calc(100% - 36px)); }
   .wk-pane-left[data-collapsed='true'],
   .wk-pane-right[data-collapsed='true'] { display: none; }
   .panel-mobile-close {
