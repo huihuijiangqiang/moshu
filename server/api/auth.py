@@ -1033,6 +1033,10 @@ _ORG_ROLE_PERMISSIONS: dict[str, frozenset[ProjectPermission]] = {
 }
 
 
+def permissions_for_org_role(role: str | None) -> frozenset[ProjectPermission]:
+    return _ORG_ROLE_PERMISSIONS.get(role or "", frozenset())
+
+
 async def verify_project_access(
     project_id: str,
     user: User = Depends(get_current_user),
@@ -1072,7 +1076,7 @@ async def get_project_permissions(
         )
         membership = org_result.scalar_one_or_none()
         if membership:
-            return project, _ORG_ROLE_PERMISSIONS.get(membership.role, frozenset())
+            return project, permissions_for_org_role(membership.role)
     return project, frozenset()
 
 

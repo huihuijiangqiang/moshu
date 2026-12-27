@@ -14,20 +14,23 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.auth import get_current_user
+from api.auth import ProjectPermission, get_current_user, permissions_for_org_role
 from db.models_consistency import OutboxEvent
 from db.models_consistency_extended import ConsistencyRun
-from db.models_core import Chapter, Project, User
+from db.models_core import Chapter, ChapterBody, Project, User, Volume
 from db.models_embedding import CodexEmbeddingJob
 from db.models_org import OrgMember
 from db.models_usage import GenerationDraft
 from db.session import get_db
+from services.consistency import PIPELINE_VERSION
+from services.task_errors import public_task_error
 
 router = APIRouter(tags=["任务中心"])
 
+TaskKind = Literal["generation", "consistency", "embedding", "outbox"]
 TaskState = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 
 
@@ -42,7 +45,7 @@ class TaskRetry(BaseModel):
 
 class TaskItem(BaseModel):
     id: str
-    kind: Literal["generation", "consistency", "embedding", "outbox"]
+    kind: TaskKind
     title: str
     project_id: str
     project_title: str
@@ -77,6 +80,8 @@ class TaskOverviewResponse(BaseModel):
     counts: TaskCounts
     items: list[TaskItem]
     limit: int
+    offset: int
+    total_matching: int
     has_more: bool
 
 
@@ -88,68 +93,39 @@ def _iso(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat()
 
 
-_SECRET_PATTERNS = (
-    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+"), r"\1[redacted]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"), "[redacted-key]"),
-)
-
-
-def _public_error(value: str | None) -> str | None:
-    if not value:
-        return None
-    result = value.replace("\r", " ").replace("\n", " ").strip()
-    for pattern, replacement in _SECRET_PATTERNS:
-        result = pattern.sub(replacement, result)
-    return result[:500] or None
-
-
 def _path_segment(value: str) -> str:
     return quote(value, safe="")
-
-
-def _chapter_context(
-    project_id: str,
-    chapter_id: str | None,
-    projects: dict[str, Project],
-    chapters: dict[str, Chapter],
-) -> tuple[str, str | None, int | None, str | None]:
-    project = projects[project_id]
-    chapter = chapters.get(chapter_id) if chapter_id else None
-    return (
-        project.title,
-        chapter.id if chapter else None,
-        chapter.idx if chapter else None,
-        chapter.title if chapter else None,
-    )
 
 
 def _consistency_retry(run: ConsistencyRun) -> TaskRetry:
     return TaskRetry(
         path="/consistency/scan",
-        body={"chapter_id": run.chapter_id, "body_rev": run.body_rev, "trigger": "manual_scan"},
+        body={"chapter_id": run.chapter_id, "body_rev": run.body_rev, "retry_failed_only": True},
         label="重新扫描",
     )
 
 
 def _embedding_retry(project_id: str) -> TaskRetry:
     return TaskRetry(
-        path=f"/projects/{_path_segment(project_id)}/chapter-chunks/reindex",
-        label="重建正文索引",
+        path=f"/codex/{_path_segment(project_id)}/embedding-backfill",
+        label="补齐设定索引",
     )
 
 
-def _outbox_retry(event: OutboxEvent, project_id: str) -> TaskRetry | None:
+def _outbox_retry(event: OutboxEvent, grants: frozenset[ProjectPermission]) -> TaskRetry | None:
     payload = event.payload if isinstance(event.payload, dict) else {}
     chapter_id = payload.get("chapter_id")
     body_rev = payload.get("body_rev")
-    if event.topic == "consistency.manual_scan" and isinstance(chapter_id, str) and isinstance(body_rev, int):
+    if (event.topic == "consistency.manual_scan" and ProjectPermission.RUN_GUARD in grants
+            and isinstance(chapter_id, str) and isinstance(body_rev, int)):
         return TaskRetry(
             path="/consistency/scan",
             body={"chapter_id": chapter_id, "body_rev": body_rev, "trigger": "manual_scan"},
             label="重新扫描",
         )
-    if event.topic in {"chapter.chunk_embedding_requested", "chapter.chunk_reindex_requested"}:
-        return _embedding_retry(project_id)
+    if (event.topic in {"chapter.chunk_embedding_requested", "chapter.chunk_reindex_requested"}
+            and isinstance(chapter_id, str) and ProjectPermission.EDIT_BODY in grants):
+        return TaskRetry(path=f"/chapters/{_path_segment(chapter_id)}/chunks/reindex", label="补齐本章索引")
     return None
 
 
@@ -166,7 +142,7 @@ def _draft_retry(draft: GenerationDraft) -> TaskRetry | None:
     return TaskRetry(
         path=f"/generate/drafts/{_path_segment(draft.id)}/continue",
         body={"targetWords": max(200, min(20000, target_words)), "model": model},
-        label="继续生成",
+        label="查看残稿",
     )
 
 
@@ -179,72 +155,156 @@ def _phase_label(value: str) -> str:
     }.get(value, value)
 
 
-def _task_sort_key(item: TaskItem) -> str:
-    return item.updated_at
+
+def _event_destination(topic: str, project_id: str, chapter_id: str | None) -> tuple[str, str]:
+    title, section = {
+        "chapter.body_saved": ("保存正文", "write"),
+        "chapter.outline_updated": ("更新章纲", "outline"),
+        "chapter.scene_updated": ("更新场景", "outline"),
+        "chapter.chunk_embedding_requested": ("建立正文索引", "write"),
+        "chapter.chunk_reindex_requested": ("重建正文索引", "write"),
+        "consistency.manual_scan": ("下发一致性扫描", "guard"),
+    }.get(topic, ("后台投递", "write"))
+    path = f"/projects/{_path_segment(project_id)}/{section}"
+    if chapter_id:
+        path += f"?chapter={_path_segment(chapter_id)}"
+    return title, path
 
 
-async def _visible_projects(user: User, db: AsyncSession) -> dict[str, Project]:
-    memberships = select(OrgMember.org_id).where(OrgMember.user_id == user.id)
-    rows = await db.scalars(
-        select(Project).where(or_(Project.owner_id == user.id, Project.org_id.in_(memberships)))
+def _task_index(project_ids: list[str], kind: TaskKind | None, q: str):
+    """Use narrow rows for counts and pagination. Load draft content only for the page."""
+    draft, run, job, event = GenerationDraft, ConsistencyRun, CodexEmbeddingJob, OutboxEvent
+    event_project = event.payload["project_id"].as_string()
+    event_chapter = event.payload["chapter_id"].as_string()
+    sources = {
+        "generation": select(
+            literal("generation").label("kind"), draft.id.label("record_id"),
+            draft.project_id, draft.chapter_id, draft.updated_at,
+            case(
+                (draft.status.in_(("ready", "accepted")), "succeeded"),
+                (draft.status == "failed", "failed"),
+                (draft.status == "rejected", "cancelled"),
+                else_="running",
+            ).label("state"),
+        ).where(draft.project_id.in_(project_ids)),
+        "consistency": select(
+            literal("consistency").label("kind"), cast(run.id, String).label("record_id"),
+            run.project_id, run.chapter_id, run.updated_at,
+            case(
+                (run.status == "completed", "succeeded"),
+                (or_(ChapterBody.rev.is_(None), ChapterBody.rev != run.body_rev,
+                     run.pipeline_version != PIPELINE_VERSION), "cancelled"),
+                (run.status == "pending", "queued"),
+                (run.status == "failed", "failed"),
+                else_="running",
+            ).label("state"),
+        ).outerjoin(ChapterBody, ChapterBody.chapter_id == run.chapter_id)
+        .where(run.project_id.in_(project_ids)),
+        "embedding": select(
+            literal("embedding").label("kind"), job.project_id.label("record_id"),
+            job.project_id, literal(None, String).label("chapter_id"), job.updated_at,
+            case(
+                (job.status == "succeeded", "succeeded"), (job.status == "dead_letter", "failed"),
+                (job.status == "running", "running"), else_="queued",
+            ).label("state"),
+        ).where(job.project_id.in_(project_ids)),
+        "outbox": select(
+            literal("outbox").label("kind"), cast(event.id, String).label("record_id"),
+            event_project.label("project_id"), event_chapter.label("chapter_id"), event.updated_at,
+            case(
+                (event.status == "sent", "succeeded"), (event.status == "pending", "queued"),
+                (event.status == "dispatching", "running"), else_="failed",
+            ).label("state"),
+        ).where(event_project.in_(project_ids)),
+    }
+    index = (sources[kind] if kind else union_all(*sources.values())).subquery()
+    # Chapter.idx is a sparse ordering key. Numbers must follow the manuscript, including volumes.
+    chapters = (
+        select(
+            Chapter.id, Chapter.project_id, Chapter.title,
+            func.row_number().over(
+                partition_by=Chapter.project_id,
+                order_by=(Volume.idx.asc().nulls_last(), Volume.id, Chapter.idx, Chapter.id),
+            ).label("ordinal"),
+        )
+        .outerjoin(Volume, and_(Volume.id == Chapter.volume_id,
+                               Volume.project_id == Chapter.project_id, Volume.deleted_at.is_(None)))
+        .where(Chapter.project_id.in_(project_ids), Chapter.deleted_at.is_(None))
+    ).subquery()
+    stmt = (
+        select(index, Project.title.label("project_title"), chapters.c.title.label("chapter_title"),
+               chapters.c.ordinal)
+        .join(Project, Project.id == index.c.project_id)
+        .outerjoin(chapters, and_(chapters.c.id == index.c.chapter_id,
+                                 chapters.c.project_id == index.c.project_id))
+        .where(or_(index.c.chapter_id.is_(None), chapters.c.id.is_not(None)))
     )
-    return {project.id: project for project in rows.all()}
+    ordinal = re.fullmatch(r"(?:(.*?)\s*第\s*(\d{1,9})\s*章|(\d{1,9}))", q)
+    if ordinal:
+        stmt = stmt.where(chapters.c.ordinal == int(ordinal[2] or ordinal[3]))
+        q = (ordinal[1] or "").strip()
+    if q:
+        stmt = stmt.where(or_(Project.title.icontains(q, autoescape=True),
+                              chapters.c.title.icontains(q, autoescape=True)))
+    return stmt.subquery()
 
 
 @router.get("/overview", response_model=TaskOverviewResponse)
 async def get_task_overview(
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=10_000_000),
+    state: Literal["all", "active", "failed", "finished"] = "all",
+    kind: TaskKind | None = None,
+    q: str = Query(default="", max_length=200),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> TaskOverviewResponse:
-    """返回当前用户可见作品的任务活动及可重试入口。
-
-    只读查询不会把 Celery 的瞬时结果写回业务表；尚未持久化的 broker 任务
-    因此不会被伪造为“已完成”。
-    """
-    projects = await _visible_projects(user, db)
-    if not projects:
-        empty = TaskCounts(total=0, queued=0, running=0, succeeded=0, failed=0, cancelled=0)
-        return TaskOverviewResponse(
-            generated_at=_iso(datetime.now(UTC)) or "",
-            counts=empty,
-            items=[],
-            limit=limit,
-            has_more=False,
-        )
-    project_ids = list(projects)
-    chapters = {
-        chapter.id: chapter
-        for chapter in (
-            await db.scalars(select(Chapter).where(Chapter.project_id.in_(project_ids)))
-        ).all()
+    """按授权作品、类型和章名统计全量活动，再筛选状态并分页。"""
+    memberships = await db.execute(
+        select(Project.id, Project.owner_id, OrgMember.role)
+        .outerjoin(OrgMember, and_(OrgMember.org_id == Project.org_id, OrgMember.user_id == user.id))
+        .where(or_(Project.owner_id == user.id, OrgMember.user_id == user.id))
+    )
+    permissions = {
+        row.id: frozenset(ProjectPermission) if row.owner_id == user.id else permissions_for_org_role(row.role)
+        for row in memberships
     }
-    items: list[TaskItem] = []
+    visible = [pid for pid, grants in permissions.items() if ProjectPermission.VIEW in grants]
+    index = _task_index(visible, kind, q.strip())
+    counts = {key: 0 for key in ("queued", "running", "succeeded", "failed", "cancelled")}
+    if visible:
+        counts.update((await db.execute(
+            select(index.c.state, func.count()).group_by(index.c.state)
+        )).all())
+    selected = {
+        "all": tuple(counts), "active": ("queued", "running"),
+        "failed": ("failed",), "finished": ("succeeded", "cancelled"),
+    }[state]
+    total_matching = sum(counts[key] for key in selected)
+    page = []
+    if total_matching > offset:
+        page = (await db.execute(
+            select(index).where(index.c.state.in_(selected))
+            .order_by(index.c.updated_at.desc(), index.c.kind, index.c.record_id)
+            .limit(limit).offset(offset)
+        )).all()
+    contexts = {(row.kind, row.record_id): row for row in page}
+    keys: dict[str, list] = {"generation": [], "consistency": [], "embedding": [], "outbox": []}
+    for row in page:
+        key = int(row.record_id) if row.kind in {"consistency", "outbox"} else row.record_id
+        keys[row.kind].append(key)
 
-    drafts = (
-        await db.scalars(
-            select(GenerationDraft)
-            .where(GenerationDraft.project_id.in_(project_ids))
-            .order_by(GenerationDraft.updated_at.desc(), GenerationDraft.id.desc())
-            .limit(limit + 1)
-        )
-    ).all()
+    items: list[TaskItem] = []
+    drafts = (await db.scalars(
+        select(GenerationDraft).where(GenerationDraft.id.in_(keys["generation"]))
+    )).all() if keys["generation"] else []
     for draft in drafts:
-        project_title, chapter_id, chapter_index, chapter_title = _chapter_context(
-            draft.project_id, draft.chapter_id, projects, chapters
-        )
+        ctx = contexts["generation", draft.id]
         summary = draft.request_summary if isinstance(draft.request_summary, dict) else {}
         target = summary.get("targetWords", summary.get("target_words"))
         progress = None
         if isinstance(target, int) and target > 0:
             progress = min(100, round((draft.generated_words / target) * 100))
-        state: TaskState = {
-            "streaming": "running",
-            "ready": "succeeded",
-            "accepted": "succeeded",
-            "failed": "failed",
-            "rejected": "cancelled",
-        }.get(draft.status, "running")  # type: ignore[assignment]
         if draft.status in {"ready", "accepted"}:
             progress = 100
         items.append(
@@ -253,11 +313,11 @@ async def get_task_overview(
                 kind="generation",
                 title="正文生成" if draft.kind == "chapter" else "段落生成",
                 project_id=draft.project_id,
-                project_title=project_title,
-                chapter_id=chapter_id,
-                chapter_index=chapter_index,
-                chapter_title=chapter_title,
-                state=state,
+                project_title=ctx.project_title,
+                chapter_id=ctx.chapter_id,
+                chapter_index=ctx.ordinal,
+                chapter_title=ctx.chapter_title,
+                state=ctx.state,
                 source_status=draft.status,
                 progress=progress,
                 progress_label=(f"{draft.generated_words:,} 字" if draft.generated_words else None),
@@ -269,27 +329,15 @@ async def get_task_overview(
                     f"/projects/{_path_segment(draft.project_id)}/write"
                     + (f"?chapter={_path_segment(draft.chapter_id)}" if draft.chapter_id else "")
                 ),
-                retry=_draft_retry(draft),
+                retry=_draft_retry(draft) if ProjectPermission.GENERATE in permissions[draft.project_id] else None,
             )
         )
 
-    runs = (
-        await db.scalars(
-            select(ConsistencyRun)
-            .where(ConsistencyRun.project_id.in_(project_ids))
-            .order_by(ConsistencyRun.updated_at.desc(), ConsistencyRun.id.desc())
-            .limit(limit + 1)
-        )
-    ).all()
+    runs = (await db.scalars(
+        select(ConsistencyRun).where(ConsistencyRun.id.in_(keys["consistency"]))
+    )).all() if keys["consistency"] else []
     for run in runs:
-        project_title, chapter_id, chapter_index, chapter_title = _chapter_context(
-            run.project_id, run.chapter_id, projects, chapters
-        )
-        state: TaskState = (
-            "queued" if run.status == "pending" else
-            "running" if run.status in {"extracting", "summarizing", "scanning"} else
-            "succeeded" if run.status == "completed" else "failed"
-        )
+        ctx = contexts["consistency", str(run.id)]
         phases = [run.extract_state, run.summary_state, run.scan_state]
         progress = round(sum(phase == "succeeded" for phase in phases) / 3 * 100)
         items.append(
@@ -298,11 +346,11 @@ async def get_task_overview(
                 kind="consistency",
                 title="一致性扫描",
                 project_id=run.project_id,
-                project_title=project_title,
-                chapter_id=chapter_id,
-                chapter_index=chapter_index,
-                chapter_title=chapter_title,
-                state=state,
+                project_title=ctx.project_title,
+                chapter_id=ctx.chapter_id,
+                chapter_index=ctx.ordinal,
+                chapter_title=ctx.chapter_title,
+                state=ctx.state,
                 source_status=run.status,
                 progress=progress,
                 progress_label=(
@@ -315,115 +363,86 @@ async def get_task_overview(
                 started_at=_iso(run.started_at),
                 finished_at=_iso(run.finished_at),
                 error_code=run.error_code,
-                error_detail=_public_error(run.error_detail),
+                error_detail=public_task_error(run.error_detail) if ctx.state == "failed" else None,
                 open_path=(
                     f"/projects/{_path_segment(run.project_id)}/guard"
                     + (f"?chapter={_path_segment(run.chapter_id)}" if run.chapter_id else "")
                 ),
-                retry=_consistency_retry(run) if state == "failed" else None,
+                retry=(_consistency_retry(run) if ctx.state == "failed"
+                       and ProjectPermission.RUN_GUARD in permissions[run.project_id] else None),
             )
         )
 
-    embeddings = (
-        await db.scalars(
-            select(CodexEmbeddingJob)
-            .where(CodexEmbeddingJob.project_id.in_(project_ids))
-            .order_by(CodexEmbeddingJob.updated_at.desc(), CodexEmbeddingJob.project_id)
-            .limit(limit + 1)
-        )
-    ).all()
+    embeddings = (await db.scalars(
+        select(CodexEmbeddingJob).where(CodexEmbeddingJob.project_id.in_(keys["embedding"]))
+    )).all() if keys["embedding"] else []
     for job in embeddings:
-        state: TaskState = {
-            "queued": "queued", "retrying": "queued", "running": "running",
-            "succeeded": "succeeded", "dead_letter": "failed",
-        }.get(job.status, "queued")  # type: ignore[assignment]
+        ctx = contexts["embedding", job.project_id]
         total = job.embedded_count + job.remaining_count
-        progress = min(100, round(job.embedded_count / total * 100)) if total else (100 if state == "succeeded" else 0)
-        project_title = projects[job.project_id].title
+        progress = min(100, round(job.embedded_count / total * 100)) if total else (100 if ctx.state == "succeeded" else 0)
         items.append(
             TaskItem(
                 id=f"embedding:{job.project_id}",
                 kind="embedding",
-                title="正文语义索引",
+                title="设定库语义索引",
                 project_id=job.project_id,
-                project_title=project_title,
-                state=state,
+                project_title=ctx.project_title,
+                state=ctx.state,
                 source_status=job.status,
                 progress=progress,
-                progress_label=f"{job.embedded_count:,} / {total:,} 段" if total else None,
+                progress_label=f"{job.embedded_count:,} / {total:,} 条" if total else None,
                 created_at=_iso(job.created_at) or "",
                 updated_at=_iso(job.updated_at) or _iso(job.created_at) or "",
                 started_at=_iso(job.started_at),
                 finished_at=_iso(job.completed_at or job.exhausted_at),
                 error_code=job.error_code,
-                error_detail=_public_error(job.last_error),
+                error_detail=public_task_error(job.last_error),
                 open_path=f"/projects/{_path_segment(job.project_id)}/codex",
-                retry=_embedding_retry(job.project_id) if state == "failed" else None,
+                retry=(_embedding_retry(job.project_id) if ctx.state == "failed"
+                       and ProjectPermission.MANAGE_CODEX in permissions[job.project_id] else None),
             )
         )
 
-    outbox_rows = (
-        await db.scalars(
-            select(OutboxEvent)
-            .where(OutboxEvent.status.in_(("pending", "dispatching", "failed", "dead_letter", "sent")))
-            .order_by(OutboxEvent.updated_at.desc(), OutboxEvent.id.desc())
-            .limit(limit * 3 + 1)
-        )
-    ).all()
+    outbox_rows = (await db.scalars(
+        select(OutboxEvent).where(OutboxEvent.id.in_(keys["outbox"]))
+    )).all() if keys["outbox"] else []
     for event in outbox_rows:
-        payload = event.payload if isinstance(event.payload, dict) else {}
-        project_id = payload.get("project_id")
-        if not isinstance(project_id, str) or project_id not in projects:
-            continue
-        chapter_id = payload.get("chapter_id") if isinstance(payload.get("chapter_id"), str) else None
-        project_title, chapter_id, chapter_index, chapter_title = _chapter_context(
-            project_id, chapter_id, projects, chapters
-        )
-        state: TaskState = (
-            "queued" if event.status == "pending" else
-            "running" if event.status == "dispatching" else
-            "succeeded" if event.status == "sent" else "failed"
-        )
-        retry = _outbox_retry(event, project_id) if state == "failed" else None
+        ctx = contexts["outbox", str(event.id)]
+        project_id = ctx.project_id
+        title, path = _event_destination(event.topic, project_id, ctx.chapter_id)
+        retry = _outbox_retry(event, permissions[project_id]) if ctx.state == "failed" else None
         items.append(
             TaskItem(
                 id=f"outbox:{event.id}",
                 kind="outbox",
-                title=f"后台任务 · {event.topic}",
+                title=title,
                 project_id=project_id,
-                project_title=project_title,
-                chapter_id=chapter_id,
-                chapter_index=chapter_index,
-                chapter_title=chapter_title,
-                state=state,
+                project_title=ctx.project_title,
+                chapter_id=ctx.chapter_id,
+                chapter_index=ctx.ordinal,
+                chapter_title=ctx.chapter_title,
+                state=ctx.state,
                 source_status=event.status,
                 progress=None,
-                progress_label=("等待投递" if state == "queued" else "已投递" if state == "succeeded" else None),
+                progress_label=("等待投递" if ctx.state == "queued" else "已投递" if ctx.state == "succeeded" else None),
                 created_at=_iso(event.created_at) or "",
                 updated_at=_iso(event.updated_at) or _iso(event.created_at) or "",
-                error_detail=_public_error(event.last_error),
-                open_path=(
-                    f"/projects/{_path_segment(project_id)}/guard"
-                    if event.topic.startswith("consistency")
-                    else f"/projects/{_path_segment(project_id)}/codex"
-                ),
+                error_detail=public_task_error(event.last_error) if ctx.state == "failed" else None,
+                open_path=path,
                 retry=retry,
             )
         )
 
-    items.sort(key=_task_sort_key, reverse=True)
-    has_more = len(items) > limit
-    count_values = {state: 0 for state in ("queued", "running", "succeeded", "failed", "cancelled")}
-    for item in items:
-        count_values[item.state] += 1
-    total = len(items)
-    items = items[:limit]
+    positions = {f"{row.kind}:{row.record_id}": i for i, row in enumerate(page)}
+    items.sort(key=lambda item: positions[item.id])
     return TaskOverviewResponse(
         generated_at=_iso(datetime.now(UTC)) or "",
-        counts=TaskCounts(total=total, **count_values),
+        counts=TaskCounts(total=sum(counts.values()), **counts),
         items=items,
         limit=limit,
-        has_more=has_more,
+        offset=offset,
+        total_matching=total_matching,
+        has_more=offset + limit < total_matching,
     )
 
 
