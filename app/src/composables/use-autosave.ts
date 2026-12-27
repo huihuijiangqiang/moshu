@@ -1,6 +1,7 @@
 import { onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import { del as idbDel, get as idbGet, set as idbSet } from 'idb-keyval'
 import { BodyConflictError, contentApi, type BodyConflict } from '@/api/content'
+import { getSessionUser } from '@/api/session'
 
 export type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'offline' | 'error' | 'conflict'
 
@@ -32,6 +33,10 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   const storageWarning = ref(false)
   let timer: number | undefined
   let saving = false
+  let inFlightChapter: string | undefined
+  let finishedSaving: Promise<void> | undefined
+  const accountId = getSessionUser()?.id
+  const storageKey = (id: string) => accountId ? `draft:${accountId}:${id}` : `draft:${id}`
   let disposed = false
   let prepareSequence = 0
   const pendingByChapter = new Map<string, PendingDraft>()
@@ -44,14 +49,20 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
 
   async function removeStoredDraft(id: string) {
     try {
-      await idbDel(`draft:${id}`)
+      await idbDel(storageKey(id))
     } catch {
       storageWarning.value = true
     }
   }
 
   async function flush(targetChapterId?: string) {
-    if (saving || pendingByChapter.size === 0) return
+    if (saving) {
+      if (!targetChapterId) return
+      await finishedSaving
+      if (saving || state.value === 'error') return
+    }
+    if (pendingByChapter.size === 0) return
+    if (getSessionUser()?.id !== accountId) { state.value = 'error'; return }
     if (!online.value) { state.value = 'offline'; return }
     if (conflict.value) { state.value = 'conflict'; return }
     const requestedDraft = targetChapterId ? pendingByChapter.get(targetChapterId) : undefined
@@ -66,6 +77,9 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     }
 
     saving = true
+    inFlightChapter = draft.chapterId
+    let notify!: () => void
+    finishedSaving = new Promise<void>(resolve => { notify = resolve })
     state.value = 'saving'
     try {
       const result = await contentApi.saveChapter(draft.chapterId, { content: draft.html })
@@ -91,6 +105,8 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
       }
     } finally {
       saving = false
+      inFlightChapter = undefined
+      notify()
       if (pendingByChapter.size && state.value !== 'error' && state.value !== 'offline' && state.value !== 'conflict') {
         state.value = 'dirty'
         schedule()
@@ -100,10 +116,9 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
 
   async function flushAll(): Promise<boolean> {
     while (pendingByChapter.size && online.value && !conflict.value) {
-      const pendingBefore = pendingByChapter.size
-      await flush()
+      if (saving) await finishedSaving
+      else await flush()
       if (state.value === 'error' || state.value === 'offline' || state.value === 'conflict') break
-      if (pendingByChapter.size >= pendingBefore) break
     }
     return pendingByChapter.size === 0
   }
@@ -131,12 +146,12 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     if (!cleanByChapter.has(id)) markClean(id, serverHtml)
     let stored: StoredDraft | undefined
     try {
-      stored = await idbGet<StoredDraft>(`draft:${id}`)
+      stored = await idbGet<StoredDraft>(storageKey(id))
     } catch {
       storageWarning.value = true
       return
     }
-    if (sequence !== prepareSequence) return
+    if (sequence !== prepareSequence || pendingByChapter.has(id) || disposed) return
     if (stored && typeof stored.html === 'string' && typeof stored.at === 'number' && stored.html !== serverHtml) {
       recoveryDraft.value = { chapterId: id, html: stored.html, at: stored.at }
       return
@@ -193,7 +208,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     })
     state.value = 'conflict'
     try {
-      await idbSet(`draft:${next.chapterId}`, { html: next.clientContentHtml, at: Date.now() })
+      await idbSet(storageKey(next.chapterId), { html: next.clientContentHtml, at: Date.now() })
     } catch {
       storageWarning.value = true
     }
@@ -207,7 +222,16 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
 
   watch(html, async (next) => {
     const id = chapterId.value
-    if (!id || cleanByChapter.get(id) === next) return
+    if (!id) return
+    // Undo before the debounce expires cancels that edit. If a save is already
+    // in flight the undo itself must remain queued as the next revision.
+    if (cleanByChapter.get(id) === next && inFlightChapter !== id && conflict.value?.chapterId !== id) {
+      if (pendingByChapter.delete(id)) {
+        if (!pendingByChapter.size && !saving) state.value = 'idle'
+        await removeStoredDraft(id)
+      }
+      return
+    }
     const draft = { chapterId: id, html: next }
     pendingByChapter.set(id, draft)
     if (conflict.value?.chapterId === id) {
@@ -215,11 +239,11 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     }
     state.value = conflict.value ? 'conflict' : online.value ? 'dirty' : 'offline'
     try {
-      await idbSet(`draft:${id}`, { html: next, at: Date.now() })
+      await idbSet(storageKey(id), { html: next, at: Date.now() })
     } catch {
       storageWarning.value = true
     } finally {
-      if (!saving && online.value && !conflict.value) schedule()
+      if (pendingByChapter.size && !saving && online.value && !conflict.value) schedule()
     }
   })
 

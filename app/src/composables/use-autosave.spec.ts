@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { del as idbDel, get as idbGet, set as idbSet } from 'idb-keyval'
 import { BodyConflictError, contentApi } from '@/api/content'
 import { useAutosave } from './use-autosave'
+import * as session from '@/api/session'
 
 vi.mock('idb-keyval', () => ({
   del: vi.fn().mockResolvedValue(undefined),
@@ -54,6 +55,57 @@ describe('useAutosave', () => {
     expect(save).toHaveBeenCalledWith('ch-1', { content: '<p>edited</p>' })
     expect(autosave.state.value).toBe('saved')
     expect(idbDel).toHaveBeenCalledWith('draft:ch-1')
+    wrapper.unmount()
+  })
+
+  it('cancels a queued edit when undo reaches the saved body', async () => {
+    const save = vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 1 })
+    const { html, autosave, wrapper } = setup()
+    autosave.markClean('ch-1', '<p>原文</p>')
+    html.value = '<p>临时改动</p>'
+    await nextTick()
+    html.value = '<p>原文</p>'
+    await nextTick()
+    await vi.runAllTimersAsync()
+    expect(save).not.toHaveBeenCalled()
+    expect(idbDel).toHaveBeenCalledWith('draft:ch-1')
+    expect(autosave.state.value).toBe('idle')
+    wrapper.unmount()
+  })
+
+  it('flushAll waits for in-flight changes and then persists an undo', async () => {
+    let release!: (value: { rev: number }) => void
+    const save = vi.spyOn(contentApi, 'saveChapter').mockImplementationOnce(
+      () => new Promise(resolve => { release = resolve })
+    ).mockResolvedValue({ rev: 3 })
+    const { html, autosave, wrapper } = setup()
+    autosave.markClean('ch-1', '<p>原文</p>')
+    html.value = '<p>临时改动</p>'
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(11)
+    html.value = '<p>原文</p>'
+    await nextTick()
+    const saved = autosave.flushAll()
+    release({ rev: 2 })
+    expect(await saved).toBe(true)
+    expect(save).toHaveBeenNthCalledWith(2, 'ch-1', { content: '<p>原文</p>' })
+    expect(autosave.savedRevision.value?.rev).toBe(3)
+    wrapper.unmount()
+  })
+
+  it('keeps local drafts scoped to the author and does not upload after switching accounts', async () => {
+    const user = vi.spyOn(session, 'getSessionUser').mockReturnValue({ id: 'alice', name: 'A', email: null, plan: 'free' })
+    const save = vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 1 })
+    const { html, autosave, wrapper } = setup()
+    await autosave.prepareChapter('ch-1', '')
+    expect(idbGet).toHaveBeenCalledWith('draft:alice:ch-1')
+    html.value = '<p>本地未发布内容</p>'
+    await nextTick()
+    expect(idbSet).toHaveBeenCalledWith('draft:alice:ch-1', expect.objectContaining({ html: html.value }))
+    user.mockReturnValue({ id: 'bob', name: 'B', email: null, plan: 'free' })
+    await vi.runAllTimersAsync()
+    expect(save).not.toHaveBeenCalled()
+    expect(autosave.state.value).toBe('error')
     wrapper.unmount()
   })
 
