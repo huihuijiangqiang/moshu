@@ -199,6 +199,8 @@ class WizardPlanRequest(BaseModel):
 class ChapterCreate(BaseModel):
     volume_id: str = Field(min_length=1, max_length=32)
     after_index: int = Field(ge=0)
+    after_chapter_id: str | None = Field(None, min_length=1, max_length=32)
+    expected_chapter_count: int | None = Field(None, ge=0)
 
 
 class ProjectPatch(BaseModel):
@@ -1469,14 +1471,22 @@ async def create_chapter(
     await _lock_project(db, project_id)
     volume = await _locked_active_volume(db, project_id, request.volume_id)
     chapters = await _active_chapters(db, project_id, lock=True)
+    if request.expected_chapter_count is not None and request.expected_chapter_count != len(chapters):
+        raise HTTPException(status_code=409, detail={"code": "CHAPTER_ORDER_CHANGED"})
     if request.after_index > 0:
         anchor = next((chapter for chapter in chapters if chapter.idx == request.after_index), None)
+        if request.after_chapter_id is not None and (
+            anchor is None or anchor.id != request.after_chapter_id or anchor.volume_id != volume.id
+        ):
+            raise HTTPException(status_code=409, detail={"code": "CHAPTER_ORDER_CHANGED"})
         if anchor is None:
             raise HTTPException(status_code=422, detail={"code": "AFTER_CHAPTER_NOT_FOUND"})
         if anchor.volume_id != volume.id:
             raise HTTPException(status_code=422, detail={"code": "AFTER_CHAPTER_NOT_IN_VOLUME"})
         insertion_index = chapters.index(anchor) + 1
     else:
+        if request.after_chapter_id is not None:
+            raise HTTPException(status_code=422, detail={"code": "UNEXPECTED_AFTER_CHAPTER"})
         volume_chapter_indexes = [
             index for index, existing in enumerate(chapters) if existing.volume_id == volume.id
         ]

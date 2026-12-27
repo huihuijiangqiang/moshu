@@ -581,6 +581,24 @@ async def test_insert_chapter_reindexes_the_whole_book(
     assert rows[1].id == response.json()["id"]
     assert rows[-1].volume_id == "vol_b"
 
+    async def insert(after_id, expected):
+        return await app_client.post(
+            "/projects/proj_a/chapters",
+            headers=auth_headers("user_a"),
+            json={"volume_id": "vol_a", "after_index": 2, "after_chapter_id": after_id,
+                  "expected_chapter_count": expected},
+        )
+
+    # 旧标签页中的第 2 章已经移动，不能把新章悄悄插在另一个章节后面。
+    for after_id, expected in [("ch_2", 4), (rows[1].id, 3)]:
+        stale = await insert(after_id, expected)
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "CHAPTER_ORDER_CHANGED"
+    inserted = await insert(rows[1].id, 4)
+    assert inserted.status_code == 201 and inserted.json()["idx"] == 3
+    duplicate = await insert(rows[1].id, 4)
+    assert duplicate.status_code == 409
+
 
 async def test_update_project_metadata(app_client, async_db_session, seed_project, auth_headers):
     await seed_project(title="旧书名")
