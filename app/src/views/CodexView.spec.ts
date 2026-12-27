@@ -70,6 +70,24 @@ describe('character presence and POV tracking', () => {
     document.body.innerHTML = ''
   })
 
+  it('展示已填写的开书字段与补写的原文，隐藏空档案栏', async () => {
+    const { wrapper } = await mountCodex()
+    const actor = useCodexStore().entries.find(entry => entry.id === 'c-shenyan')!
+    actor.rawAttrs = { source: 'opening_plan' }
+    actor.summary = actor.name + '\n身份：学徒\n目标：修船\n还欠师父一碗面。'
+    actor.character = { role: '学徒', desire: '修船' }
+    await flushPromises()
+    const card = wrapper.get('.codex-sheet')
+    expect(card.get('.codex-lead').text()).toContain('还欠师父一碗面。')
+    expect(card.get('.codex-definition-grid').text()).toContain('修船')
+    expect(card.text().split('修船')).toHaveLength(2)
+    expect(card.find('.codex-writing-anchor').exists()).toBe(false)
+    expect(card.find('.codex-constraint-list').exists()).toBe(false)
+    expect(card.find('.character-arc').exists()).toBe(false)
+    expect(card.text()).not.toContain('年龄待补充')
+    wrapper.unmount()
+  })
+
   it('shows auditable sources and opens the tracked chapter', async () => {
     vi.spyOn(contentApi, 'getCharacterStatistics').mockResolvedValue(statistics('c-shenyan', 3))
     const { wrapper, router } = await mountCodex()

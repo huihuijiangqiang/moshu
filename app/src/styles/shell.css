@@ -786,6 +786,11 @@ body { font-family: var(--font-ui); font-size: var(--fs); }
 .codex-pending .row { flex: none; gap: var(--u2); }
 
 .codex-identity { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 34%); gap: clamp(34px, 5vw, 66px); align-items: start; padding-bottom: 40px; }
+.codex-identity[data-anchors="false"] { grid-template-columns: minmax(0, 1fr); padding-bottom: 26px; }
+.codex-identity-main, .codex-sheet dd { overflow-wrap: anywhere; }
+.codex-identity-main .codex-lead { white-space: pre-line; max-width: 42em; }
+.codex-sheet .codex-section dt, .codex-sheet .codex-writing-anchor dt { font-size: var(--fs-sm); color: var(--ink-3); }
+.codex-definition-grid > div:only-child { grid-column: 1 / -1; }
 .codex-identity h2 { margin: 7px 0 0; font-family: var(--font-prose); font-size: 36px; font-weight: 600; line-height: 1.2; }
 .codex-aliases { margin: 6px 0 0; color: var(--ink-3); font-size: var(--fs-sm); }
 .codex-lead { max-width: 620px; margin: 22px 0 0; color: var(--ink); font-family: var(--font-prose); font-size: 17px; line-height: 1.9; }
@@ -815,7 +820,7 @@ body { font-family: var(--font-ui); font-size: var(--fs); }
 .codex-constraint-list dt { padding-top: 2px; }
 .codex-constraint-list dd { margin: 0; color: var(--ink-2); font-size: var(--fs); line-height: 1.68; }
 
-.character-arc { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--u5); padding-top: 2px; }
+.character-arc { position: relative; display: grid; grid-template-columns: repeat(var(--stages, 3), minmax(0, 1fr)); gap: var(--u5); padding-top: 2px; }
 .character-arc::before { content: ''; position: absolute; top: 7px; right: 10%; left: 10%; height: 1px; background: var(--line-strong); }
 .character-arc-step { position: relative; min-width: 0; padding-top: 24px; }
 .character-arc-marker { position: absolute; top: 2px; left: 0; z-index: 1; width: 11px; height: 11px; border: 2px solid var(--paper); border-radius: 50%; background: var(--line-strong); box-shadow: 0 0 0 1px var(--line-strong); }

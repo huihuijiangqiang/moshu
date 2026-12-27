@@ -53,6 +53,7 @@ const relationDeleteTarget = ref<CodexRelation | null>(null)
 const relationDeleteBusy = ref(false)
 const relationDeleteError = ref('')
 const relationForm = ref<CodexRelationDraft>({ targetId: '', relation: '', note: '' })
+let embeddingRequest = 0
 let embeddingTimer: ReturnType<typeof setTimeout> | null = null
 let characterStatisticsRequest = 0
 let stateHistoryRequest = 0
@@ -123,11 +124,15 @@ async function refreshEmbeddingStatus() {
   const projectId = project.loadedProjectId
   if (!projectId) return
   if (embeddingTimer) clearTimeout(embeddingTimer)
+  const request = ++embeddingRequest
   try {
-    embeddingJob.value = await embeddingApi.status(projectId)
+    const job = await embeddingApi.status(projectId)
+    if (request !== embeddingRequest || projectId !== project.loadedProjectId) return
+    embeddingJob.value = job
     embeddingError.value = ''
-  } catch (error) {
-    embeddingError.value = error instanceof Error ? error.message : '索引状态加载失败'
+  } catch {
+    if (request !== embeddingRequest || projectId !== project.loadedProjectId) return
+    embeddingError.value = '索引状态加载失败，请重试。'
   }
   if (embeddingJob.value && ['queued', 'running', 'retrying'].includes(embeddingJob.value.status)) {
     embeddingTimer = setTimeout(refreshEmbeddingStatus, 2500)
@@ -137,26 +142,35 @@ async function refreshEmbeddingStatus() {
 async function queueEmbeddingBackfill() {
   const projectId = project.loadedProjectId
   if (!projectId || queueingEmbedding.value) return
+  if (embeddingTimer) clearTimeout(embeddingTimer)
+  const request = ++embeddingRequest
   queueingEmbedding.value = true
   embeddingError.value = ''
   try {
-    embeddingJob.value = await embeddingApi.queue(projectId)
+    const job = await embeddingApi.queue(projectId)
+    if (request !== embeddingRequest || projectId !== project.loadedProjectId) return
+    embeddingJob.value = job
     embeddingTimer = setTimeout(refreshEmbeddingStatus, 1000)
-  } catch (error) {
-    embeddingError.value = error instanceof Error ? error.message : '索引任务入队失败'
+  } catch {
+    if (request === embeddingRequest) embeddingError.value = '索引任务未能加入队列，请稍后再试。'
   } finally {
-    queueingEmbedding.value = false
+    if (projectId === project.loadedProjectId) queueingEmbedding.value = false
   }
 }
 
-onMounted(() => {
-  shell.setCrumb('设定库')
-  void refreshEmbeddingStatus()
-})
+onMounted(() => shell.setCrumb('设定库'))
 onBeforeUnmount(() => {
+  embeddingRequest++
   if (embeddingTimer) clearTimeout(embeddingTimer)
 })
-watch(() => project.loadedProjectId, () => void refreshEmbeddingStatus())
+watch(() => project.loadedProjectId, () => {
+  embeddingRequest++
+  if (embeddingTimer) clearTimeout(embeddingTimer)
+  embeddingJob.value = null
+  embeddingError.value = ''
+  queueingEmbedding.value = false
+  void refreshEmbeddingStatus()
+}, { immediate: true })
 
 const scopes: { key: Scope; label: string; count: () => number }[] = [
   { key: 'all', label: '全部', count: () => codex.entries.length },
@@ -363,12 +377,27 @@ const gapChapters = (entry: CodexEntry) => {
   return last === null ? null : Math.max(0, project.totalChapters - last)
 }
 
+const identityLead = computed(() => {
+  const entry = selected.value
+  if (!entry || entry.rawAttrs?.source !== 'opening_plan') return entry?.summary ?? ''
+  // 仅合并已经按原文展示的字段，作者补写的散文和未识别的行保留。
+  const shown = new Set([
+    ...characterCore.value.map(item => item.value), ...characterConstraints.value.map(item => item.value),
+    ...(entry.facts ?? []).map(item => item.value), entry.character?.currentState, entry.character?.age
+  ].filter(Boolean))
+  return entry.summary.split(/\r?\n/).filter((line, i) => {
+    if (i === 0 && line.trim() === entry.name) return false
+    const value = line.match(/^[^：:]{1,12}[：:]\s*(.+)$/)?.[1]?.trim()
+    return !value || !shown.has(value)
+  }).join('\n').trim()
+})
+
 const characterCore = computed(() => [
   { label: '核心欲望', value: selected.value?.character?.desire },
   { label: '行动动机', value: selected.value?.character?.motivation },
   { label: '致命缺陷', value: selected.value?.character?.flaw },
   { label: '深层恐惧', value: selected.value?.character?.fear }
-])
+].filter(item => item.value))
 
 const characterConstraints = computed(() => [
   { label: '能力', value: selected.value?.character?.ability },
@@ -376,13 +405,13 @@ const characterConstraints = computed(() => [
   { label: '语言习惯', value: selected.value?.character?.speech },
   { label: '外在识别', value: selected.value?.character?.appearance },
   { label: '前史', value: selected.value?.character?.background }
-])
+].filter(item => item.value))
 
 const characterArc = computed(() => [
   { key: 'past', label: '过去', value: selected.value?.character?.arc?.past },
   { key: 'current', label: '当前', value: selected.value?.character?.arc?.current },
   { key: 'next', label: '下一步', value: selected.value?.character?.arc?.next }
-])
+].filter(item => item.value))
 
 const writingAnchors = computed(() => {
   if (selected.value?.kind === 'character') {
@@ -390,9 +419,9 @@ const writingAnchors = computed(() => {
       { label: '当前状态', value: selected.value.character?.currentState },
       { label: '推进方向', value: selected.value.character?.arc?.next },
       { label: '不可写错', value: selected.value.character?.limitation }
-    ]
+    ].filter(item => item.value)
   }
-  return (selected.value?.facts ?? []).slice(0, 3)
+  return []
 })
 
 function openChapter(index: number) {
@@ -726,8 +755,9 @@ async function deleteSelected() {
           <small v-if="embeddingError">{{ embeddingError }}</small>
           <small v-else-if="embeddingJob?.lastError">{{ embeddingJob.errorCode }} · {{ embeddingJob.lastError }}</small>
         </div>
+        <button v-if="embeddingError" class="wk-btn" type="button" @click="refreshEmbeddingStatus">刷新状态</button>
         <button
-          v-if="embeddingJob?.canRetry"
+          v-else-if="embeddingJob?.canRetry"
           class="wk-btn"
           type="button"
           :disabled="queueingEmbedding"
@@ -793,48 +823,49 @@ async function deleteSelected() {
             <p v-if="actionError" class="codex-action-error" role="alert">{{ actionError }}</p>
           </section>
 
-          <header class="codex-identity">
+          <header class="codex-identity" :data-anchors="writingAnchors.length > 0">
             <div class="codex-identity-main">
-              <span class="wk-label">{{ selected.character?.role ?? CODEX_KIND_LABEL[selected.kind] }}</span>
+              <span class="wk-label">{{ selected.character?.role && selected.character.role.length <= 18 ? selected.character.role : CODEX_KIND_LABEL[selected.kind] }}</span>
               <h2>{{ selected.name }}</h2>
               <p v-if="selected.aliases.length" class="codex-aliases">又名 {{ selected.aliases.join('、') }}</p>
-              <p class="codex-lead">{{ selected.summary }}</p>
-              <div v-if="selected.kind === 'character'" class="codex-character-meta">
-                <span>{{ selected.character?.age ?? '年龄待补充' }}</span>
+              <p v-if="identityLead" class="codex-lead">{{ identityLead }}</p>
+              <p v-else-if="selected.character?.role && selected.character.role.length > 18" class="codex-lead">{{ selected.character.role }}</p>
+              <div v-if="selected.character?.age || selected.character?.personality?.length" class="codex-character-meta">
+                <span v-if="selected.character.age">{{ selected.character.age }}</span>
                 <span v-for="trait in selected.character?.personality ?? []" :key="trait">{{ trait }}</span>
               </div>
             </div>
 
             <aside v-if="writingAnchors.length" class="codex-writing-anchor">
-              <div class="wk-label">{{ selected.kind === 'character' ? '本章写作锚点' : '写作核对' }}</div>
+              <div class="wk-label">本章写作提示</div>
               <dl>
                 <div v-for="item in writingAnchors" :key="item.label">
-                  <dt>{{ item.label }}</dt><dd :data-empty="!item.value">{{ item.value ?? '待补充' }}</dd>
+                  <dt>{{ item.label }}</dt><dd>{{ item.value }}</dd>
                 </div>
               </dl>
             </aside>
           </header>
 
           <template v-if="selected.kind === 'character'">
-            <section class="codex-section" aria-labelledby="character-core-title">
+            <section v-if="characterCore.length" class="codex-section" aria-labelledby="character-core-title">
               <div class="codex-section-heading"><h3 id="character-core-title">人物内核</h3><p>这个人为什么行动，又会被什么拖住</p></div>
               <dl class="codex-definition-grid">
-                <div v-for="item in characterCore" :key="item.label"><dt>{{ item.label }}</dt><dd :data-empty="!item.value">{{ item.value ?? '待补充' }}</dd></div>
+                <div v-for="item in characterCore" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>
               </dl>
             </section>
 
-            <section class="codex-section" aria-labelledby="character-constraint-title">
+            <section v-if="characterConstraints.length" class="codex-section" aria-labelledby="character-constraint-title">
               <div class="codex-section-heading"><h3 id="character-constraint-title">写作约束</h3><p>写对白、动作和能力时必须保持一致</p></div>
               <dl class="codex-constraint-list">
-                <div v-for="item in characterConstraints" :key="item.label"><dt>{{ item.label }}</dt><dd :data-empty="!item.value">{{ item.value ?? '待补充' }}</dd></div>
+                <div v-for="item in characterConstraints" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>
               </dl>
             </section>
 
-            <section class="codex-section" aria-labelledby="character-arc-title">
+            <section v-if="characterArc.length" class="codex-section" aria-labelledby="character-arc-title">
               <div class="codex-section-heading"><h3 id="character-arc-title">人物弧</h3><p>变化不是履历，而是下一场戏的方向</p></div>
-              <div class="character-arc">
+              <div class="character-arc" :style="{ '--stages': characterArc.length }">
                 <div v-for="stage in characterArc" :key="stage.key" class="character-arc-step" :data-current="stage.key === 'current'">
-                  <span class="character-arc-marker" /><strong>{{ stage.label }}</strong><p :data-empty="!stage.value">{{ stage.value ?? '待补充' }}</p>
+                  <span class="character-arc-marker" /><strong>{{ stage.label }}</strong><p>{{ stage.value }}</p>
                 </div>
               </div>
             </section>
