@@ -17,6 +17,7 @@ export interface ExportOptions {
   split: ExportSplit
   includeOutline: boolean
   includeCodex: boolean
+  includeEmpty: boolean
 }
 
 export interface RestoredProject {
@@ -60,7 +61,8 @@ export const exportApi = {
       format: options.format,
       split: options.split,
       include_outline: String(options.includeOutline),
-      include_codex: String(options.includeCodex)
+      include_codex: String(options.includeCodex),
+      include_empty: String(options.includeEmpty)
     })
     return download(`/projects/${projectId}/export?${query}`, `novel.${options.format}`)
   },

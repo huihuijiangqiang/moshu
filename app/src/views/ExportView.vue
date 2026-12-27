@@ -17,8 +17,9 @@ const projectId = computed(() => routeProjectId(route))
 
 onMounted(() => shell.setCrumb('导出与备份'))
 
-const includeOutline = ref(true)
-const includeCodex = ref(true)
+const includeOutline = ref(false)
+const includeCodex = ref(false)
+const includeEmpty = ref(false)
 const format = ref<ExportFormat>('txt')
 const split = ref<ExportSplit>('single')
 const busy = ref<'export' | 'backup' | 'restore' | null>(null)
@@ -34,15 +35,29 @@ const formatOptions: Array<{ value: ExportFormat; label: string; note: string }>
 ]
 
 const selectedFormat = computed(() => formatOptions.find((item) => item.value === format.value)!)
+const loaded = computed(() => !!projectId.value && store.loadedProjectId === projectId.value && !store.loading)
+const writtenCount = computed(() => store.chapters.filter(c => c.words > 0).length)
+const emptyCount = computed(() => store.chapters.length - writtenCount.value)
+const chapterCount = computed(() => includeEmpty.value ? store.chapters.length : writtenCount.value)
+const hasSelection = computed(() => chapterCount.value > 0 || includeOutline.value || includeCodex.value)
 const manifest = computed(() => [
-  { label: '正文', value: `${store.totalChapters} 章`, detail: `${store.totalWords.toLocaleString()} 字` },
-  { label: '章纲', value: includeOutline.value ? '包含' : '不包含', detail: '按章节顺序' },
+  { label: '正文', value: `${chapterCount.value} 章`, detail: emptyCount.value
+    ? `${includeEmpty.value ? '保留' : '跳过'} ${emptyCount.value} 个空章标题` : '按目录顺序' },
+  { label: '大纲与章纲', value: includeOutline.value ? '包含' : '不包含', detail: '含未写章节的计划与备注' },
   { label: '设定库', value: includeCodex.value ? `${codex.entries.length} 条` : '不包含', detail: '属性与别名' },
   { label: '交付', value: selectedFormat.value.label, detail: split.value === 'zip' ? '一章一文件' : '单文件' }
 ])
 
 watch(format, (value) => {
   if (!['txt', 'markdown'].includes(value)) split.value = 'single'
+})
+
+watch(projectId, () => {
+  includeEmpty.value = includeCodex.value = includeOutline.value = false
+  error.value = message.value = ''
+})
+watch([format, split, includeEmpty, includeOutline, includeCodex], () => {
+  error.value = message.value = ''
 })
 
 function saveFile(blob: Blob, filename: string) {
@@ -55,36 +70,54 @@ function saveFile(blob: Blob, filename: string) {
 }
 
 async function exportNow() {
-  if (!projectId.value) return
+  const id = projectId.value
+  if (!id || !loaded.value || !hasSelection.value || busy.value) return
   busy.value = 'export'
   error.value = ''
   message.value = ''
   try {
-    const file = await exportApi.manuscript(projectId.value, {
+    const file = await exportApi.manuscript(id, {
       format: format.value,
       split: split.value,
       includeOutline: includeOutline.value,
-      includeCodex: includeCodex.value
+      includeCodex: includeCodex.value,
+      includeEmpty: includeEmpty.value
     })
+    if (id !== projectId.value) return
     saveFile(file.blob, file.filename)
     message.value = `已生成 ${file.filename}`
-  } catch {
-    error.value = '导出失败。稿件没有变化，请稍后重试。'
+  } catch (caught) {
+    if (id !== projectId.value) return
+    if (caught instanceof ApiError && caught.status === 409) {
+      let chapterId = ''
+      try { chapterId = JSON.parse(caught.message)?.detail?.chapter_id } catch { /* 仅展示本书目录中的章号。 */ }
+      const index = store.chapters.findIndex(chapter => chapter.id === chapterId)
+      error.value = `${index >= 0 ? '第 ' + (index + 1) + ' 章' : '部分章节'}缺少正文。已停止导出，请先检查章节与历史版本。`
+    } else if (caught instanceof ApiError && caught.status === 422) {
+      error.value = '未找到可导出的正文，请先保存正文或勾选要附带的资料。'
+    } else if (caught instanceof ApiError && caught.status === 403) {
+      error.value = '当前账号没有这部作品的导出权限。'
+    } else {
+      error.value = '导出失败。稿件没有变化，请稍后重试。'
+    }
   } finally {
     busy.value = null
   }
 }
 
 async function backupNow() {
-  if (!projectId.value) return
+  const id = projectId.value
+  if (!id || !loaded.value || busy.value) return
   busy.value = 'backup'
   error.value = ''
   message.value = ''
   try {
-    const file = await exportApi.backup(projectId.value)
+    const file = await exportApi.backup(id)
+    if (id !== projectId.value) return
     saveFile(file.blob, file.filename)
-    message.value = `完整备份已生成：${file.filename}`
+    message.value = `已生成 ${file.filename}`
   } catch {
+    if (id !== projectId.value) return
     error.value = '备份生成失败，请稍后重试。'
   } finally {
     busy.value = null
@@ -125,38 +158,42 @@ async function restoreBackup(event: Event) {
   <div class="export-page">
     <header class="export-head">
       <div>
-        <div class="kicker">MANUSCRIPT DELIVERY</div>
-        <h1>带走《{{ store.project?.title }}》</h1>
-        <p>从数据库读取全部章节。没打开过的正文也会完整导出。</p>
+        <div class="kicker">导出与备份</div>
+        <h1>《{{ store.project?.title }}》</h1>
+        <p>默认仅导出已保存的正文。未采纳的候选稿不进入文件。</p>
       </div>
-      <div class="export-total"><strong>{{ store.totalWords.toLocaleString() }}</strong><span>字 · {{ store.totalChapters }} 章</span></div>
+      <div class="export-total"><strong>{{ store.totalWords.toLocaleString() }}</strong><span>字 · 已写 {{ writtenCount }} / {{ store.totalChapters }} 章</span></div>
     </header>
 
     <main class="export-grid">
       <section class="export-config" aria-labelledby="export-options-title">
-        <h2 id="export-options-title">交付设置</h2>
-        <fieldset>
+        <h2 id="export-options-title">导出设置</h2>
+        <fieldset :disabled="busy !== null">
           <legend>附带内容</legend>
           <label class="check-line">
             <input v-model="includeOutline" type="checkbox">
-            <span>大纲与章纲</span><small>放在正文之前，方便编辑校对</small>
+            <span>大纲与章纲</span><small>包含分卷简介、未写章节的计划和备注，可能透露后续剧情</small>
           </label>
           <label class="check-line">
             <input v-model="includeCodex" type="checkbox">
             <span>设定库</span><small>人物、地点、势力、物品与结构化属性</small>
           </label>
+          <label v-if="emptyCount" class="check-line">
+            <input v-model="includeEmpty" type="checkbox">
+            <span>保留空章标题</span><small>在正文中保留 {{ emptyCount }} 个尚未动笔的章节位置</small>
+          </label>
         </fieldset>
 
-        <fieldset>
+        <fieldset :disabled="busy !== null">
           <legend>文件格式</legend>
           <div class="format-list">
-            <button v-for="item in formatOptions" :key="item.value" type="button" :data-active="format === item.value" @click="format = item.value">
+            <button v-for="item in formatOptions" :key="item.value" type="button" :aria-pressed="format === item.value" :data-active="format === item.value" @click="format = item.value">
               <strong>{{ item.label }}</strong><small>{{ item.note }}</small>
             </button>
           </div>
         </fieldset>
 
-        <fieldset v-if="format === 'txt' || format === 'markdown'">
+        <fieldset v-if="format === 'txt' || format === 'markdown'" :disabled="busy !== null">
           <legend>章节组织</legend>
           <div class="split-control" aria-label="章节组织">
             <button type="button" :data-active="split === 'single'" @click="split = 'single'">合并为一个文件</button>
@@ -166,7 +203,7 @@ async function restoreBackup(event: Event) {
       </section>
 
       <aside class="export-manifest" aria-label="导出清单">
-        <div class="manifest-title"><span>导出清单</span><span>数据库实时生成</span></div>
+        <div class="manifest-title"><span>导出清单</span><span>已保存的版本</span></div>
         <ol>
           <li v-for="(item, index) in manifest" :key="item.label">
             <span>{{ String(index + 1).padStart(2, '0') }}</span>
@@ -174,21 +211,21 @@ async function restoreBackup(event: Event) {
             <b>{{ item.value }}</b>
           </li>
         </ol>
-        <button class="primary-action" type="button" :disabled="busy !== null" @click="exportNow">
+        <p v-if="loaded && !hasSelection" class="ownership-note" role="status">还没有已保存的正文。勾选大纲、设定或空章标题，也能单独导出资料。</p>
+        <button class="primary-action" type="button" :disabled="!loaded || !hasSelection || busy !== null" @click="exportNow">
           {{ busy === 'export' ? '正在生成…' : `导出 ${selectedFormat.label}` }}
         </button>
-        <p class="ownership-note">导出永久免费。文件由当前数据库快照生成，不修改原稿。</p>
+        <p v-if="includeOutline || includeCodex" class="ownership-note">本次导出含创作资料。投稿前请核对是否需要保留。</p>
       </aside>
     </main>
 
     <section class="backup-band" aria-labelledby="backup-title">
       <div>
-        <div class="kicker">LOSSLESS BACKUP</div>
-        <h2 id="backup-title">完整备份与恢复</h2>
-        <p>JSON 备份包含正文版本、章纲历史和设定关系。恢复时始终创建新作品，不覆盖现有稿件。</p>
+        <h2 id="backup-title">作品备份与恢复</h2>
+        <p>JSON 备份包含每章最近 50 条正文历史、章纲、设定关系和我的笔记。恢复时创建新作品，原稿保留。</p>
       </div>
       <div class="backup-actions">
-        <button type="button" :disabled="busy !== null" @click="backupNow">{{ busy === 'backup' ? '正在备份…' : '下载完整备份' }}</button>
+        <button type="button" :disabled="!loaded || busy !== null" @click="backupNow">{{ busy === 'backup' ? '正在备份…' : '下载作品备份' }}</button>
         <button type="button" :disabled="busy !== null" @click="restoreInput?.click()">{{ busy === 'restore' ? '正在恢复…' : '从备份恢复' }}</button>
         <input ref="restoreInput" type="file" accept="application/json,.json" hidden @change="restoreBackup">
       </div>
@@ -234,7 +271,7 @@ legend { width: 100%; margin-bottom: 12px; padding-bottom: 8px; border-bottom: v
 .export-manifest li div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .export-manifest li b { font-size: 12px; }
 .primary-action { width: 100%; height: 44px; margin-top: 26px; border: 1px solid var(--ink); background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
-.primary-action:disabled, .backup-actions button:disabled { opacity: .5; cursor: wait; }
+.primary-action:disabled, .backup-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .ownership-note { margin: 13px 0 0; color: var(--ink-3); font-size: 11px; line-height: 1.6; }
 .backup-band { padding: 30px clamp(24px, 5vw, 72px); display: flex; align-items: center; justify-content: space-between; gap: 28px; border-block: var(--hair) solid var(--line); background: var(--paper); }
 .backup-band h2 { margin: 7px 0 8px; }

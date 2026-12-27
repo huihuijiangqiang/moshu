@@ -440,6 +440,20 @@ function handleWorkspaceShortcut(event: KeyboardEvent) {
   }
 }
 
+// 工作台会被 KeepAlive 暂存。从大纲等页面间接进入导出时也要等正文提交完成。
+const releaseExportGuard = router.beforeEach(async to => {
+  if (to.name !== 'export' || to.params.projectId !== store.loadedProjectId) return
+  await nextTick()
+  if (!acceptingDraft.value && !recoveryDraft.value && !saveConflict.value && await flushAll()) return
+  chapterActionError.value = acceptingDraft.value
+    ? '候选正在写入，请等保存完成后再导出。'
+    : '有正文尚未同步。请先处理本地草稿、版本冲突或保存失败，再导出。'
+  if (route.name !== 'write' && route.path !== toProject('write')) {
+    return { path: toProject('write'), query: { chapter: saveConflict.value?.chapterId ?? store.activeId ?? undefined } }
+  }
+  return false
+})
+
 onMounted(() => {
   shell.setCrumb(crumb.value)
   syncViewport()
@@ -451,6 +465,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  releaseExportGuard()
   disposed = true
   abort?.()
   abort = null
