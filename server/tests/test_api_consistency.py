@@ -918,3 +918,20 @@ async def test_guard_overview_includes_unscreened_bodies_and_omits_stale_runs(
     assert response.json()["body_revisions"] == {"ch_b": 2}
     assert response.json()["runs"] == []
     assert response.json()["status"] == "idle"
+
+
+async def test_overview_ignores_completed_empty_paragraphs_but_keeps_unscanned_legacy_text(
+    app_client, async_db_session, seed_project, make_run, auth_headers
+):
+    await seed_project(chapter_ids=("blank", "legacy"))
+    db = async_db_session
+    db.add(ChapterBody(chapter_id="blank", rev=1, content_html='<p data-paragraph-id="p-1">&nbsp;</p>', content_json={}))
+    db.add(ChapterBody(chapter_id="legacy", rev=1, content_html="<p>旧稿未计数</p>", content_json={}))
+    db.add(make_run(project_id="proj_a", chapter_id="blank", body_rev=1, status="completed",
+                    extract_state="succeeded", summary_state="succeeded", scan_state="succeeded"))
+    await db.commit()
+    response = await app_client.get("/consistency/projects/proj_a/overview", headers=auth_headers("user_a"))
+    assert response.json()["body_revisions"] == {"legacy": 1}
+    assert response.json()["completed"] == 0
+    assert response.json()["runs"] == []
+    assert "旧稿" not in response.text

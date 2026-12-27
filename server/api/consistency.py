@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, select, update
+from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import ProjectPermission, get_current_user, get_project_permissions, verify_project_permission
@@ -770,7 +770,11 @@ async def get_project_consistency_overview(
         raise HTTPException(status_code=403, detail="Access denied")
     chapters = ordered_chapter_index([project_id])
     result = await db.execute(
-        select(chapters, ChapterBody.rev, ConsistencyRun)
+        select(
+            chapters, ChapterBody.rev, ConsistencyRun,
+            # 只有旧版字数为零的章节需要核实内容。正常章节不将整本正文带回应用。
+            case((chapters.c.words == 0, ChapterBody.content_html)).label("zero_word_html"),
+        )
         .select_from(chapters)
         .join(ChapterBody, ChapterBody.chapter_id == chapters.c.id)
         .outerjoin(ConsistencyRun, and_(
@@ -780,8 +784,8 @@ async def get_project_consistency_overview(
         .where(ChapterBody.rev > 0)
         .order_by(chapters.c.ordinal)
     )
-    chapters_with_body = result.all()
-    body_revisions = {c.id: c.rev for c in chapters_with_body if c.words > 0 or c.ConsistencyRun}
+    chapters_with_body = [row for row in result if row.words > 0 or html_to_text(row.zero_word_html)]
+    body_revisions = {c.id: c.rev for c in chapters_with_body}
     rows = [(c.ConsistencyRun, c) for c in chapters_with_body if c.ConsistencyRun]
     queued = sum(run.status == "pending" for run, _ in rows)
     running = sum(run.status in {"extracting", "summarizing", "scanning"} for run, _ in rows)
