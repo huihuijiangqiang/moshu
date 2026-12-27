@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { BackupFileError, exportApi, readBackupPayload, type ExportFormat, type ExportSplit } from '@/api/exports'
+import { BackupFileError, exportApi, readBackupPayload, saveFile, type ExportFormat, type ExportSplit } from '@/api/exports'
 import { ApiError } from '@/api/http'
 import { routeProjectId } from '@/router/project-route'
 import { useProjectStore } from '@/stores/project'
@@ -59,15 +59,6 @@ watch(projectId, () => {
 watch([format, split, includeEmpty, includeOutline, includeCodex], () => {
   error.value = message.value = ''
 })
-
-function saveFile(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = filename
-  anchor.click()
-  URL.revokeObjectURL(url)
-}
 
 async function exportNow() {
   const id = projectId.value

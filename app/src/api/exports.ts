@@ -25,6 +25,15 @@ export interface RestoredProject {
   title: string
 }
 
+export function saveFile(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export async function readBackupPayload(file: File): Promise<Record<string, unknown>> {
   if (file.size > MAX_BACKUP_BYTES) throw new BackupFileError('too_large')
   try {

@@ -8,6 +8,7 @@ import { shortTitle } from '@/components/layout/manuscript-title'
 import ChapterPanel from '@/components/layout/ChapterPanel.vue'
 import AiSidePanel from '@/components/layout/AiSidePanel.vue'
 import AiFloatingBar from '@/components/editor/AiFloatingBar.vue'
+import DraftComparison from '@/components/editor/DraftComparison.vue'
 import ChapterVersionDrawer from '@/components/editor/ChapterVersionDrawer.vue'
 import TextReplacementDrawer from '@/components/editor/TextReplacementDrawer.vue'
 import CodexSuggestList from '@/components/editor/CodexSuggestList.vue'
@@ -589,14 +590,6 @@ function syncReviewAnchor() {
   }
   reviewAnchor.value = undefined
 }
-
-function excerpt(content: string) {
-  const text = new DOMParser().parseFromString(content, 'text/html').body.textContent?.trim() ?? ''
-  return text.length > 180 ? `${text.slice(0, 180)}…` : text || '空白正文'
-}
-
-const serverConflictExcerpt = computed(() => excerpt(activeSaveConflict.value?.serverContentHtml ?? ''))
-const localConflictExcerpt = computed(() => excerpt(activeSaveConflict.value?.clientContentHtml ?? ''))
 
 function replaceEditorContent(content: string, rev?: number) {
   const id = store.activeId
@@ -1339,10 +1332,8 @@ function openActiveSceneGuard() {
           </select>
           <time v-else>{{ new Date(activeRecovery.at).toLocaleString('zh-CN', { hour12: false }) }}</time>
         </header>
-        <div class="recovery-preview" aria-live="polite">
-          <div><b>云端正文</b><p>{{ excerpt(store.active?.content ?? '') }}</p></div>
-          <div><b>本地草稿</b><p>{{ excerpt(activeRecovery.html) }}</p></div>
-        </div>
+        <DraftComparison :key="activeRecovery.owner" :cloud="store.active?.content ?? ''"
+          :local="activeRecovery.html" :chapter="store.active?.index" />
         <footer v-if="!mobileReadOnly">
           <span>恢复后会自动同步。{{ recoveryCopies.length > 1 ? '其他副本会保留。' : '' }}</span>
           <button class="wk-btn wk-btn-xs" type="button" @click="discardDraft">舍弃这份本地稿</button>
@@ -1356,14 +1347,8 @@ function openActiveSceneGuard() {
         :style="{ padding: 'var(--u3) var(--u4)', display: 'flex', alignItems: 'stretch', gap: 'var(--u3)', flexWrap: 'wrap', background: 'var(--alert-soft)', borderBottom: 'var(--hair) solid var(--alert-line)' }"
       >
         <div :style="{ width: '100%', fontWeight: 700, color: 'var(--alert-ink)' }">云端正文已更新，请选择保留哪一版</div>
-        <div :style="{ flex: '1 1 260px', minWidth: 0, paddingLeft: 'var(--u3)', borderLeft: '3px solid var(--line-strong)' }">
-          <div class="wk-label">云端 · 第 {{ activeSaveConflict.serverRev }} 版</div>
-          <p :style="{ margin: '4px 0 0', color: 'var(--ink-2)', lineHeight: 1.55 }">{{ serverConflictExcerpt }}</p>
-        </div>
-        <div :style="{ flex: '1 1 260px', minWidth: 0, paddingLeft: 'var(--u3)', borderLeft: '3px solid var(--alert)' }">
-          <div class="wk-label" :style="{ color: 'var(--alert-ink)' }">本地草稿</div>
-          <p :style="{ margin: '4px 0 0', color: 'var(--ink-2)', lineHeight: 1.55 }">{{ localConflictExcerpt }}</p>
-        </div>
+        <DraftComparison :cloud="activeSaveConflict.serverContentHtml" :local="activeSaveConflict.clientContentHtml"
+          :chapter="store.active?.index" :revision="activeSaveConflict.serverRev" />
         <div v-if="!mobileReadOnly" :style="{ display: 'flex', gap: 'var(--u2)', alignItems: 'center', flexWrap: 'wrap' }">
           <button class="wk-btn wk-btn-xs" type="button" @click="useServerVersion">采用云端</button>
           <button class="wk-btn wk-btn-xs" type="button" data-primary="true" @click="keepLocalVersion">保留本地并保存</button>
@@ -1549,10 +1534,6 @@ function openActiveSceneGuard() {
 .local-recovery header strong { color: var(--alert-ink); margin-right: auto; }
 .local-recovery select { color: var(--ink); font: inherit; background: var(--panel); border: var(--hair) solid var(--line-strong); padding: 5px; max-width: 100%; }
 .local-recovery footer span { margin-right: auto; }
-.recovery-preview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 12px; margin: 12px 0; }
-.recovery-preview > div { border-left: 2px solid var(--line-strong); padding-left: 10px; }
-.recovery-preview > div:last-child { border-left-color: var(--primary); }
-.recovery-preview p { font-family: var(--font-serif); margin: 4px 0 0; font-size: 15px; line-height: 1.7; overflow-wrap: anywhere; }
 .manuscript { background: var(--line); }
 .manuscript[data-zen="true"] { gap: 0; }
 .manuscript[data-zen="true"] > aside { visibility: hidden; }
