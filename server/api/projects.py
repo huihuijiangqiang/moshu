@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import (
     ProjectPermission,
+    current_assignee_id,
     get_current_user,
     get_project_permissions,
     verify_project_access,
@@ -23,7 +24,7 @@ from db.models_codex import CodexEntry
 from db.models_consistency import ChapterOutlineState
 from db.models_core import ChapterBody, User
 from db.models_guard import GuardIssue
-from db.models_org import ChapterAssignment, OrgMember
+from db.models_org import OrgMember
 from db.models_usage import GenerationDraft
 from db.models_writing import ProjectDailyWriting
 from db.session import get_db
@@ -1425,17 +1426,7 @@ async def list_chapters(
             ))
             if role == "writer":
                 # 与 verify_chapter_assignment 使用同一条当前分派，避免泄露其他作者的候选。
-                assigned_to = (
-                    select(ChapterAssignment.assigned_to)
-                    .where(
-                        ChapterAssignment.chapter_id == GenerationDraft.chapter_id,
-                        ChapterAssignment.status.in_(("assigned", "claimed")),
-                    )
-                    .order_by(ChapterAssignment.id.desc())
-                    .limit(1)
-                    .correlate(GenerationDraft)
-                    .scalar_subquery()
-                )
+                assigned_to = current_assignee_id(GenerationDraft.chapter_id)
                 candidate_times = candidate_times.where(func.coalesce(assigned_to, user.id) == user.id)
         candidates = dict((await db.execute(candidate_times)).all())
 

@@ -4,7 +4,7 @@ from db.models_consistency import OutboxEvent
 from db.models_consistency_extended import ConsistencyRun
 from db.models_core import ChapterBody, Volume
 from db.models_embedding import CodexEmbeddingJob
-from db.models_org import Org, OrgMember
+from db.models_org import ChapterAssignment, Org, OrgMember
 from db.models_usage import GenerationDraft
 
 
@@ -103,6 +103,7 @@ async def test_task_overview_aggregates_visible_records_and_retry_actions(
     assert all(item["project_id"] == project.id for item in payload["items"])
     by_kind = {item["kind"]: item for item in payload["items"]}
     assert by_kind["generation"]["state"] == "failed"
+    assert by_kind["generation"]["open_path"] == "/projects/task_project/write?chapter=task_chapter&draft=draft_failed"
     assert by_kind["generation"]["retry"]["path"] == "/generate/drafts/draft_failed/continue"
     assert by_kind["consistency"]["retry"]["path"] == "/consistency/scan"
     assert "sk-secret-key" not in (by_kind["consistency"]["error_detail"] or "")
@@ -115,6 +116,36 @@ async def test_task_overview_aggregates_visible_records_and_retry_actions(
 async def test_task_overview_requires_authentication(app_client):
     response = await app_client.get("/tasks/overview")
     assert response.status_code == 401
+
+
+async def test_task_links_respect_assignments_and_draft_state(
+    app_client, async_db_session, seed_project, make_user, auth_headers,
+):
+    db = async_db_session
+    db.add_all([Org(id="team", name="共同写作"), make_user("writer"), make_user("reader")])
+    await db.flush()
+    await seed_project(org_id="team")
+    db.add_all([
+        OrgMember(org_id="team", user_id="writer", role="writer"),
+        OrgMember(org_id="team", user_id="reader", role="viewer"),
+        ChapterAssignment(chapter_id="ch_a", assigned_by="user_a", assigned_to="user_a"),
+    ])
+    for status in ("ready", "accepted", "failed", "rejected"):
+        db.add(GenerationDraft(
+            id=f"d_{status}", kind="chapter", chapter_id="ch_a", project_id="proj_a",
+            user_id="user_a", status=status, content_text="私有片段", generated_words=4,
+        ))
+    await db.commit()
+    for user in ("user_a", "reader", "writer"):
+        response = await app_client.get("/tasks/overview?kind=generation", headers=auth_headers(user))
+        assert response.status_code == 200 and "私有片段" not in response.text
+        rows = response.json()["items"]
+        assert len(rows) == 4
+        for item in rows:
+            status = item["source_status"]
+            readable = user == "user_a" and status in ("ready", "failed")
+            assert ("&draft=" in item["open_path"]) == readable
+            assert bool(item["retry"]) == (readable and status == "failed")
 
 
 async def test_full_counts_search_pagination_and_team_retries(

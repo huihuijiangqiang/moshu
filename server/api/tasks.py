@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import String, and_, case, cast, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.auth import ProjectPermission, get_current_user, permissions_for_org_role
+from api.auth import ProjectPermission, current_assignee_id, get_current_user, permissions_for_org_role
 from db.models_consistency import OutboxEvent
 from db.models_consistency_extended import ConsistencyRun
 from db.models_core import ChapterBody, Project, User
@@ -254,9 +254,11 @@ async def get_task_overview(
         .outerjoin(OrgMember, and_(OrgMember.org_id == Project.org_id, OrgMember.user_id == user.id))
         .where(or_(Project.owner_id == user.id, OrgMember.user_id == user.id))
     )
+    membership_rows = memberships.all()
+    writer_projects = {row.id for row in membership_rows if row.owner_id != user.id and row.role == "writer"}
     permissions = {
         row.id: frozenset(ProjectPermission) if row.owner_id == user.id else permissions_for_org_role(row.role)
-        for row in memberships
+        for row in membership_rows
     }
     visible = [pid for pid, grants in permissions.items() if ProjectPermission.VIEW in grants]
     index = _task_index(visible, kind, q.strip())
@@ -284,11 +286,21 @@ async def get_task_overview(
         keys[row.kind].append(key)
 
     items: list[TaskItem] = []
-    drafts = (await db.scalars(
-        select(GenerationDraft).where(GenerationDraft.id.in_(keys["generation"]))
+    drafts = (await db.execute(
+        select(GenerationDraft, current_assignee_id(GenerationDraft.chapter_id))
+        .where(GenerationDraft.id.in_(keys["generation"]))
     )).all() if keys["generation"] else []
-    for draft in drafts:
+    for draft, assignee_id in drafts:
         ctx = contexts["generation", draft.id]
+        grants = permissions[draft.project_id]
+        can_review = ProjectPermission.EDIT_BODY in grants and (
+            draft.project_id not in writer_projects or assignee_id in (None, user.id)
+        )
+        open_path = f"/projects/{_path_segment(draft.project_id)}/write"
+        if draft.chapter_id:
+            open_path += f"?chapter={_path_segment(draft.chapter_id)}"
+            if can_review and draft.status in {"ready", "failed"} and (draft.content_text or "").strip():
+                open_path += f"&draft={_path_segment(draft.id)}"
         summary = draft.request_summary if isinstance(draft.request_summary, dict) else {}
         target = summary.get("targetWords", summary.get("target_words"))
         progress = None
@@ -314,11 +326,8 @@ async def get_task_overview(
                 updated_at=_iso(draft.updated_at) or _iso(draft.created_at) or "",
                 finished_at=_iso(draft.accepted_at or draft.rejected_at),
                 error_code=draft.error_code,
-                open_path=(
-                    f"/projects/{_path_segment(draft.project_id)}/write"
-                    + (f"?chapter={_path_segment(draft.chapter_id)}" if draft.chapter_id else "")
-                ),
-                retry=_draft_retry(draft) if ProjectPermission.GENERATE in permissions[draft.project_id] else None,
+                open_path=open_path,
+                retry=_draft_retry(draft) if can_review and ProjectPermission.GENERATE in grants else None,
             )
         )
 

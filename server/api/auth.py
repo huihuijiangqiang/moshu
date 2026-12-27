@@ -1080,6 +1080,21 @@ async def get_project_permissions(
     return project, frozenset()
 
 
+def current_assignee_id(chapter_id):
+    """同一授权口径供单章校验和目录、任务列表批量查询使用。"""
+    return (
+        select(ChapterAssignment.assigned_to)
+        .where(
+            ChapterAssignment.chapter_id == chapter_id,
+            ChapterAssignment.status.in_(("assigned", "claimed")),
+        )
+        .order_by(ChapterAssignment.id.desc())
+        .limit(1)
+        .correlate_except(ChapterAssignment)
+        .scalar_subquery()
+    )
+
+
 async def verify_chapter_assignment(
     chapter: Chapter,
     user: User,
@@ -1102,16 +1117,8 @@ async def verify_chapter_assignment(
     )
     if membership is None or membership.role != "writer":
         return
-    assignment = await db.scalar(
-        select(ChapterAssignment)
-        .where(
-            ChapterAssignment.chapter_id == chapter.id,
-            ChapterAssignment.status.in_(["assigned", "claimed"]),
-        )
-        .order_by(ChapterAssignment.id.desc())
-        .limit(1)
-    )
-    if assignment is not None and assignment.assigned_to != user.id:
+    assignee_id = await db.scalar(select(current_assignee_id(chapter.id)))
+    if assignee_id is not None and assignee_id != user.id:
         raise HTTPException(
             status_code=403,
             detail={"code": "CHAPTER_ASSIGNED_TO_ANOTHER_WRITER"},
