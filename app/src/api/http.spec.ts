@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { request, requestResponse } from './http'
-import { clearSession, setSession } from './session'
+import { clearSession, getLoginId, rotateSession, setSession, watchSessionBoundary } from './session'
+import { authApi } from './auth'
 
 const user = { id: 'u1', name: '作者', email: 'writer@example.com', plan: 'free' }
 const storage = new Map<string, string>()
@@ -100,5 +101,87 @@ describe('authenticated API requests', () => {
     expect(unauthorized).toHaveBeenCalledOnce()
     expect(storage.get('moshu:access-token')).toBeUndefined()
     expect(storage.get('moshu:refresh-token')).toBeUndefined()
+  })
+
+  it('never replays a previous login’s write under a new session', async () => {
+    setSession({ access_token: 'old', refresh_token: 'old-refresh', user })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(response(401, 'expired'))
+    const pending = request('/chapters/c1/body', { method: 'PUT', body: 'old text' })
+    setSession({ access_token: 'new', refresh_token: 'new-refresh', user: { ...user, id: 'u2' } })
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(storage.get('moshu:access-token')).toBe('new')
+  })
+
+  it.each([200, 401])('discards a late refresh response (%s) after another login', async status => {
+    setSession({ access_token: 'old', refresh_token: 'old-refresh', user })
+    let finish!: (value: Response) => void
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(401, 'expired'))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const first = request('/projects/p1')
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    setSession({ access_token: 'new', refresh_token: 'new-refresh', user })
+    finish(response(status, { user, access_token: 'late', refresh_token: 'late-rotated' }))
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(storage.get('moshu:access-token')).toBe('new')
+    expect(storage.get('moshu:refresh-token')).toBe('new-refresh')
+  })
+
+  it('keeps the new account when an old logout finishes late', async () => {
+    setSession({ access_token: 'old', refresh_token: 'old-refresh', user })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 204 }))
+    const pending = authApi.logout()
+    setSession({ access_token: 'new', refresh_token: 'new-refresh', user: { ...user, id: 'u2' } })
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(storage.get('moshu:access-token')).toBe('new')
+  })
+
+  it('shares a refresh and reuses rotated tokens on a late 401 from the same login', async () => {
+    setSession({ access_token: 'old', refresh_token: 'old-refresh', user })
+    let finish!: (value: Response) => void
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(response(401, 'expired'))
+      .mockResolvedValueOnce(response(401, 'expired'))
+      .mockResolvedValueOnce(response(200, { user, access_token: 'rotated', refresh_token: 'rotate-again' }))
+      .mockImplementation(async () => response(200, { ok: true }))
+    const delayed = request('/projects/p1')
+    await Promise.all([request('/projects/p1/chapters'), request('/projects/p1/codex')])
+    finish(response(401, 'expired'))
+    await expect(delayed).resolves.toEqual({ ok: true })
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/auth/refresh')).toHaveLength(1)
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.headers).toMatchObject({ Authorization: 'Bearer rotated' })
+  })
+
+  it('preserves the current login when the upstream refresh is temporarily unavailable', async () => {
+    setSession({ access_token: 'old', refresh_token: 'old-refresh', user })
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(401, 'expired'))
+      .mockResolvedValueOnce(response(502, 'upstream unavailable'))
+    await expect(request('/projects')).rejects.toMatchObject({ status: 502 })
+    expect(storage.get('moshu:refresh-token')).toBe('old-refresh')
+  })
+
+  it('ends a page on external sign-out, while allowing initial login and normal rotation', async () => {
+    const end = vi.fn()
+    const stop = watchSessionBoundary(end)
+    try {
+      setSession({ access_token: 'old', refresh_token: 'old-refresh', user })
+      const login = getLoginId()
+      rotateSession({ access_token: 'new', refresh_token: 'new-refresh', user }, login, 'old-refresh')
+      window.dispatchEvent(new Event('pageshow'))
+      expect(end).not.toHaveBeenCalled()
+      storage.clear()
+      const fetchMock = vi.spyOn(globalThis, 'fetch')
+      await expect(request('/private')).rejects.toMatchObject({ name: 'AbortError' })
+      expect(fetchMock).not.toHaveBeenCalled()
+      window.dispatchEvent(new StorageEvent('storage', { key: null }))
+      window.dispatchEvent(new Event('pageshow'))
+      expect(end).toHaveBeenCalledExactlyOnceWith('external')
+    } finally {
+      stop()
+    }
   })
 })

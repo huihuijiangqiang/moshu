@@ -1,5 +1,5 @@
 import { request } from './http'
-import { clearSession, getRefreshToken, setSession, type SessionTokens, type SessionUser } from './session'
+import { clearSession, getLoginId, getRefreshToken, setSession, type SessionTokens, type SessionUser } from './session'
 
 export interface AuthResponse extends SessionTokens {
   token_type: 'bearer'
@@ -59,6 +59,7 @@ export const authApi = {
   },
 
   async logout() {
+    const login = getLoginId()
     const refreshToken = getRefreshToken()
     try {
       if (refreshToken) {
@@ -68,7 +69,7 @@ export const authApi = {
         })
       }
     } finally {
-      clearSession()
+      if (getLoginId() === login) clearSession()
     }
   }
 }

@@ -1,6 +1,6 @@
-import { refreshSessionAccessToken, request, requestResponse, USE_MOCK } from './http'
+import { fetchWithSession, request, requestResponse, USE_MOCK } from './http'
 import { mockApi } from './mock'
-import { getAccessToken } from './session'
+import { assertCurrentLogin, getLoginId } from './session'
 import type { ContextMode, GenerateOptions, GenerationCoverageReport, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, GenerationMeta, InlineGenerateOptions } from '@/types'
 
 export interface GenerationContextStats {
@@ -374,22 +374,8 @@ export async function sseStream(
 ) {
   let completed = false
   try {
-    const base = `${import.meta.env.VITE_API_BASE ?? '/api'}${path}`
-    const body = JSON.stringify(opts)
-    const openStream = (token: string | null) => fetch(base, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      },
-      body,
-      signal
-    })
-    let res = await openStream(getAccessToken())
-    if (res.status === 401) {
-      const refreshed = await refreshSessionAccessToken()
-      if (refreshed) res = await openStream(refreshed)
-    }
+    const login = getLoginId()
+    const res = await fetchWithSession(path, { method: 'POST', body: JSON.stringify(opts), signal })
     if (!res.ok) throw await responseError(res)
     if (!res.body) throw new GenerationError('empty_stream', '生成服务没有返回数据流')
 
@@ -398,6 +384,7 @@ export async function sseStream(
     let buffer = ''
     for (;;) {
       const { value, done } = await reader.read()
+      assertCurrentLogin(login)
       buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
       const frames = buffer.split('\n\n')
       buffer = frames.pop() ?? ''
