@@ -1,7 +1,7 @@
 """
 pgvector L3 向量召回的集成测试。
 
-⚠️ 本文件在本次开发中**从未运行过**：需要真实 PostgreSQL + pgvector。
+需要真实 PostgreSQL + pgvector。仅用可预测的查询向量隔离外部网关。
 tests/test_retrieval.py 的 L3 测试只能验证参数校验与短路逻辑，因为 SQLite 上
 embedding 列是 TEXT，`<=>` 运算符不存在。真正的距离计算、排序与阈值裁剪只能在
 这里验证。
@@ -9,9 +9,12 @@ embedding 列是 TEXT，`<=>` 运算符不存在。真正的距离计算、排�
 import pytest
 from sqlalchemy import select
 
+from config import settings
 from db.models_chapter_chunks import ChapterChunk
 from db.models_codex import CodexAlias, CodexEntry
 from db.models_core import Chapter, ChapterBody, Project, User
+from services.chapter_chunks import embed_pending_chapter_chunks
+from services.codex_embedding import embed_codex_entry, entry_embedding_text
 from services.retrieval import ConsistencyRetrieval
 from tests.integration.conftest import requires_postgres
 
@@ -104,11 +107,15 @@ async def seeded(pg_session):
                 status="confirmed",
                 ref_chapters=[],
                 conflicts=[],
-                embedding=embedding,
             )
         )
     await pg_session.flush()
     pg_session.add(CodexAlias(entry_id="cx_near", alias="近似角色"))
+    await pg_session.flush()
+    for entry_id, _, _, embedding in entries:
+        entry = await pg_session.get(CodexEntry, entry_id)
+        text = await entry_embedding_text(pg_session, entry)
+        await embed_codex_entry(pg_session, StubEmbeddingProvider({text: embedding}), entry)
     await pg_session.commit()
     return pg_session
 
@@ -171,7 +178,20 @@ async def test_l3_exclusion_list_is_applied(seeded):
         seeded, "proj_pg", "查询", top_k=5, threshold=0.0, exclude_entry_ids=["cx_near"]
     )
 
-    assert "cx_near" not in [row["entry_id"] for row in results]
+    assert [row["entry_id"] for row in results] == ["cx_mid", "cx_far"]
+
+
+async def test_l3_ignores_changed_text_and_other_model_spaces(seeded):
+    near = await seeded.get(CodexEntry, "cx_near")
+    near.embedding_text_hash = None
+    mid = await seeded.get(CodexEntry, "cx_mid")
+    mid.embedding_space_id = "previous-model"
+    await seeded.commit()
+    retrieval = ConsistencyRetrieval(StubEmbeddingProvider({"查询": unit_vector(0)}))
+    results = await retrieval.retrieve_similar_entities_l3(
+        seeded, "proj_pg", "查询", top_k=5, threshold=0.0
+    )
+    assert [row["entry_id"] for row in results] == ["cx_far"]
 
 
 async def test_entries_without_embedding_are_skipped(seeded):
@@ -197,7 +217,7 @@ async def test_entries_without_embedding_are_skipped(seeded):
         seeded, "proj_pg", "查询", top_k=10, threshold=0.0
     )
 
-    assert "cx_novec" not in [row["entry_id"] for row in results]
+    assert [row["entry_id"] for row in results] == ["cx_near", "cx_mid", "cx_far"]
 
 
 async def test_resolve_entity_falls_back_to_vector_search(seeded):
@@ -246,11 +266,14 @@ async def seeded_with_pending(seeded):
             status="pending",
             ref_chapters=[],
             conflicts=[],
-            embedding=unit_vector(0),  # 与查询向量完全一致，距离 0
         )
     )
     await seeded.flush()
     seeded.add(CodexAlias(entry_id="cx_pending", alias="待确认角色"))
+    await seeded.flush()
+    entry = await seeded.get(CodexEntry, "cx_pending")
+    text = await entry_embedding_text(seeded, entry)
+    await embed_codex_entry(seeded, StubEmbeddingProvider({text: unit_vector(0)}), entry)
     await seeded.commit()
     return seeded
 
@@ -267,7 +290,7 @@ async def test_l3_excludes_pending_entries_by_default(seeded_with_pending):
         seeded_with_pending, "proj_pg", "查询", top_k=10, threshold=0.0
     )
 
-    assert "cx_pending" not in [row["entry_id"] for row in results]
+    assert [row["entry_id"] for row in results] == ["cx_near", "cx_mid", "cx_far"]
 
 
 async def test_chapter_chunk_retrieval_excludes_historical_body_revisions(seeded):
@@ -287,6 +310,7 @@ async def test_chapter_chunk_retrieval_excludes_historical_body_revisions(seeded
                 content_hash="old-hash",
                 embedding=unit_vector(0),
                 embedding_text_hash="old-hash",
+                embedding_space_id=settings.embedding_space_id,
                 status="ready",
             ),
             ChapterChunk(
@@ -300,12 +324,14 @@ async def test_chapter_chunk_retrieval_excludes_historical_body_revisions(seeded
                 paragraph_ids=["current"],
                 content_text="当前版本事实",
                 content_hash="current-hash",
-                embedding=unit_vector(0),
-                embedding_text_hash="current-hash",
-                status="ready",
+                status="pending",
             ),
         ]
     )
+    await seeded.flush()
+    assert await embed_pending_chapter_chunks(
+        seeded, StubEmbeddingProvider({"当前版本事实": unit_vector(0)}), project_id="proj_pg"
+    ) == 1
     await seeded.commit()
     retrieval = ConsistencyRetrieval(StubEmbeddingProvider({"查询": unit_vector(0)}))
     results = await retrieval.retrieve_chapter_chunks_l3(
