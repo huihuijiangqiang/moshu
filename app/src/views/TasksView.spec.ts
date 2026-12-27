@@ -53,7 +53,7 @@ describe('TasksView', () => {
     const wrapper = mount(TasksView)
     await flushPromises()
     expect(wrapper.text()).toContain('第 1 章 · 开篇')
-    expect(wrapper.findAll('.count-block')[3]!.text()).toContain('140')
+    expect(wrapper.findAll('.count-block').find((tab) => tab.text().includes('已结束'))!.text()).toContain('140')
     await wrapper.get('.tasks-pages button:last-child').trigger('click')
     await flushPromises()
     expect(overview.mock.lastCall?.[0]).toMatchObject({ offset: 25 })
@@ -70,10 +70,34 @@ describe('TasksView', () => {
     await flushPromises()
     expect(wrapper.text()).not.toContain('第一本')
     expect(wrapper.text()).toContain('没有符合条件的任务')
-    await wrapper.findAll('.count-block')[2]!.trigger('click')
+    await wrapper.findAll('.count-block').find((tab) => tab.text().includes('需要处理'))!.trigger('click')
     expect(overview.mock.lastCall?.[0]).toMatchObject({ state: 'failed', offset: 0 })
     await wrapper.get('.tasks-search button').trigger('click')
     expect(overview.mock.lastCall?.[0]).toMatchObject({ state: 'all', kind: '', q: '' })
+    wrapper.unmount()
+  })
+
+  it('lists only pending drafts for review and never retries a generation to open them', async () => {
+    const result = {
+      counts: { total: 151, running: 0, queued: 0, failed: 10, succeeded: 120, cancelled: 20, review: 1 },
+      items: [], total_matching: 151, limit: 25, offset: 0, has_more: true
+    }
+    overview.mockResolvedValueOnce(result).mockResolvedValueOnce({
+      ...result, total_matching: 1, has_more: false,
+      items: [{ id: 'generation:pending', kind: 'generation', title: '正文生成', project_title: '春日记',
+        chapter_index: 2, state: 'review', updated_at: '', progress: 100,
+        open_path: '/projects/p1/write?chapter=c2&draft=pending' }]
+    })
+    const wrapper = mount(TasksView)
+    await flushPromises()
+    const tab = wrapper.findAll('.count-block').find((item) => item.text().includes('待采纳'))!
+    expect(tab.get('strong').text()).toBe('1')
+    await tab.trigger('click')
+    await flushPromises()
+    expect(overview.mock.lastCall?.[0]).toMatchObject({ state: 'review', offset: 0 })
+    expect(tab.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('.task-actions button').text()).toBe('审阅候选')
+    expect(trigger).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

@@ -146,6 +146,10 @@ async def test_task_links_respect_assignments_and_draft_state(
             readable = user == "user_a" and status in ("ready", "failed")
             assert ("&draft=" in item["open_path"]) == readable
             assert bool(item["retry"]) == (readable and status == "failed")
+        pending = await app_client.get("/tasks/overview?state=review", headers=auth_headers(user))
+        assert pending.json()["counts"]["review"] == (1 if user == "user_a" else 0)
+        expected = ["generation:d_ready"] if user == "user_a" else []
+        assert [row["id"] for row in pending.json()["items"]] == expected
 
 
 async def test_full_counts_search_pagination_and_team_retries(
@@ -195,7 +199,7 @@ async def test_full_counts_search_pagination_and_team_retries(
         return response.json()
 
     first = await load(limit=2)
-    assert first["counts"] == dict(total=11, cancelled=1, succeeded=8, failed=2, running=0, queued=0)
+    assert first["counts"] == dict(total=11, cancelled=1, succeeded=8, failed=2, running=0, queued=0, review=0)
     assert first["total_matching"] == 11 and first["has_more"]
     rows = []
     for offset in range(0, 11, 2):

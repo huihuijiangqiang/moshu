@@ -27,7 +27,7 @@ let request: AbortController | undefined
 let disposed = false
 
 const stateLabel: Record<TaskState, string> = {
-  queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已撤回'
+  queued: '排队中', running: '运行中', review: '待采纳', succeeded: '已完成', failed: '失败', cancelled: '已撤回'
 }
 const kindLabel: Record<TaskKind, string> = {
   generation: '正文生成', consistency: '一致性扫描', embedding: '设定索引', outbox: '后台投递'
@@ -38,6 +38,7 @@ const tabs = computed(() => {
   return [
     { id: 'all', title: '全部活动', count: counts.total },
     { id: 'active', title: '进行中', count: counts.queued + counts.running },
+    { id: 'review', title: '待采纳', count: counts.review ?? 0 },
     { id: 'failed', title: '需要处理', count: counts.failed },
     { id: 'finished', title: '已结束', count: counts.succeeded + counts.cancelled }
   ] as const
@@ -232,7 +233,7 @@ onUnmounted(() => {
                 <span v-if="item.progress_label" class="task-progress">{{ item.progress_label }}</span>
                 <span v-if="item.error_detail" class="task-error">{{ item.error_detail }}</span>
                 <span v-else-if="item.state === 'failed' && item.kind === 'generation'" class="task-error">
-                  {{ item.retry ? '生成中断，已保存部分正文。' : '生成未完成，请回到写作台查看。' }}
+                  {{ item.open_path?.includes('&draft=') ? '生成中断，已保留部分候选。' : '生成未完成，当前没有可审阅的残稿。' }}
                 </span>
               </template>
             </div>
@@ -241,7 +242,7 @@ onUnmounted(() => {
               <button v-if="item.retry" class="text-button" type="button" :disabled="!!retrying" @click="askRetry(item)">
                 {{ retrying === item.id ? '处理中…' : item.retry.label }}
               </button>
-              <button v-else-if="item.open_path" class="text-button" type="button" @click="openTask(item)">打开</button>
+              <button v-else-if="item.open_path" class="text-button" type="button" @click="openTask(item)">{{ item.state === 'review' ? '审阅候选' : '打开' }}</button>
             </div>
             <div v-if="pendingRetry?.id === item.id" class="retry-confirm" role="group" aria-label="确认重试" @keydown.esc="pendingRetry = null">
               <span>{{ item.retry?.label }}会调用模型，可能产生费用。</span>
@@ -279,7 +280,7 @@ onUnmounted(() => {
 }
 .tasks-alert { background: var(--alert-soft); color: var(--alert-ink); }
 .tasks-counts {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 20px 0 32px;
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 20px 0 32px;
   border-block: 1px solid var(--line);
 }
 .count-block {
@@ -325,7 +326,11 @@ onUnmounted(() => {
   .task-details { grid-row: 2; }
   .task-time { grid-row: 1; grid-column: 2; text-align: right; }
 }
-@media (max-width: 640px) {
+@media (max-width: 900px) {
+  .count-block { padding: 10px 8px; gap: 4px; }
+  .count-block strong { font-size: 17px; }
+}
+@media (max-width: 720px) {
   .tasks-page { padding: 22px 16px 52px; }
   .tasks-heading { align-items: flex-start; }
   .tasks-heading h1 { font-size: 26px; }
@@ -333,6 +338,7 @@ onUnmounted(() => {
   .tasks-search input { grid-column: 1 / -1; font-size: 16px; }
   .tasks-counts { grid-template-columns: 1fr 1fr; margin: 14px 0 24px; }
   .count-block { min-height: 46px; padding: 10px; }
+  .count-block:first-child { grid-column: 1 / -1; border-bottom: 1px solid var(--line); }
   .task-row { gap: 10px; }
   .task-time { font-size: 12px; }
   .task-title { gap: 8px; flex-wrap: wrap; }

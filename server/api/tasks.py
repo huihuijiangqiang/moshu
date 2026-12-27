@@ -32,7 +32,7 @@ from services.task_errors import public_task_error
 router = APIRouter(tags=["任务中心"])
 
 TaskKind = Literal["generation", "consistency", "embedding", "outbox"]
-TaskState = Literal["queued", "running", "succeeded", "failed", "cancelled"]
+TaskState = Literal["queued", "running", "review", "succeeded", "failed", "cancelled"]
 
 
 class TaskRetry(BaseModel):
@@ -71,6 +71,7 @@ class TaskCounts(BaseModel):
     total: int
     queued: int
     running: int
+    review: int
     succeeded: int
     failed: int
     cancelled: int
@@ -173,7 +174,7 @@ def _event_destination(topic: str, project_id: str, chapter_id: str | None) -> t
     return title, path
 
 
-def _task_index(project_ids: list[str], kind: TaskKind | None, q: str):
+def _task_index(project_ids: list[str], kind: TaskKind | None, q: str, *, reviewable):
     """Use narrow rows for counts and pagination. Load draft content only for the page."""
     draft, run, job, event = GenerationDraft, ConsistencyRun, CodexEmbeddingJob, OutboxEvent
     event_project = event.payload["project_id"].as_string()
@@ -183,6 +184,7 @@ def _task_index(project_ids: list[str], kind: TaskKind | None, q: str):
             literal("generation").label("kind"), draft.id.label("record_id"),
             draft.project_id, draft.chapter_id, draft.updated_at,
             case(
+                (and_(draft.status == "ready", draft.generated_words > 0, reviewable), "review"),
                 (draft.status.in_(("ready", "accepted")), "succeeded"),
                 (draft.status == "failed", "failed"),
                 (draft.status == "rejected", "cancelled"),
@@ -243,7 +245,7 @@ def _task_index(project_ids: list[str], kind: TaskKind | None, q: str):
 async def get_task_overview(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0, le=10_000_000),
-    state: Literal["all", "active", "failed", "finished"] = "all",
+    state: Literal["all", "active", "review", "failed", "finished"] = "all",
     kind: TaskKind | None = None,
     q: str = Query(default="", max_length=200),
     user: User = Depends(get_current_user),
@@ -262,15 +264,22 @@ async def get_task_overview(
         for row in membership_rows
     }
     visible = [pid for pid, grants in permissions.items() if ProjectPermission.VIEW in grants]
-    index = _task_index(visible, kind, q.strip())
-    counts = {key: 0 for key in ("queued", "running", "succeeded", "failed", "cancelled")}
+    editable = [pid for pid, grants in permissions.items() if ProjectPermission.EDIT_BODY in grants]
+    reviewable = GenerationDraft.project_id.in_(editable)
+    if writer_projects:
+        reviewable = and_(reviewable, or_(
+            GenerationDraft.project_id.not_in(writer_projects),
+            func.coalesce(current_assignee_id(GenerationDraft.chapter_id), user.id) == user.id,
+        ))
+    index = _task_index(visible, kind, q.strip(), reviewable=reviewable)
+    counts = {key: 0 for key in ("queued", "running", "review", "succeeded", "failed", "cancelled")}
     if visible:
         counts.update((await db.execute(
             select(index.c.state, func.count()).group_by(index.c.state)
         )).all())
     selected = {
         "all": tuple(counts), "active": ("queued", "running"),
-        "failed": ("failed",), "finished": ("succeeded", "cancelled"),
+        "review": ("review",), "failed": ("failed",), "finished": ("succeeded", "cancelled"),
     }[state]
     total_matching = sum(counts[key] for key in selected)
     page = []
@@ -288,15 +297,12 @@ async def get_task_overview(
 
     items: list[TaskItem] = []
     drafts = (await db.execute(
-        select(GenerationDraft, current_assignee_id(GenerationDraft.chapter_id))
+        select(GenerationDraft, reviewable)
         .where(GenerationDraft.id.in_(keys["generation"]))
     )).all() if keys["generation"] else []
-    for draft, assignee_id in drafts:
+    for draft, can_review in drafts:
         ctx = contexts["generation", draft.id]
         grants = permissions[draft.project_id]
-        can_review = ProjectPermission.EDIT_BODY in grants and (
-            draft.project_id not in writer_projects or assignee_id in (None, user.id)
-        )
         open_path = f"/projects/{_path_segment(draft.project_id)}/write"
         if draft.chapter_id:
             open_path += f"?chapter={_path_segment(draft.chapter_id)}"

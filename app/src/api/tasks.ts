@@ -1,8 +1,8 @@
 import { delay, request, USE_MOCK } from './http'
 
 export type TaskKind = 'generation' | 'consistency' | 'embedding' | 'outbox'
-export type TaskState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
-export type TaskFilter = 'all' | 'active' | 'failed' | 'finished'
+export type TaskState = 'queued' | 'running' | 'review' | 'succeeded' | 'failed' | 'cancelled'
+export type TaskFilter = 'all' | 'active' | 'review' | 'failed' | 'finished'
 export interface TaskQuery {
   limit: number
   offset: number
@@ -47,6 +47,7 @@ export interface TaskOverview {
     total: number
     queued: number
     running: number
+    review: number
     succeeded: number
     failed: number
     cancelled: number
@@ -60,7 +61,7 @@ export interface TaskOverview {
 
 const mockOverview: TaskOverview = {
   generated_at: new Date().toISOString(),
-  counts: { total: 0, queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0 },
+  counts: { total: 0, queued: 0, running: 0, review: 0, succeeded: 0, failed: 0, cancelled: 0 },
   items: [],
   limit: 100,
   offset: 0,
