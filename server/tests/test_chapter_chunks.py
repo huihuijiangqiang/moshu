@@ -11,8 +11,9 @@ from services.providers import MockEmbeddingProvider
 
 
 @pytest.mark.asyncio
-async def test_old_model_chunks_are_hidden_until_reindexed(async_db_session, seed_project, monkeypatch):
-    from services.chapter_chunks import count_current_chapter_chunks, current_chunk_states_by_chapter
+@pytest.mark.parametrize("invalid", ["model", "text", "missing_hash", "missing_vector"])
+async def test_incompatible_chunks_are_hidden_until_reindexed(async_db_session, seed_project, monkeypatch, invalid):
+    from services.chapter_chunks import count_current_chapter_chunks, current_chunk_states_by_chapter, project_chunk_index_status
 
     await seed_project(chapter_ids=("ch_1",))
     body = document(("p1", "林照驾驶救援机甲进入船坞。"))
@@ -22,7 +23,16 @@ async def test_old_model_chunks_are_hidden_until_reindexed(async_db_session, see
                                  content_html="<p>林照驾驶救援机甲进入船坞。</p>", content_json=body,
                                  embedding_provider=MockEmbeddingProvider())
     assert len((await async_db_session.execute(current_chunk_query(project_id="proj_a"))).scalars().all()) == 1
-    monkeypatch.setattr(settings, "embedding_model", "new-local-model")
+    row = await async_db_session.scalar(current_chunk_query(project_id="proj_a"))
+    if invalid == "model":
+        monkeypatch.setattr(settings, "embedding_model", "new-local-model")
+    elif invalid == "missing_vector":
+        row.embedding = None
+    else:
+        row.embedding_text_hash = "before-edit" if invalid == "text" else None
+    await async_db_session.flush()
+    health = await project_chunk_index_status(async_db_session, project_id="proj_a")
+    assert (health.pending, health.ready, health.indexed_chapter_count) == (1, 0, 0)
     assert not (await async_db_session.execute(current_chunk_query(project_id="proj_a"))).scalars().all()
     assert await count_current_chapter_chunks(async_db_session, chapter_id="ch_1", body_rev=1) == {"pending": 1}
     assert await current_chunk_states_by_chapter(async_db_session, project_id="proj_a") == {("ch_1", 1): {"pending"}}

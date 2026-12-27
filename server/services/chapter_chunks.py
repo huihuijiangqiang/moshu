@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Optional
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
@@ -30,6 +30,24 @@ class ProjectChunkIndexStatus:
     stale: int
 
 
+def _compatible_vector():
+    """同模型、同文本才可召回，缺失任一标记都应进入回填队列。"""
+    return and_(
+        ChapterChunk.embedding.is_not(None),
+        ChapterChunk.embedding_space_id.is_not(None),
+        ChapterChunk.embedding_space_id == settings.embedding_space_id,
+        ChapterChunk.embedding_text_hash.is_not(None),
+        ChapterChunk.embedding_text_hash == ChapterChunk.content_hash,
+    )
+
+
+def _effective_status():
+    return case(
+        ((ChapterChunk.status == "ready") & ~_compatible_vector(), "pending"),
+        else_=ChapterChunk.status,
+    )
+
+
 async def project_chunk_index_status(
     db: AsyncSession, *, project_id: str
 ) -> ProjectChunkIndexStatus:
@@ -43,8 +61,8 @@ async def project_chunk_index_status(
         or 0
     )
     current = ChapterChunk.body_rev == ChapterBody.rev
-    compatible = ChapterChunk.embedding_space_id == settings.embedding_space_id
-    incompatible = or_(ChapterChunk.embedding_space_id.is_(None), ~compatible)
+    compatible = _compatible_vector()
+    incompatible = ~compatible
     active = (
         select(
             func.count(ChapterChunk.id),
@@ -83,9 +101,7 @@ async def project_chunk_index_status(
             func.sum(
                 case(
                     (
-                        (ChapterChunk.status != "ready")
-                        | ChapterChunk.embedding.is_(None)
-                        | incompatible,
+                        (ChapterChunk.status != "ready") | incompatible,
                         1,
                     ),
                     else_=0,
@@ -126,7 +142,7 @@ async def current_chunk_states_by_chapter(
 ) -> dict[tuple[str, int], set[str]]:
     """Return only head-revision states; historical rows cannot affect scheduling."""
     result = await db.execute(
-        select(ChapterChunk.chapter_id, ChapterChunk.body_rev, ChapterChunk.status, ChapterChunk.embedding_space_id)
+        select(ChapterChunk.chapter_id, ChapterChunk.body_rev, _effective_status())
         .join(Chapter, Chapter.id == ChapterChunk.chapter_id)
         .join(ChapterBody, ChapterBody.chapter_id == ChapterChunk.chapter_id)
         .where(
@@ -138,9 +154,7 @@ async def current_chunk_states_by_chapter(
         )
     )
     states: dict[tuple[str, int], set[str]] = {}
-    for chapter_id, body_rev, status, space_id in result.all():
-        if status == "ready" and space_id != settings.embedding_space_id:
-            status = "pending"
+    for chapter_id, body_rev, status in result.all():
         states.setdefault((str(chapter_id), int(body_rev)), set()).add(str(status))
     return states
 
@@ -310,7 +324,8 @@ async def replace_chapter_chunks(
             )
             db.add(row)
         else:
-            changed = row.content_hash != digest or row.embedding_space_id != settings.embedding_space_id
+            changed = (row.content_hash != digest or row.embedding_text_hash != digest
+                       or row.embedding_space_id != settings.embedding_space_id)
             row.project_id = project_id
             row.paragraph_start = chunk.start_paragraph
             row.paragraph_end = chunk.end_paragraph
@@ -367,8 +382,7 @@ async def embed_pending_chapter_chunks(
         .where(Chapter.project_id == project_id)
         .where(Chapter.deleted_at.is_(None))
         .where(ChapterChunk.status != "stale")
-        .where(or_(ChapterChunk.embedding.is_(None), ChapterChunk.embedding_space_id.is_(None),
-                   ChapterChunk.embedding_space_id != settings.embedding_space_id))
+        .where(~_compatible_vector())
         .where(ChapterChunk.body_rev == ChapterBody.rev)
         .order_by(ChapterChunk.chapter_id, ChapterChunk.chunk_index)
     )
@@ -420,13 +434,7 @@ async def mark_chapter_chunks_failed(
 
 async def count_current_chapter_chunks(db: AsyncSession, *, chapter_id: str, body_rev: int) -> dict[str, int]:
     """Return index health for a chapter head without loading chunk text."""
-    from sqlalchemy import func
-
-    effective_status = case(
-        ((ChapterChunk.status == "ready") & or_(ChapterChunk.embedding_space_id.is_(None),
-            ChapterChunk.embedding_space_id != settings.embedding_space_id), "pending"),
-        else_=ChapterChunk.status,
-    )
+    effective_status = _effective_status()
     result = await db.execute(
         select(effective_status, func.count(ChapterChunk.id))
         .where(ChapterChunk.chapter_id == chapter_id, ChapterChunk.body_rev == body_rev)
@@ -445,8 +453,7 @@ def current_chunk_query(*, project_id: str, chapter_ids: Optional[Iterable[str]]
         .where(Chapter.project_id == project_id)
         .where(Chapter.deleted_at.is_(None))
         .where(ChapterChunk.status == "ready")
-        .where(ChapterChunk.embedding.is_not(None))
-        .where(ChapterChunk.embedding_space_id == settings.embedding_space_id)
+        .where(_compatible_vector())
         .where(ChapterChunk.body_rev == ChapterBody.rev)
     )
     if chapter_ids is not None:
