@@ -518,6 +518,11 @@ describe('writing reference side panel', () => {
             id: 'quality.report_ending', checkType: 'quality', sourceType: 'quality', sourceId: null,
             label: '章末钩子', status: 'author_review', severity: 'warning',
             message: '章末可能没有落在人物行动上。', expected: [], evidence: []
+          },
+          {
+            id: 'scene', checkType: 'input', sourceType: 'scene', sourceId: null,
+            label: '未创建场景', status: 'attention', severity: 'warning',
+            message: '回退到章纲节点。', expected: [], evidence: []
           }
         ]
       },
@@ -559,6 +564,11 @@ describe('writing reference side panel', () => {
     if (!firstAccept) throw new Error('accept paragraph button not found')
     await firstAccept.trigger('click')
     await flushPromises()
+    expect(wrapper.get('.draft-review-tools').text()).toContain('拒绝待定')
+    await wrapper.get('.draft-review-tools input').setValue(true)
+    expect(wrapper.findAll('.draft-segment')).toHaveLength(1)
+    expect(wrapper.get('.draft-segment').text()).toContain('乙。')
+    await wrapper.get('.draft-review-tools input').setValue(false)
     const secondReject = wrapper.findAll('.draft-segment')[1]!.findAll('button').find((button) => button.text() === '拒绝')
     if (!secondReject) throw new Error('reject paragraph button not found')
     await secondReject.trigger('click')

@@ -330,7 +330,7 @@ describe('mobile writing workspace', () => {
     wrapper.unmount()
   })
 
-  it('recovers when continuing a failed draft is rejected before streaming starts', async () => {
+  it('locates a specific interrupted candidate without starting a new paid request, then handles a failed continuation', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     const pinia = createPinia()
     setActivePinia(pinia)
@@ -363,14 +363,17 @@ describe('mobile writing workspace', () => {
       throw new GenerationError('continuation_not_available', '当前候选已经无法继续，请重新生成')
     })
 
+    vi.mocked(streamChapter).mockClear()
+    await router.push({ query: { chapter: chapterId, draft: summary.id, autoGenerate: '1' } })
     const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
     await flushPromises()
     await vi.waitFor(() => expect(wrapper.find('.workspace-loading').exists()).toBe(false))
-    const draftsTab = wrapper.findAll('.wk-tab').find((button) => button.text().includes('候选'))
-    if (!draftsTab) throw new Error('draft tab not found')
-    await draftsTab.trigger('click')
-    await wrapper.get('.draft-row').trigger('click')
-    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.find('.draft-detail').exists()).toBe(true))
+    expect(generationDraftApi.get).toHaveBeenCalledWith('draft-interrupted')
+    expect(wrapper.get('.draft-detail').text()).toContain('雨声压住了院外的脚步。')
+    expect(router.currentRoute.value.query.draft).toBeUndefined()
+    expect(streamChapter).not.toHaveBeenCalled()
+    expect(continuation).not.toHaveBeenCalled()
     const continueButton = wrapper.findAll('.draft-actions button').find((button) => button.text() === '从末尾继续')
     if (!continueButton) throw new Error('continue button not found')
     await continueButton.trigger('click')

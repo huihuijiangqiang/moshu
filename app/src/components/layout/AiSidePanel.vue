@@ -726,18 +726,33 @@ function openFullReference(entry: CodexEntry) {
 }
 
 let draftRequest = 0
+const showPendingOnly = ref(false)
+const reviewSegments = computed(() => {
+  const segments = selectedDraft.value?.segments ?? []
+  return showPendingOnly.value ? segments.filter(segment => segment.decision === 'pending') : segments
+})
+
+watch(() => selectedDraft.value?.review.pending, count => {
+  if (!count) showPendingOnly.value = false
+})
+
 async function openDraft(draft: Pick<GenerationDraftSummary, 'id'>) {
   const sequence = ++draftRequest
   const chapter = project.activeId
   openTab('drafts')
+  showPendingOnly.value = false
   selectedDraft.value = null
   draftDetailLoading.value = true
   draftDetailError.value = ''
   try {
     const data = await generationDraftApi.get(draft.id)
     if (sequence !== draftRequest || project.activeId !== chapter) return
-    if (data.chapterId !== chapter || data.id !== draft.id) {
+    if (data.chapterId !== chapter || data.id !== draft.id || data.projectId !== project.loadedProjectId) {
       draftDetailError.value = '这份候选不属于当前章节。'
+      return
+    }
+    if (data.status === 'accepted' || data.status === 'rejected') {
+      draftDetailError.value = data.status === 'accepted' ? '这份候选已经采纳，请核对当前正文。' : '这份候选已经舍弃。'
       return
     }
     selectedDraft.value = data
@@ -769,7 +784,7 @@ const acceptedDraftContent = computed(() => selectedDraft.value?.segments
   .join('\n') ?? '')
 
 const selectedDraftWarnings = computed(() => selectedDraft.value?.coverage?.checks.filter(
-  (check) => check.severity === 'warning' && ['attention', 'author_review'].includes(check.status)
+  (check) => check.checkType === 'quality' && check.severity === 'warning' && ['attention', 'author_review'].includes(check.status)
 ) ?? [])
 
 // The API deliberately bounds one review request so an accidental click on
@@ -813,7 +828,8 @@ async function decideDraftSegments(segmentIds: string[], decision: GenerationDra
 }
 
 function decideAllDraftSegments(decision: Exclude<GenerationDraftDecision, 'pending'>) {
-  const ids = selectedDraft.value?.segments.map((segment) => segment.id) ?? []
+  // 批量操作只处理待定段落，不推翻已经做出的逐段决定。
+  const ids = selectedDraft.value?.segments.filter(segment => segment.decision === 'pending').map(segment => segment.id) ?? []
   void decideDraftSegments(ids, decision)
 }
 
@@ -1151,12 +1167,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           {{ selectedDraft.generatedWords }} 字 · {{ draftTime(selectedDraft.createdAt) }} ·
           {{ selectedDraft.review.accepted }} 接受 / {{ selectedDraft.review.rejected }} 拒绝 / {{ selectedDraft.review.pending }} 待定
         </div>
-        <section v-if="selectedDraftWarnings.length" class="draft-quality" aria-label="采纳前质量检查">
-          <div class="draft-quality-head">
+        <details v-if="selectedDraftWarnings.length" class="draft-quality" aria-label="采纳前质量检查" open>
+          <summary class="draft-quality-head">
             <strong>采纳前检查</strong>
             <span>{{ selectedDraftWarnings.length }} 项需复核</span>
-          </div>
-          <p>候选已保存。请核对提示，再选择保留哪些段落。审阅不会重新生成。</p>
+          </summary>
+          <p>候选已保存，审阅不会重新生成。</p>
           <ul>
             <li v-for="check in selectedDraftWarnings" :key="check.id">
               <strong>{{ check.label }}</strong>
@@ -1164,14 +1180,15 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
               <small v-if="check.evidence.length">{{ check.evidence.slice(0, 3).join(' · ') }}</small>
             </li>
           </ul>
-        </section>
-        <div v-if="selectedDraft.segments.length" class="draft-review-tools">
-          <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('accepted')">全部接受</button>
-          <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('rejected')">全部拒绝</button>
+        </details>
+        <div v-if="selectedDraft.review.pending" class="draft-review-tools">
+          <label v-if="selectedDraft.review.pending < selectedDraft.segments.length"><input v-model="showPendingOnly" type="checkbox">只看待定</label>
+          <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('accepted')">{{ selectedDraft.review.pending === selectedDraft.segments.length ? '全部接受' : '接受待定' }}</button>
+          <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('rejected')">{{ selectedDraft.review.pending === selectedDraft.segments.length ? '全部拒绝' : '拒绝待定' }}</button>
         </div>
         <div v-if="selectedDraft.segments.length" class="draft-segments" aria-label="候选段落审阅">
           <article
-            v-for="segment in selectedDraft.segments"
+            v-for="segment in reviewSegments"
             :key="segment.id"
             class="draft-segment"
             :data-decision="segment.decision"
@@ -1226,8 +1243,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
       <div v-else>
         <p v-if="props.draftsLoading || draftDetailLoading" class="draft-state">正在读取候选…</p>
         <p v-else-if="props.draftsError" class="draft-state draft-state-error" role="alert">候选暂时无法读取，请刷新重试。</p>
-        <p v-else-if="draftDetailError" class="draft-state draft-state-error">{{ draftDetailError }}</p>
         <template v-else>
+          <p v-if="draftDetailError" class="draft-state draft-state-error" role="alert">{{ draftDetailError }}</p>
           <button
             v-for="draft in props.drafts"
             :key="draft.id"
@@ -1620,15 +1637,17 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .draft-state-error { color: var(--alert-ink); }
 .draft-detail { display: grid; gap: var(--u3); padding: var(--u3); }
 .draft-quality { padding: var(--u3); color: var(--alert-ink); background: var(--alert-soft); border-left: 3px solid var(--alert); }
-.draft-quality-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--u2); }
+.draft-quality-head { display: flex; align-items: baseline; gap: var(--u2); cursor: pointer; }
+.draft-quality-head::after { content: '展开'; color: var(--ink-3); margin-left: auto; font-size: var(--fs-xs); }
+.draft-quality[open] .draft-quality-head::after { content: '收起'; }
 .draft-quality-head strong { font-size: var(--fs-sm); }
 .draft-quality p { margin: 8px 0; font-size: 13px; line-height: 1.65; }
-.draft-quality-head span { color: var(--ink-3); font: 10px/1.4 var(--font-mono); }
+.draft-quality-head span { color: var(--ink-3); font-size: var(--fs-sm); }
 .draft-quality ul { display: grid; gap: var(--u2); margin: var(--u2) 0 0; padding: 0; list-style: none; }
 .draft-quality li { display: grid; gap: 2px; padding-top: var(--u2); border-top: var(--hair) solid var(--line-strong); }
-.draft-quality li strong { font-size: var(--fs-xs); }
-.draft-quality li span { color: var(--ink-2); font-size: var(--fs-xs); line-height: 1.6; }
-.draft-quality li small { color: var(--ink-4); font: 10px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+.draft-quality li strong { font-size: var(--fs-sm); }
+.draft-quality li span { color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.65; }
+.draft-quality li small { color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.6; overflow-wrap: anywhere; }
 .draft-back {
   justify-self: start;
   padding: 0;
@@ -1650,6 +1669,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
   border-bottom: var(--hair) solid var(--line);
 }
 .draft-review-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--u2); }
+.draft-review-tools label { display: flex; align-items: center; gap: 5px; margin-right: auto; color: var(--ink-2); font-size: var(--fs-sm); }
+.draft-review-tools input { accent-color: var(--primary); }
 .draft-segments { display: grid; gap: var(--u2); max-height: min(52vh, 520px); overflow: auto; }
 .draft-segment {
   display: grid;
@@ -1692,7 +1713,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .long-generation-actions { display: flex; flex-wrap: wrap; gap: var(--u2); }
 @media (max-width: 420px) { .long-generation-fields { grid-template-columns: 1fr; } }
 .draft-warning { margin: 0; color: var(--alert-ink); font-size: var(--fs-sm); line-height: 1.6; }
-.draft-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--u2); }
+.draft-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--u2); position: sticky; bottom: 0; padding: var(--u3) 0; border-top: var(--hair) solid var(--line); background: var(--panel); }
+.draft-actions .wk-btn { min-height: 32px; font-size: var(--fs-sm); }
 .generation-recovery {
   display: grid;
   gap: 7px;

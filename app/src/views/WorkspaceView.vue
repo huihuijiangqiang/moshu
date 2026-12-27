@@ -132,6 +132,7 @@ const {
 } = useAutosave(chapterId, html)
 
 const requestedChapterId = computed(() => typeof route.query.chapter === 'string' ? route.query.chapter : null)
+const requestedDraftId = computed(() => typeof route.query.draft === 'string' ? route.query.draft : null)
 const requestedSceneId = computed(() => typeof route.query.scene === 'string' ? route.query.scene : null)
 const autoGenerateRequested = computed(() => route.query.autoGenerate === '1')
 const projectId = computed(() => store.project?.id)
@@ -186,7 +187,7 @@ function highlightSentenceParagraph(paragraphId: string) {
 
 // 切章或跨页打开指定章节：正文返回后再写入同一个编辑器实例。
 watch(
-  [() => store.activeId, () => store.chapters.length, requestedChapterId, requestedSceneId, () => route.path, projectId, bodyAttempt],
+  [() => store.activeId, () => store.chapters.length, requestedChapterId, requestedSceneId, () => route.path, projectId, bodyAttempt, requestedDraftId],
   async ([activeId, , requestedId, requestedScene]) => {
     if (route.path !== toProject('write') || projectId.value !== route.params.projectId || !activeId) {
       chapterLoadSequence++
@@ -291,11 +292,13 @@ watch(
 
     // 查询参数只负责一次跨页定位，消费后移除，避免用户在章节栏切换时被拉回旧章节。
     if (requestedId === id) {
-      const shouldAutoGenerate = autoGenerateRequested.value
+      const draftId = requestedDraftId.value
+      const shouldAutoGenerate = !draftId && autoGenerateRequested.value
         && !hasRenderableChapterContent(content)
         && (store.chapters.find((chapter) => chapter.id === id)?.outline.length ?? 0) > 0
       const query = { ...route.query }
       delete query.chapter
+      delete query.draft
       delete query.scene
       delete query.paragraph
       delete query.start
@@ -310,7 +313,16 @@ watch(
         suppressRouteCleanupWatch = false
       }
       if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
-      if (rewriteSelection) runInline('改写语气')
+      if (draftId) {
+        if (mobileReadOnly.value) {
+          chapterActionError.value = '已定位到候选所在章节。请在桌面端审阅候选，当前只读。'
+        } else if (/^[a-zA-Z0-9_-]{1,32}$/.test(draftId)) {
+          await showDraftReview(draftId)
+        } else {
+          chapterActionError.value = '候选链接无效，请从候选列表重新打开。'
+        }
+      }
+      else if (rewriteSelection) runInline('改写语气')
       else if (shouldAutoGenerate) {
         void generateWhenEditorReady({
           targetWords: 3000,
