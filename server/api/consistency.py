@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import ProjectPermission, get_current_user, verify_project_permission
@@ -17,7 +17,9 @@ from db.models_core import Chapter, ChapterBody, User
 from db.models_guard import Foreshadow, GuardIssue
 from db.session import get_db
 from services.consistency import PIPELINE_VERSION, get_or_create_run
+from services.exporting import html_to_text
 from services.outbox import OutboxService
+from services.task_errors import public_task_error
 from services.temporal_decisions import (
     TemporalClaimNotFoundError,
     TemporalDecisionConflictError,
@@ -67,8 +69,9 @@ class ConsistencyStatusResponse(BaseModel):
 
 class ScanRequest(BaseModel):
     chapter_id: str
-    body_rev: int
+    body_rev: int = Field(gt=0)
     trigger: str = "manual_scan"
+    retry_failed_only: bool = False
 
 
 class ScanResponse(BaseModel):
@@ -145,6 +148,12 @@ class ResolveIssueRequest(BaseModel):
 class ProjectScanResponse(BaseModel):
     queued: int
     run_ids: list[int]
+
+
+class FailedScanBatch(BaseModel):
+    """Only retry the exact failed revisions confirmed by the author."""
+
+    failed_revisions: dict[str, int] = Field(min_length=1, max_length=10)
 
 
 class TimelineReflowResponse(BaseModel):
@@ -339,6 +348,7 @@ async def prepare_manual_run(
     project_id: str,
     chapter_id: str,
     body_rev: int,
+    retry_failed_only: bool = False,
 ) -> tuple[int, bool]:
     """Return ``(run_id, should_enqueue)`` for a manual current-revision scan.
 
@@ -351,9 +361,11 @@ async def prepare_manual_run(
             ConsistencyRun.chapter_id == chapter_id,
             ConsistencyRun.body_rev == body_rev,
             ConsistencyRun.pipeline_version == PIPELINE_VERSION,
-        )
+        ).with_for_update()
     )
     existing = result.scalar_one_or_none()
+    if retry_failed_only and (existing is None or existing.status != "failed"):
+        return (existing.id if existing else 0), False
     if existing is None:
         return (
             await get_or_create_run(
@@ -433,7 +445,7 @@ async def get_consistency_status(
         started_at=run.started_at.isoformat() if run.started_at else None,
         finished_at=run.finished_at.isoformat() if run.finished_at else None,
         error_code=run.error_code,
-        error_detail=run.error_detail,
+        error_detail=public_task_error(run.error_detail),
     )
 
 
@@ -454,12 +466,25 @@ async def trigger_consistency_scan(
 
     await verify_project_permission(chapter.project_id, ProjectPermission.RUN_GUARD, user, db)
 
+    body = (await db.execute(
+        select(ChapterBody.rev, ChapterBody.content_html)
+        .where(ChapterBody.chapter_id == chapter.id)
+        .with_for_update()
+    )).one_or_none()
+    if not body or body.rev != request.body_rev:
+        raise HTTPException(status_code=409, detail="正文版本已变更，请刷新后再扫描。")
+    if not html_to_text(body.content_html).strip():
+        raise HTTPException(status_code=422, detail="本章尚无正文，请先写入内容。")
+
     run_id, should_enqueue = await prepare_manual_run(
         db,
         project_id=chapter.project_id,
         chapter_id=request.chapter_id,
         body_rev=request.body_rev,
+        retry_failed_only=request.retry_failed_only,
     )
+    if request.retry_failed_only and not should_enqueue:
+        raise HTTPException(status_code=409, detail="这次扫描已不在失败状态，请刷新任务列表。")
 
     if should_enqueue:
         await OutboxService.enqueue(
@@ -490,38 +515,48 @@ async def trigger_consistency_scan(
 @router.post("/projects/{project_id}/scan", response_model=ProjectScanResponse)
 async def trigger_project_scan(
     project_id: str,
+    request: FailedScanBatch | None = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """把作品内所有已有正文的当前版本加入一致性扫描队列。"""
     await verify_project_permission(project_id, ProjectPermission.RUN_GUARD, user, db)
-    result = await db.execute(
-        select(Chapter, ChapterBody)
+    statement = (
+        select(Chapter.id, ChapterBody.rev, ChapterBody.content_html)
         .join(ChapterBody, ChapterBody.chapter_id == Chapter.id)
         .where(Chapter.project_id == project_id, Chapter.deleted_at.is_(None), ChapterBody.rev > 0)
-        .order_by(Chapter.idx)
+        .order_by(Chapter.idx, Chapter.id)
+        .with_for_update(of=ChapterBody)
     )
+    if request:
+        statement = statement.where(Chapter.id.in_(request.failed_revisions))
+    result = await db.execute(statement)
 
     run_ids: list[int] = []
-    for chapter, body in result.all():
+    for chapter_id, rev, html in result:
+        if request and request.failed_revisions.get(chapter_id) != rev:
+            continue
+        if not html_to_text(html).strip():
+            continue
         run_id, should_enqueue = await prepare_manual_run(
             db,
             project_id=project_id,
-            chapter_id=chapter.id,
-            body_rev=body.rev,
+            chapter_id=chapter_id,
+            body_rev=rev,
+            retry_failed_only=request is not None,
         )
         if not should_enqueue:
             continue
         await OutboxService.enqueue(
             db,
             topic="consistency.manual_scan",
-            aggregate_id=f"{chapter.id}:{body.rev}:{uuid4().hex}",
-            aggregate_rev=body.rev,
+            aggregate_id=f"{chapter_id}:{rev}:{uuid4().hex}",
+            aggregate_rev=rev,
             payload={
                 "run_id": run_id,
                 "project_id": project_id,
-                "chapter_id": chapter.id,
-                "body_rev": body.rev,
+                "chapter_id": chapter_id,
+                "body_rev": rev,
                 "trigger": "manual_scan",
             },
         )
@@ -731,28 +766,33 @@ async def get_project_consistency_overview(
     result = await db.execute(
         select(ConsistencyRun, Chapter)
         .join(Chapter, Chapter.id == ConsistencyRun.chapter_id)
-        .where(ConsistencyRun.project_id == project_id, Chapter.deleted_at.is_(None))
-        .order_by(ConsistencyRun.chapter_id, ConsistencyRun.body_rev.desc(), ConsistencyRun.id.desc())
+        .join(ChapterBody, ChapterBody.chapter_id == Chapter.id)
+        .where(
+            ConsistencyRun.project_id == project_id,
+            Chapter.project_id == project_id,
+            Chapter.deleted_at.is_(None),
+            ConsistencyRun.body_rev == ChapterBody.rev,
+            ConsistencyRun.pipeline_version == PIPELINE_VERSION,
+        )
+        .order_by(Chapter.idx, Chapter.id)
     )
-    latest_by_chapter: dict[str, tuple[ConsistencyRun, Chapter]] = {}
-    for run, chapter in result.all():
-        latest_by_chapter.setdefault(run.chapter_id, (run, chapter))
-
-    rows = sorted(latest_by_chapter.values(), key=lambda item: item[1].idx)
+    rows = result.all()
     queued = sum(run.status == "pending" for run, _ in rows)
     running = sum(run.status in {"extracting", "summarizing", "scanning"} for run, _ in rows)
     completed = sum(run.status == "completed" for run, _ in rows)
     failed = sum(run.status == "failed" for run, _ in rows)
 
-    outbox_result = await db.execute(
-        select(OutboxEvent).where(OutboxEvent.topic.in_(("chapter.body_saved", "consistency.manual_scan")))
-    )
-    project_events = [
-        event for event in outbox_result.scalars().all()
-        if isinstance(event.payload, dict) and event.payload.get("project_id") == project_id
-    ]
-    outbox_pending = sum(event.status in {"pending", "dispatching"} for event in project_events)
-    outbox_dead_letter = sum(event.status == "dead_letter" for event in project_events)
+    event_counts = dict((await db.execute(
+        select(OutboxEvent.status, func.count())
+        .where(
+            OutboxEvent.topic.in_(("chapter.body_saved", "consistency.manual_scan")),
+            OutboxEvent.payload["project_id"].as_string() == project_id,
+            OutboxEvent.status.in_(("pending", "dispatching", "dead_letter")),
+        )
+        .group_by(OutboxEvent.status)
+    )).all())
+    outbox_pending = event_counts.get("pending", 0) + event_counts.get("dispatching", 0)
+    outbox_dead_letter = event_counts.get("dead_letter", 0)
 
     latest_activity = max((run.updated_at for run, _ in rows), default=None)
     if running:
@@ -788,7 +828,7 @@ async def get_project_consistency_overview(
                     scan=run.scan_state,
                 ),
                 error_code=run.error_code,
-                error_detail=run.error_detail,
+                error_detail=public_task_error(run.error_detail),
                 updated_at=run.updated_at.isoformat(),
             )
             for run, chapter in rows

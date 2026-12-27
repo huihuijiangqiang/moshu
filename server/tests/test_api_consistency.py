@@ -833,6 +833,67 @@ async def test_status_endpoint_reports_the_root_cause_of_a_failure(
 
     body = response.json()
     assert body["error_code"] == "summary_error"
-    assert body["error_detail"] == "summary gateway down"
+    assert body["error_detail"] == "上游服务暂时不可用，请稍后重试。"
     assert body["phases"]["summary"] == "failed", "看得出是哪一条支线拖垮了 run"
     assert body["phases"]["scan"] == "succeeded"
+
+
+async def test_retry_only_current_failed_revisions_never_requeues_success(
+    app_client, async_db_session, seed_project, make_run, make_chapter, auth_headers
+):
+    await seed_project()
+    headers = auth_headers("user_a")
+    db = async_db_session
+    db.add(make_chapter("ch_b", project_id="proj_a", idx=2048))
+    await db.flush()
+    for chapter_id in ("ch_a", "ch_b"):
+        db.add(ChapterBody(chapter_id=chapter_id, content_html="<p>正文</p>", content_json={}, rev=2))
+    db.add_all([
+        make_run(project_id="proj_a", chapter_id="ch_a", body_rev=1, status="failed"),
+        make_run(project_id="proj_a", chapter_id="ch_a", body_rev=2, status="failed",
+                 error_detail="502 https://private.invalid/ abc 原文"),
+        make_run(project_id="proj_a", chapter_id="ch_b", body_rev=2, status="completed",
+                 extract_state="succeeded", summary_state="succeeded", scan_state="succeeded"),
+    ])
+    await db.commit()
+    overview = await app_client.get("/consistency/projects/proj_a/overview", headers=headers)
+    assert overview.json()["failed"] == 1
+    assert "private" not in overview.text and "原文" not in overview.text
+    for chapter, rev in [("ch_a", 1), ("ch_b", 2)]:
+        stale = await app_client.post("/consistency/scan", headers=headers, json={
+            "chapter_id": chapter, "body_rev": rev, "retry_failed_only": True,
+        })
+        assert stale.status_code == 409
+
+    path = "/consistency/projects/proj_a/scan"
+    for invalid in [{}, {"failed_revisions": {}}, {"failed_revisions": {str(i): 1 for i in range(11)}}]:
+        assert (await app_client.post(path, headers=headers, json=invalid)).status_code == 422
+    for revisions, expected in [({"ch_a": 1, "ch_b": 2}, 0), ({"ch_a": 2, "ch_b": 2}, 1), ({"ch_a": 2}, 0)]:
+        response = await app_client.post(path, headers=headers, json={"failed_revisions": revisions})
+        assert response.status_code == 200, response.text
+        assert response.json()["queued"] == expected
+    event = (await db.scalars(select(OutboxEvent))).one()
+    assert event.payload["chapter_id"] == "ch_a"
+    assert event.payload["body_rev"] == 2
+
+
+async def test_manual_scan_rejects_empty_body_and_deduplicates_retries(
+    app_client, async_db_session, seed_project, make_run, auth_headers
+):
+    await seed_project()
+    headers = auth_headers("user_a")
+    db = async_db_session
+    body = ChapterBody(chapter_id="ch_a", rev=2, content_html="<p><br></p>", content_json={})
+    db.add(body)
+    db.add(make_run(project_id="proj_a", chapter_id="ch_a", body_rev=2, status="failed"))
+    await db.commit()
+    request = {"chapter_id": "ch_a", "body_rev": 2, "retry_failed_only": True}
+    assert (await app_client.post("/consistency/scan", headers=headers, json=request)).status_code == 422
+    batch = await app_client.post("/consistency/projects/proj_a/scan", headers=headers)
+    assert batch.json()["queued"] == 0
+    body.content_html = "<p>回身关上了门。</p>"
+    await db.commit()
+    for code in [200, 409]:
+        response = await app_client.post("/consistency/scan", headers=headers, json=request)
+        assert response.status_code == code, response.text
+    assert len((await db.scalars(select(OutboxEvent))).all()) == 1
