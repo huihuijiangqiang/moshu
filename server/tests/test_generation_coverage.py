@@ -344,6 +344,42 @@ def test_concrete_countdown_after_a_character_realization_remains_a_hook():
     assert "总结式收尾：否" in check["evidence"]
 
 
+def test_decreasing_clock_with_an_unresolved_consequence_is_a_live_hook():
+    for ending in [
+        "限制令已生效。\n【距封港：01:00:00】\n【00:59:59】",
+        "【距氧气耗尽 02：30】\n【02：29】",
+    ]:
+        text = "她把探针放回盒里。" * 42 + ending
+        for checks, expected in [
+            ([], "quality.chapter_hook_presence"),
+            ([{"id": "scene.hook", "checkType": "requirement", "semanticType": "hook", "expected": ["时限"]}], "quality.chapter_hook"),
+        ]:
+            report = assess_draft_coverage({"task": "chapter", "checks": checks}, text)
+            check = next(item for item in report["checks"] if item["id"] == expected)
+            assert check["status"] == "evidence_found"
+            assert any("倒计时" in item and "→" in item for item in check["evidence"])
+        assert extract_dramatic_fingerprint(text)["hookType"] == "倒计时"
+
+
+def test_neutral_or_inactive_clocks_do_not_dismiss_a_hook_warning():
+    for ending in [
+        "墙上挂着两只钟。14:00:00，13:59:59。",
+        "下一次日出倒计时。03:50，03:49。",
+        "计划模拟自毁倒计时。00:08，00:07。",
+        "距停航 03:00:00。",
+        "距停航 03:00:00，03:00:01。",
+        "距停航 03:00:00，03:00:00。",
+        "距停航 03:00:00，02:59:59。她平安回家了。",
+        "距停航 03:00:00，01:59:59。",
+        "距停航 00:00:01，00:00:00。",
+    ]:
+        text = "她把探针放回盒里。" * 42 + ending
+        report = assess_draft_coverage({"task": "chapter", "checks": []}, text)
+        check = next(item for item in report["checks"] if item["id"] == "quality.chapter_hook_presence")
+        assert check["status"] == "author_review", ending
+        assert extract_dramatic_fingerprint(text)["hookType"] != "倒计时", ending
+
+
 def test_a_stare_without_consequence_is_not_a_hook():
     text = "沈禾撕掉旧契，放弃退路，代价是祖宅被扣。" * 50
     text += "林谨言站在门边，盯着她。"

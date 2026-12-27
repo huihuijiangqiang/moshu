@@ -385,6 +385,45 @@ def _narrative_vitality_checks(content: str) -> list[dict[str, Any]]:
     return checks
 
 
+_COUNTDOWN_CLOCK = re.compile(r"(?<!\d)(?<!\d[:：])(?:\d{1,2}[:：])?[0-5]\d[:：][0-5]\d(?!\d|[:：]\d)")
+_COUNTDOWN_STAKES = re.compile(
+    r"停航|封港|封锁|冻结|吊销|作废|驱逐|断电|断氧|耗尽|归零|坠毁|爆炸|引爆|自毁|"
+    r"处决|行刑|失效|清除|销毁|崩塌|关闭|淹没|撤离|轰炸|开火|发射|撞击|窒息|死亡"
+)
+
+
+def _running_countdown(ending: str) -> str | None:
+    """要求末拍同时有具体后果和递减的读数，普通时钟、回放及静态期限均不作数。"""
+    beat = re.sub(r"\s+", "", ending)[-200:]
+    clocks = list(_COUNTDOWN_CLOCK.finditer(beat))
+    if len(clocks) < 2:
+        return None
+    before, after = clocks[-2:]
+    if after.start() - before.end() > 28:
+        return None
+    if re.search(r"\w", beat[after.end():]):
+        return None
+    context = beat[max(0, before.start() - 76):before.start()]
+    if not re.search(r"倒计时|倒数|距(?:离)?|还剩|只剩|剩余|限时|剩下", context):
+        return None
+    consequences = _COUNTDOWN_STAKES.findall(context)
+    if not consequences or re.search(
+        r"准备|计划|打算|假如|如果|模拟|演示|演练|回放|录像|录屏|未启动|暂停|取消|停止|解除|"
+        r"时间戳|时钟|假设|预览", beat[max(0, before.start() - 48):after.start()]
+    ):
+        return None
+
+    def seconds(value: str) -> int:
+        parts = [int(part) for part in re.split("[:：]", value)]
+        return sum(n * scale for n, scale in zip(reversed(parts), (1, 60, 3600)))
+
+    first, second = before.group(), after.group()
+    remaining = seconds(second)
+    if len(first) != len(second) or not (0 < remaining < seconds(first) <= remaining + 60):
+        return None
+    return f"{consequences[-1]}倒计时 {first} → {second}"
+
+
 def _ending_hook_evidence(text: str) -> dict[str, Any]:
     """Measure whether the final beat is an actionable story debt.
 
@@ -450,6 +489,13 @@ def _ending_hook_evidence(text: str) -> dict[str, Any]:
     )
     if intent_before_action and not any(marker in final_sentence for marker in _HOOK_PRESSURE_MARKERS):
         started_action = False
+    countdown = _running_countdown(ending)
+    if countdown:
+        started_action = concrete_event = True
+        plan_only = False
+        actions.insert(0, "倒计时递减")
+        pressure.insert(0, countdown)
+        unresolved.insert(0, "时限逼近")
     strong = (
         started_action
         and (bool(pressure) or concrete_contradiction or question)
@@ -467,6 +513,7 @@ def _ending_hook_evidence(text: str) -> dict[str, Any]:
         "concreteContradiction": concrete_contradiction,
         "startedAction": started_action,
         "concreteEvent": concrete_event,
+        "runningCountdown": countdown,
         "planOnly": plan_only,
         "strong": strong,
     }
@@ -497,7 +544,9 @@ def extract_dramatic_fingerprint(text: str) -> dict[str, Any]:
         for marker in ("追骑", "追兵", "截住", "交出保村", "保护公函")
     ):
         hook_type = "关系威胁"
-    elif any(marker in visible[-420:] for marker in ("倒计时", "期限", "一刻钟", "香灭", "之前", "之内")):
+    elif hook["runningCountdown"] or (hook["strong"] and any(
+        marker in visible[-240:] for marker in ("倒计时", "期限", "一刻钟", "香灭", "之前", "之内")
+    )):
         hook_type = "倒计时"
     elif hook["concreteContradiction"]:
         hook_type = "证据或身份矛盾"
@@ -663,7 +712,7 @@ def _structural_quality_checks(text: str, *, is_chapter: bool) -> list[dict[str,
             "message": (
                 "后半段同时出现了行动选择和可见代价。"
                 if decision and cost
-                else "后半段没有同时找到具体选择与代价；章节可能只有信息推进，没有真正改变局势。"
+                else "请核对人物做了什么决定，又实际失去了什么。若代价写在另一段，可直接审阅保留。"
             ),
             "expected": [],
             "evidence": [
