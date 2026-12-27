@@ -67,5 +67,5 @@ export function ensureParagraphIds(editor: Editor) {
       changed = true
     }
   })
-  if (changed) editor.view.dispatch(tr.setMeta('addToHistory', false))
+  if (changed) editor.view.dispatch(tr.setMeta('addToHistory', false).setMeta('preventUpdate', true))
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { AiDraft } from './AiDraft'
+import { ParagraphIdentity, ensureParagraphIds } from './ParagraphIdentity'
 import { Provenance } from './Provenance'
 import { canonicalBody } from '@/editor/use-novel-editor'
 
@@ -29,6 +30,27 @@ function draftParagraphTexts(editor: Editor): string[] {
 }
 
 describe('AiDraft', () => {
+  it('空章初始化、候选的流式更新与舍弃不发送正文更新，采纳才发送一次', () => {
+    const editor = new Editor({
+      element: document.createElement('div'), extensions: [StarterKit, Plain, Provenance, ParagraphIdentity],
+      content: ''
+    })
+    const bodies: string[] = []
+    editor.on('update', () => bodies.push(canonicalBody(editor).html))
+    ensureParagraphIds(editor)
+    editor.commands.insertAiDraft()
+    editor.commands.appendDraftText('还未决定的段落。')
+    editor.commands.setDraftCandidateId('first')
+    editor.commands.setDraftStatus('pending')
+    editor.commands.rejectDraftById('first')
+    editor.commands.insertPersistedDraft({ id: 'second', runId: 'r1', content: '重新审阅。' })
+    expect(bodies).toHaveLength(0)
+    editor.commands.acceptDraftById('second', '确定的正文。')
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).toContain('确定的正文。')
+    editor.destroy()
+  })
+
   it('插入草稿容器并流式追加文本', () => {
     const editor = makeEditor()
     editor.commands.insertAiDraft()

@@ -35,7 +35,12 @@ function reject() {
   props.editor.chain().focus().rejectDraftAt(pos).run()
 }
 function toggleLock() {
-  props.updateAttributes({ status: status.value === 'locked' ? 'pending' : 'locked' })
+  const pos = props.getPos()
+  if (pos === undefined) return
+  const tr = props.editor.state.tr.setNodeMarkup(pos, undefined, {
+    ...props.node.attrs, status: status.value === 'locked' ? 'pending' : 'locked'
+  })
+  props.editor.view.dispatch(tr.setMeta('preventUpdate', true).setMeta('addToHistory', false))
 }
 </script>
 
@@ -52,6 +57,6 @@ function toggleLock() {
         </button>
       </span>
     </div>
-    <NodeViewContent />
+    <NodeViewContent contenteditable="false" />
   </NodeViewWrapper>
 </template>

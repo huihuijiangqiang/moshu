@@ -23,6 +23,11 @@ declare module '@tiptap/core' {
   }
 }
 
+// Streaming metadata must not serialize the manuscript or pollute undo history.
+function markCandidate(tr: CommandProps['tr']) {
+  tr.setMeta('preventUpdate', true).setMeta('addToHistory', false)
+}
+
 function findDraft(state: CommandProps['state']) {
   let found: { pos: number; size: number } | null = null
   state.doc.descendants((node, pos) => {
@@ -86,17 +91,20 @@ export const AiDraft = Node.create({
     return {
       insertAiDraft:
         () =>
-        ({ commands }) =>
-          commands.insertContent({
+        ({ commands, tr }) => {
+          tr.setMeta('preventUpdate', true)
+          return commands.insertContent({
             type: this.name,
             attrs: { status: 'streaming' },
             content: [{ type: 'paragraph' }]
-          }),
+          })
+        },
 
       insertPersistedDraft:
         (draft) =>
-        ({ state, commands }) => {
+        ({ state, commands, tr }) => {
           if (findDraftById(state, draft.id)) return false
+          tr.setMeta('preventUpdate', true)
           const paragraphs = draft.content.replace(/\r\n?/g, '\n').split('\n')
           return commands.insertContent({
             type: this.name,
@@ -125,7 +133,7 @@ export const AiDraft = Node.create({
               insertAt += part.length
             }
           }
-          tr.setMeta('addToHistory', false)
+          markCandidate(tr)
           if (dispatch) dispatch(tr)
           return true
         },
@@ -138,7 +146,7 @@ export const AiDraft = Node.create({
           const node = state.doc.nodeAt(found.pos)
           if (!node) return false
           tr.setNodeMarkup(found.pos, undefined, { ...node.attrs, status })
-          tr.setMeta('addToHistory', false)
+          markCandidate(tr)
           if (dispatch) dispatch(tr)
           return true
         },
@@ -151,7 +159,7 @@ export const AiDraft = Node.create({
           const node = state.doc.nodeAt(found.pos)
           if (!node) return false
           tr.setNodeMarkup(found.pos, undefined, { ...node.attrs, runId })
-          tr.setMeta('addToHistory', false)
+          markCandidate(tr)
           if (dispatch) dispatch(tr)
           return true
         },
@@ -164,7 +172,7 @@ export const AiDraft = Node.create({
           const node = state.doc.nodeAt(found.pos)
           if (!node) return false
           tr.setNodeMarkup(found.pos, undefined, { ...node.attrs, draftId })
-          tr.setMeta('addToHistory', false)
+          markCandidate(tr)
           if (dispatch) dispatch(tr)
           return true
         },
@@ -213,6 +221,7 @@ export const AiDraft = Node.create({
         ({ state, tr, dispatch }) => {
           const node = state.doc.nodeAt(pos)
           if (!node || node.type.name !== 'aiDraft') return false
+          markCandidate(tr)
           tr.delete(pos, pos + node.nodeSize)
           if (dispatch) dispatch(tr)
           return true
@@ -235,6 +244,7 @@ export const AiDraft = Node.create({
             }
           })
           if (!positions.length) return false
+          markCandidate(tr)
           for (const p of positions.reverse()) tr.delete(p.pos, p.pos + p.size)
           if (dispatch) dispatch(tr)
           return true
