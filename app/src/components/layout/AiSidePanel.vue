@@ -1523,7 +1523,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
   .assistant-metric { font-size: var(--fs-xs); }
 }
 @media (max-width: 840px) {
-  .assistant-tabs { padding-right: 32px; }
+  .assistant-tabs { padding-right: 40px; }
+}
+@media (max-width: 700px) {
+  .assistant-tabs { padding-right: 48px; height: 44px; }
+  .assistant-tabs .wk-tab { height: 44px; }
+  .draft-reading { padding: 16px clamp(16px, 5vw, 36px) 28px; }
 }
 .prompt-preview {
   position: relative;

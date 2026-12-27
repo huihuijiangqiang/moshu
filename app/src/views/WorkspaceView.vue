@@ -1437,7 +1437,7 @@ function openActiveSceneGuard() {
 
     <!-- 右：AI -->
     <aside class="wk-pane wk-pane-right" :data-collapsed="!shell.rightOpen" :aria-label="mobileReadOnly ? '灵感速记与候选预览' : 'AI 面板'">
-      <button class="panel-mobile-close" type="button" title="关闭 AI 面板" aria-label="关闭 AI 面板" @click="shell.rightOpen = false">
+      <button class="panel-mobile-close" type="button" :aria-label="mobileReadOnly ? '关闭速记与预览' : '关闭 AI 面板'" @click="shell.rightOpen = false">
         <AppIcon name="close" />
       </button>
       <AiSidePanel
