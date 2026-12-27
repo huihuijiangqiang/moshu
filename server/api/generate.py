@@ -637,6 +637,7 @@ def _generation_response(
                     },
                     "quality": {
                         "status": draft_quality.get("status") if draft_quality else "unknown",
+                        "requiresReview": draft.kind == "chapter" and bool(_quality_review_checks(draft_quality)),
                         "attention": draft_quality.get("summary", {}).get("attention", 0)
                         if draft_quality
                         else 0,

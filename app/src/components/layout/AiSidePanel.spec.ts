@@ -569,7 +569,7 @@ describe('writing reference side panel', () => {
       [['p2'], 'rejected', 1]
     ])
     expect(wrapper.text()).toContain('1 接受 / 1 拒绝 / 0 待定')
-    const insert = wrapper.findAll('.draft-actions button').find((button) => button.text() === '放入正文检查')
+    const insert = wrapper.findAll('.draft-actions button').find((button) => button.text() === '采纳到正文')
     if (!insert) throw new Error('insert reviewed draft button not found')
     await insert.trigger('click')
     expect(wrapper.emitted('insertDraft')?.[0]?.[0]).toMatchObject({ content: '甲。' })

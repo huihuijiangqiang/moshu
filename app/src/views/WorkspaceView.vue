@@ -17,6 +17,7 @@ import { useAutosave } from '@/composables/use-autosave'
 import { useManuscriptPosition } from '@/composables/useManuscriptPosition'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { getSessionUser } from '@/api/session'
+import { ApiError } from '@/api/http'
 import { useProjectStore } from '@/stores/project'
 import { useShellStore } from '@/stores/shell'
 import { BodyConflictError, contentApi } from '@/api/content'
@@ -56,6 +57,7 @@ const replacementOpen = ref(false)
 const restoringVersion = ref(false)
 const restoreError = ref('')
 const generationDrafts = ref<GenerationDraftSummary[]>([])
+const acceptingDraft = ref(false)
 const draftsLoading = ref(false)
 const draftsError = ref('')
 const aiPanel = ref<InstanceType<typeof AiSidePanel> | null>(null)
@@ -717,6 +719,10 @@ async function loadGenerationDrafts() {
 
 watch(() => store.activeId, () => {
   generationDrafts.value = []
+  generationError.value = ''
+  generationErrorCode.value = ''
+  lastGenerationOptions.value = null
+  chapterActionError.value = ''
   void loadGenerationDrafts()
 }, { immediate: true })
 
@@ -846,10 +852,13 @@ function editorActionBlocked() {
 }
 
 async function insertGenerationDraft(draft: GenerationDraftDetail) {
-  if (editorActionBlocked()) return
+  if (editorActionBlocked() || acceptingDraft.value || generating.value || mobileReadOnly.value) return
   if (!editor.value || draft.chapterId !== store.activeId || !draft.content) return
   paneTab.value = 'body'
-  editor.value.chain().focus().insertPersistedDraft({ id: draft.id, runId: draft.runId, content: draft.content }).run()
+  // Reuse a streamed placeholder. After a reload the persisted text goes at
+  // the end, never over a selection left in the manuscript.
+  editor.value.chain().focus('end').insertPersistedDraft({ id: draft.id, runId: draft.runId, content: draft.content }).run()
+  await acceptGenerationDraft(draft.id)
 }
 
 async function rejectGenerationDraft(id: string) {
@@ -879,7 +888,7 @@ function continueGenerationDraft(draft: GenerationDraftDetail) {
         onDone: (result) => {
           if (typeof result?.runId === 'string') editor.value?.commands.setDraftRunId(result.runId)
           if (typeof result?.draftId === 'string') editor.value?.commands.setDraftCandidateId(result.draftId)
-          editor.value?.commands.setDraftStatus('pending')
+          editor.value?.commands.setDraftStatus(completedDraftStatus(result))
           generating.value = false
           abort = null
           void loadGenerationDrafts()
@@ -909,30 +918,80 @@ function continueGenerationDraft(draft: GenerationDraftDetail) {
   }
 }
 
+function completedDraftStatus(result?: Record<string, unknown>) {
+  const quality = result?.quality as { requiresReview?: boolean } | undefined
+  return quality?.requiresReview && typeof result?.draftId === 'string' ? 'review' : 'pending'
+}
+
+async function showDraftReview(id: string) {
+  const chapter = store.activeId
+  generationError.value = ''
+  generationErrorCode.value = ''
+  if (shell.zen) shell.zen = false
+  openPanel('right')
+  await nextTick()
+  if (!disposed && store.activeId === chapter) await aiPanel.value?.openDraft({ id })
+}
+
 async function handleDraftAction(event: Event) {
   const detail = (event as CustomEvent<{ action?: string; draftId?: string }>).detail
-  if (!detail?.draftId) return
+  if (!detail?.draftId || acceptingDraft.value || mobileReadOnly.value || editorActionBlocked()) return
+  if (detail.action === 'review') return showDraftReview(detail.draftId)
   if (detail.action === 'reject') {
     await rejectGenerationDraft(detail.draftId)
     return
   }
   if (detail.action !== 'accept') return
-  if (editorActionBlocked()) return
+  await acceptGenerationDraft(detail.draftId)
+}
+
+async function acceptGenerationDraft(id: string) {
+  const activeId = store.activeId
+  const current = editor.value
+  if (!current || !activeId || acceptingDraft.value || generating.value || editorActionBlocked()) return
+  if (saveConflict.value || recoveryDraft.value || !online.value) {
+    chapterActionError.value = '请先恢复网络并处理尚未同步的正文，再采纳候选。'
+    return
+  }
+  if (!current.state.doc.content.content.some(node => node.type.name === 'aiDraft' && node.attrs.draftId === id)) {
+    chapterActionError.value = '未找到候选位置，请从候选列表重新打开。'
+    return
+  }
+  acceptingDraft.value = true
+  chapterActionError.value = ''
   try {
-    const accepted = await generationDraftApi.accept(detail.draftId)
+    const accepted = await generationDraftApi.accept(id)
+    if (disposed || current.isDestroyed || activeId !== store.activeId || current !== editor.value) return
     // The editor can still contain the original streamed candidate when the
     // author reviewed paragraphs in the side panel. The server response is
     // the source of truth: replace the candidate atomically with its accepted
     // content before saving, so rejected paragraphs cannot flow back in.
-    if (accepted.id !== detail.draftId || typeof accepted.content !== 'string') {
+    if (accepted.id !== id || accepted.chapterId !== activeId || !accepted.content?.trim()) {
       throw new Error('候选采纳响应缺少可写入的正文')
     }
-    editor.value?.commands.acceptDraftById(detail.draftId, accepted.content)
+    if (!current.commands.acceptDraftById(id, accepted.content)) {
+      chapterActionError.value = '候选位置已变化，请刷新后核对正文。'
+      return
+    }
     await nextTick()
-    if (store.activeId) await flush(store.activeId)
+    await flush(activeId)
+    if (disposed || activeId !== store.activeId) return
+    generationError.value = ''
+    generationErrorCode.value = ''
     await loadGenerationDrafts()
   } catch (error) {
-    generationError.value = error instanceof Error ? error.message : '候选草稿采纳失败'
+    if (disposed || activeId !== store.activeId) return
+    let code = ''
+    if (error instanceof ApiError && error.status === 409) {
+      try { code = JSON.parse(error.message)?.detail?.code } catch { /* show safe fallback */ }
+    }
+    if (['DRAFT_QUALITY_REVIEW_REQUIRED', 'DRAFT_REVIEW_INCOMPLETE', 'DRAFT_REVIEW_EMPTY'].includes(code)) {
+      await showDraftReview(id)
+    } else {
+      chapterActionError.value = '候选未能采纳，请核对候选和正文状态。无需重新生成。'
+    }
+  } finally {
+    acceptingDraft.value = false
   }
 }
 
@@ -953,7 +1012,7 @@ function generate(options: GenerationControls) {
       onDone: (result) => {
         if (typeof result?.runId === 'string') editor.value?.commands.setDraftRunId(result.runId)
         if (typeof result?.draftId === 'string') editor.value?.commands.setDraftCandidateId(result.draftId)
-        editor.value?.commands.setDraftStatus('pending')
+        editor.value?.commands.setDraftStatus(completedDraftStatus(result))
         generating.value = false
         abort = null
         void loadGenerationDrafts()
@@ -1050,7 +1109,7 @@ function runInline(action: string) {
       onDone: (result) => {
         if (typeof result?.runId === 'string') editor.value?.commands.setDraftRunId(result.runId)
         if (typeof result?.draftId === 'string') editor.value?.commands.setDraftCandidateId(result.draftId)
-        editor.value?.commands.setDraftStatus('pending')
+        editor.value?.commands.setDraftStatus(completedDraftStatus(result))
         generating.value = false
         abort = null
         void loadGenerationDrafts()
@@ -1351,6 +1410,7 @@ function openActiveSceneGuard() {
         :last-generation-options="lastGenerationOptions"
         :drafts="generationDrafts"
         :drafts-loading="draftsLoading"
+        :accepting-draft="acceptingDraft"
         :review-workspace="reviewWorkspace"
         :review-anchor="reviewAnchor"
         :review-loading="reviewLoading"

@@ -7,7 +7,7 @@ const props = defineProps(nodeViewProps)
 
 const status = computed(() => props.node.attrs.status as DraftStatus)
 const labelText = computed(() =>
-  status.value === 'streaming' ? '正在写入' : status.value === 'locked' ? '已锁定' : '待采纳'
+  status.value === 'streaming' ? '正在写入' : status.value === 'locked' ? '已锁定' : status.value === 'review' ? '待审阅' : '待采纳'
 )
 
 // TipTap 3 的 getPos() 在节点已从文档移除时返回 undefined，
@@ -17,7 +17,7 @@ function accept() {
   if (pos === undefined) return
   if (typeof props.node.attrs.draftId === 'string') {
     window.dispatchEvent(new CustomEvent('moshu:draft-action', {
-      detail: { action: 'accept', draftId: props.node.attrs.draftId }
+      detail: { action: status.value === 'review' ? 'review' : 'accept', draftId: props.node.attrs.draftId }
     }))
     return
   }
@@ -50,7 +50,7 @@ function toggleLock() {
       <span class="ai-draft-label" aria-live="polite">{{ labelText }}</span>
       <span v-if="status === 'streaming'" class="muted" aria-live="polite">生成中，可随时停止</span>
       <span v-else class="row" style="gap: 8px">
-        <button class="chip chip-strong" type="button" @click="accept">采纳</button>
+        <button class="chip chip-strong" type="button" @click="accept">{{ status === 'review' ? '审阅后采纳' : '采纳' }}</button>
         <button class="chip" type="button" @click="reject">丢弃</button>
         <button class="chip" type="button" @click="toggleLock">
           {{ status === 'locked' ? '解锁' : '锁定' }}

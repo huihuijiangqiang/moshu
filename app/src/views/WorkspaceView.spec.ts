@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WorkspaceView from './WorkspaceView.vue'
 import { contentApi } from '@/api/content'
+import { ApiError } from '@/api/http'
 import { useCodexStore } from '@/stores/codex'
 import { useProjectStore } from '@/stores/project'
 import { useShellStore } from '@/stores/shell'
@@ -176,6 +177,37 @@ describe('mobile writing workspace', () => {
     )
     expect(router.currentRoute.value.query.autoGenerate).toBeUndefined()
     expect(router.currentRoute.value.query.chapter).toBeUndefined()
+    const draft: GenerationDraftDetail = {
+      id: 'draft-test', runId: 'run', projectId: 'p1', chapterId: 'ch88', kind: 'chapter',
+      status: 'ready', generatedWords: 12, excerpt: '夜风里。', requestSummary: {}, errorCode: null,
+      createdAt: '2026-09-08T10:00:00Z', updatedAt: '2026-09-08T10:01:00Z', acceptedAt: null,
+      reviewVersion: 0, review: { total: 1, pending: 1, accepted: 0, rejected: 0 },
+      content: '夜风里。', segments: [{ id: 's1', decision: 'pending', text: '夜风里。' }]
+    }
+    vi.spyOn(generationDraftApi, 'list').mockResolvedValue([draft])
+    vi.spyOn(generationDraftApi, 'get').mockResolvedValue(draft)
+    const accept = vi.spyOn(generationDraftApi, 'accept').mockRejectedValueOnce(
+      new ApiError(409, JSON.stringify({ detail: { code: 'DRAFT_QUALITY_REVIEW_REQUIRED' } }))
+    )
+    const stream = vi.mocked(streamChapter).mock.calls[0]![1]
+    stream.onChunk?.('夜风里。')
+    stream.onDone?.({ draftId: draft.id, quality: { requiresReview: true } })
+    await flushPromises()
+    const review = wrapper.get('.ai-draft-bar .chip-strong')
+    expect(review.text()).toContain('审阅后采纳')
+    await review.trigger('click')
+    await flushPromises()
+    expect(accept).not.toHaveBeenCalled()
+    expect(wrapper.find('.draft-detail').exists()).toBe(true)
+    await wrapper.get('.draft-back').trigger('click')
+    // Older streams lack the review flag. Their 409 must lead to review as well.
+    window.dispatchEvent(new CustomEvent('moshu:draft-action', { detail: { action: 'accept', draftId: draft.id } }))
+    await flushPromises()
+    expect(accept).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.draft-detail').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('DRAFT_QUALITY_REVIEW_REQUIRED')
+    expect(wrapper.text()).not.toContain('生成未完成')
+    expect(streamChapter).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 

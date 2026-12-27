@@ -853,6 +853,7 @@ async def test_completed_generation_persists_candidate_and_supports_idempotent_a
     assert draft.status == "ready"
     assert draft.run_id == done["runId"]
     assert draft.content_text == "沈禾推开粮铺的门。周掌柜抬眼看她。"
+    assert done["quality"]["requiresReview"] is False
 
     listing = await app_client.get(
         "/generate/drafts", params={"chapterId": "draft_ch"}, headers=auth_headers("draft_writer")

@@ -3,7 +3,7 @@ import { Fragment } from '@tiptap/pm/model'
 import { VueNodeViewRenderer } from '@tiptap/vue-3'
 import AiDraftBlock from '@/components/editor/AiDraftBlock.vue'
 
-export type DraftStatus = 'streaming' | 'pending' | 'locked'
+export type DraftStatus = 'streaming' | 'pending' | 'review' | 'locked'
 
 declare module '@tiptap/core' {
   interface Commands<ReturnType> {

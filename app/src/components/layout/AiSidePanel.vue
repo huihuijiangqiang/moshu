@@ -28,6 +28,7 @@ const props = withDefaults(defineProps<{
   drafts?: GenerationDraftSummary[]
   draftsLoading?: boolean
   draftsError?: string | boolean
+  acceptingDraft?: boolean
   reviewWorkspace?: ReviewWorkspace
   reviewAnchor?: ReviewAnchor
   reviewLoading?: boolean
@@ -160,7 +161,7 @@ function moveTab(event: KeyboardEvent) {
   openTab(tabs[next])
 }
 
-defineExpose({ openTab })
+defineExpose({ openTab, openDraft })
 
 watch(() => props.mobileReadOnly, (value) => {
   if (value) {
@@ -676,6 +677,8 @@ const effectiveReferenceStates = computed(() => {
 
 watch(() => project.activeId, () => {
   ++referenceStateRequest
+  ++draftRequest
+  draftDetailLoading.value = false
   ++previewRequest
   outlineExpanded.value = false
   selectedDraft.value = null
@@ -722,15 +725,26 @@ function openFullReference(entry: CodexEntry) {
   router.push(toProject('codex'))
 }
 
-async function openDraft(draft: GenerationDraftSummary) {
+let draftRequest = 0
+async function openDraft(draft: Pick<GenerationDraftSummary, 'id'>) {
+  const sequence = ++draftRequest
+  const chapter = project.activeId
+  openTab('drafts')
+  selectedDraft.value = null
   draftDetailLoading.value = true
   draftDetailError.value = ''
   try {
-    selectedDraft.value = await generationDraftApi.get(draft.id)
-  } catch (error) {
-    draftDetailError.value = error instanceof Error ? error.message : '候选内容加载失败'
+    const data = await generationDraftApi.get(draft.id)
+    if (sequence !== draftRequest || project.activeId !== chapter) return
+    if (data.chapterId !== chapter || data.id !== draft.id) {
+      draftDetailError.value = '这份候选不属于当前章节。'
+      return
+    }
+    selectedDraft.value = data
+  } catch {
+    if (sequence === draftRequest) draftDetailError.value = '候选内容加载失败，请刷新列表重试。'
   } finally {
-    draftDetailLoading.value = false
+    if (sequence === draftRequest) draftDetailLoading.value = false
   }
 }
 
@@ -766,26 +780,30 @@ const DRAFT_REVIEW_BATCH_SIZE = 400
 
 async function decideDraftSegments(segmentIds: string[], decision: GenerationDraftDecision) {
   const draft = selectedDraft.value
-  if (!draft || draftReviewBusy.value || draft.status === 'streaming' || !segmentIds.length) return
+  if (!draft || draftReviewBusy.value || props.acceptingDraft || draft.status === 'streaming' || !segmentIds.length) return
+  const sequence = draftRequest
   draftReviewBusy.value = true
   draftDetailError.value = ''
   try {
     const uniqueIds = [...new Set(segmentIds)]
     for (let start = 0; start < uniqueIds.length; start += DRAFT_REVIEW_BATCH_SIZE) {
       const current = selectedDraft.value
-      if (!current) break
+      if (sequence !== draftRequest || current?.id !== draft.id) break
       const batch = uniqueIds.slice(start, start + DRAFT_REVIEW_BATCH_SIZE)
-      selectedDraft.value = await generationDraftApi.review(
+      const reviewed = await generationDraftApi.review(
         current.id,
         batch,
         decision,
         current.reviewVersion,
       )
+      if (sequence === draftRequest && selectedDraft.value?.id === draft.id) selectedDraft.value = reviewed
     }
-  } catch (error) {
-    draftDetailError.value = error instanceof Error ? error.message : '候选审阅保存失败'
+  } catch {
+    if (sequence !== draftRequest || selectedDraft.value?.id !== draft.id) return
+    draftDetailError.value = '审阅未能保存，请核对最新段落后再试。'
     try {
-      selectedDraft.value = await generationDraftApi.get(draft.id)
+      const latest = await generationDraftApi.get(draft.id)
+      if (sequence === draftRequest && selectedDraft.value?.id === draft.id) selectedDraft.value = latest
     } catch {
       // 保留原稿，避免二次加载失败让作者失去当前阅读位置。
     }
@@ -1138,6 +1156,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             <strong>采纳前检查</strong>
             <span>{{ selectedDraftWarnings.length }} 项需复核</span>
           </div>
+          <p>候选已保存。请核对提示，再选择保留哪些段落。审阅不会重新生成。</p>
           <ul>
             <li v-for="check in selectedDraftWarnings" :key="check.id">
               <strong>{{ check.label }}</strong>
@@ -1193,14 +1212,14 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             :disabled="draftReviewBusy || props.generating"
             @click="emit('continueDraft', selectedDraft)"
           >从末尾继续</button>
-          <button class="wk-btn wk-btn-xs" type="button" :disabled="selectedDraft.status === 'streaming'" @click="rejectSelected">舍弃</button>
+          <button class="wk-btn wk-btn-xs" type="button" :disabled="selectedDraft.status === 'streaming' || draftReviewBusy || props.acceptingDraft" @click="rejectSelected">舍弃</button>
           <button
             class="wk-btn wk-btn-xs"
             data-primary="true"
             type="button"
-            :disabled="!acceptedDraftContent || selectedDraft.review.pending > 0 || selectedDraft.status === 'streaming' || draftReviewBusy"
+            :disabled="!acceptedDraftContent || selectedDraft.review.pending > 0 || selectedDraft.status === 'streaming' || draftReviewBusy || props.acceptingDraft || props.generating"
             @click="insertReviewedDraft"
-          >放入正文检查</button>
+          >{{ props.acceptingDraft ? '正在采纳…' : '采纳到正文' }}</button>
         </div>
       </div>
 
@@ -1603,6 +1622,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .draft-quality { padding: var(--u3); color: var(--alert-ink); background: var(--alert-soft); border-left: 3px solid var(--alert); }
 .draft-quality-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--u2); }
 .draft-quality-head strong { font-size: var(--fs-sm); }
+.draft-quality p { margin: 8px 0; font-size: 13px; line-height: 1.65; }
 .draft-quality-head span { color: var(--ink-3); font: 10px/1.4 var(--font-mono); }
 .draft-quality ul { display: grid; gap: var(--u2); margin: var(--u2) 0 0; padding: 0; list-style: none; }
 .draft-quality li { display: grid; gap: 2px; padding-top: var(--u2); border-top: var(--hair) solid var(--line-strong); }
