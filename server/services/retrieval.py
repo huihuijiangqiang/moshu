@@ -629,6 +629,7 @@ class ConsistencyRetrieval:
         chunk_threshold: float = 0.50,
         chapter_ids: list[str] | None = None,
         statuses: list[str] | None = None,
+        needed_entity_kinds: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve explainable Codex and distant-body evidence by semantic group.
 
@@ -675,6 +676,15 @@ class ConsistencyRetrieval:
             terms = normalized_queries[group]
             query_text = "\n".join(terms)
             codex_kinds = list(_QUERY_GROUP_CODEX_KINDS[group])
+            # For a short manuscript the assembler already has every resident
+            # entity and all prior prose. Preserve the original group budgets
+            # and ranking whenever distant evidence competes with entity hits.
+            if (
+                not eligible_chapters
+                and needed_entity_kinds is not None
+                and needed_entity_kinds.isdisjoint(codex_kinds)
+            ):
+                continue
             candidates: list[dict[str, Any]] = []
 
             if codex_kinds:

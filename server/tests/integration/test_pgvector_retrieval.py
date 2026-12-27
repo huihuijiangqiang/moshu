@@ -13,6 +13,8 @@ from config import settings
 from db.models_chapter_chunks import ChapterChunk
 from db.models_codex import CodexAlias, CodexEntry
 from db.models_core import Chapter, ChapterBody, Project, User
+from memory.assembler import ContextAssembler
+from memory.tokenizer import tokenizer
 from services.chapter_chunks import embed_pending_chapter_chunks
 from services.codex_embedding import embed_codex_entry, entry_embedding_text
 from services.retrieval import ConsistencyRetrieval
@@ -118,6 +120,36 @@ async def seeded(pg_session):
         await embed_codex_entry(pg_session, StubEmbeddingProvider({text: embedding}), entry)
     await pg_session.commit()
     return pg_session
+
+
+async def test_short_manuscript_with_resident_codex_skips_all_vector_requests(seeded):
+    for entry in (await seeded.scalars(select(CodexEntry))).all():
+        entry.resident = True
+    await seeded.flush()
+    calls = []
+
+    class RecordingProvider(StubEmbeddingProvider):
+        async def embed_text(self, text, model=None):
+            calls.append(text)
+            return unit_vector(0)
+
+        async def embed_batch(self, texts, model=None):
+            calls.extend(texts)
+            return [unit_vector(0) for _ in texts]
+
+    assembler = ContextAssembler(seeded, tokenizer, ConsistencyRetrieval(RecordingProvider({})))
+    result = await assembler.build("proj_pg", "ch_pg", ["近似角色在远处地点找到秘密线索"])
+    assert calls == []
+    assert "近似角色" in result.layer1_resident.content
+    assert "远处地点" in result.layer1_resident.content
+    assert not result.layer2_retrieved.items
+
+    # A newly eligible non-resident entry must reactivate semantic retrieval.
+    (await seeded.get(CodexEntry, "cx_mid")).resident = False
+    await seeded.flush()
+    result = await assembler.build("proj_pg", "ch_pg", ["近似角色在远处地点找到秘密线索"])
+    assert calls
+    assert "中等角色" in result.layer2_retrieved.content
 
 
 async def test_embedding_round_trips_as_a_halfvec(seeded):

@@ -852,7 +852,9 @@ class ContextAssembler:
                 for row in structured_results
                 if row.get("entry_id")
             }
-        if self.retrieval is not None and supports_vector:
+        # Every confirmed non-resident entry is already known here. A vector
+        # query cannot add anything once all of them have been matched.
+        if self.retrieval is not None and supports_vector and len(matched) < len(entries):
             try:
                 resident_result = await self.db.execute(
                     select(CodexEntry.id).where(
@@ -1124,6 +1126,7 @@ class ContextAssembler:
                 current_chapter_id=chapter_id,
                 top_k=top_k,
                 near_window=near_window,
+                needed_entity_kinds={entry.kind for entry in entries if not entry.resident},
             )
         except Exception:
             # Summaries, exact in-process matching and adjacent prose remain
