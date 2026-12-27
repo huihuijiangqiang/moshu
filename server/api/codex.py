@@ -51,6 +51,7 @@ from services.embedding import GatewayEmbeddingProvider
 from services.embedding_jobs import fail_job, lock_job, queue_job
 from services.provider_usage import record_platform_usage
 from services.task_errors import public_task_error
+from services.wizard_planning import opening_card_attrs
 from services.providers import EmbeddingProvider
 
 router = APIRouter()
@@ -579,7 +580,7 @@ async def list_codex_entries(
     db: AsyncSession = Depends(get_db),
 ):
     """列出当前作品的设定，供写作工作台与 @ 引用共同使用。"""
-    await verify_project_permission(project_id, ProjectPermission.VIEW, user, db)
+    project = await verify_project_permission(project_id, ProjectPermission.VIEW, user, db)
 
     entries = list(
         (
@@ -618,6 +619,14 @@ async def list_codex_entries(
         db, project_id, [entry.id for entry in entries]
     )
 
+    def display_attrs(entry: CodexEntry) -> dict:
+        # 兼容旧版自动建卡。只读展示，不覆盖任何作者填写过的档案。
+        key = {"character": "protagonist", "rule": "core_hook"}.get(entry.kind)
+        if (not entry.attrs and key and entry.resident and entry.description
+                and entry.description == (project.story_settings or {}).get(key)):
+            return opening_card_attrs(entry.kind, entry.description)
+        return entry.attrs or {}
+
     return [
         EntryResponse(
             id=entry.id,
@@ -626,7 +635,7 @@ async def list_codex_entries(
             name=entry.name,
             description=entry.description,
             aliases=aliases_by_entry.get(entry.id, []),
-            attrs=entry.attrs,
+            attrs=display_attrs(entry),
             resident=entry.resident,
             status=entry.status,
             ref_chapters=entry.ref_chapters,

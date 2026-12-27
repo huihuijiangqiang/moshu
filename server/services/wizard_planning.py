@@ -28,6 +28,35 @@ class WizardPlanningError(RuntimeError):
     pass
 
 
+_CHARACTER_LABELS = {
+    "身份": "role", "年龄": "age", "目标": "desire", "核心欲望": "desire",
+    "动机": "motivation", "行动动机": "motivation", "缺陷": "flaw", "致命缺陷": "flaw",
+    "恐惧": "fear", "能力": "ability", "能力边界": "limitation", "限制": "limitation",
+    "前史": "background", "语言习惯": "speech", "外貌": "appearance", "当前状态": "current_state",
+}
+_RULE_LABELS = {"规则", "机制", "代价", "限制", "触发条件", "适用范围", "例外"}
+
+
+def opening_card_attrs(kind: str, description: str) -> dict:
+    """只提取明确标注的开书字段，保留原文，不从自由描述推断人物事实。"""
+    if kind not in {"character", "rule"}:
+        return {}
+    labels = _CHARACTER_LABELS if kind == "character" else _RULE_LABELS
+    fields: dict[str, str] = {}
+    for line in re.split(r"[\r\n；;]+(?=\s*(?:[-*]\s*)?[^：:\r\n；;]{1,10}[：:])", description):
+        match = re.match(r"^\s*(?:[-*]\s*)?([^：:\r\n]{1,10})[：:]\s*([^\r\n]+)", line)
+        if not match:
+            continue
+        label, value = (part.strip() for part in match.groups())
+        if label in labels and value:
+            fields.setdefault(label, value)
+    if not fields:
+        return {}
+    if kind == "rule":
+        return {"source": "opening_plan", "facts": [{"label": k, "value": v} for k, v in fields.items()]}
+    return {"source": "opening_plan", **{_CHARACTER_LABELS[k]: v for k, v in fields.items()}}
+
+
 class WizardVolumePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -127,7 +156,9 @@ class WizardPlanner:
                 "role": "user",
                 "content": (
                     "根据下方素材生成一份可编辑开书方案。必须包含：title；protagonist（第一行只写姓名，"
-                    "换行写身份、目标、缺陷）；coreHook（第一行只写简短机制名，换行写规则与明确代价）；"
+                    "换行写身份、目标、缺陷，每行以“身份：”“目标：”“缺陷：”等字段名开头，"
+                    "可加当前状态、动机、能力和能力边界）；coreHook（第一行只写简短机制名，"
+                    "换行以“规则：”“代价：”分别写明规则与明确代价，必要时补充触发条件和限制）；"
                     "synopsis；firstPayoff（前 3 章内明确兑现的"
                     "第一个回报或阶段性胜利）；longTermArc（贯穿中后期的目标、关系或秩序变化）；"
                     "2-6 个 volumes（title, summary）；"

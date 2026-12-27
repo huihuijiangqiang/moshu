@@ -36,6 +36,7 @@ from services.wizard_planning import (
     WizardPlanner,
     WizardPlanningError,
     WizardStoryPlan,
+    opening_card_attrs,
 )
 
 router = APIRouter()
@@ -728,6 +729,7 @@ async def create_project(
             kind="character",
             name=name,
             description=protagonist,
+            attrs=opening_card_attrs("character", protagonist),
             resident=True,
             status="confirmed",
         )
@@ -740,6 +742,7 @@ async def create_project(
             kind="rule",
             name=name,
             description=core_hook,
+            attrs=opening_card_attrs("rule", core_hook),
             resident=True,
             status="confirmed",
         )

@@ -430,6 +430,43 @@ async def test_blank_book_does_not_schedule_embedding(app_client, async_db_sessi
     )) is None
 
 
+async def test_opening_labels_populate_cards_without_overwriting_authors(
+    app_client, async_db_session, make_user, auth_headers,
+):
+    from services.wizard_planning import opening_card_attrs
+
+    assert not opening_card_attrs("character", "林家长女，不认识远亲。")
+    assert not opening_card_attrs("character", "林檎\n身份：\n目标：")
+    async_db_session.add(make_user("user_a"))
+    await async_db_session.flush()
+    headers = auth_headers("user_a")
+    lead = "林檎\n身份：木匠\n目标：建一座桥；缺陷：轻信他人\n动机: 兑现诺言"
+    result = await app_client.post("/projects", headers=headers, json={
+        "title": "桥", "protagonist": lead, "core_hook": "契约\n规则：许诺即生效\n代价：失去记忆",
+    })
+    project = result.json()["id"]
+    entries = list((await async_db_session.scalars(select(CodexEntry).where(
+        CodexEntry.project_id == project
+    ).order_by(CodexEntry.kind))).all())
+    character, rule = entries
+    assert character.description == lead
+    assert character.attrs == {
+        "source": "opening_plan", "role": "木匠", "desire": "建一座桥", "flaw": "轻信他人", "motivation": "兑现诺言",
+    }
+    assert rule.attrs["facts"] == [
+        {"label": "规则", "value": "许诺即生效"}, {"label": "代价", "value": "失去记忆"},
+    ]
+    character.attrs = {}
+    await async_db_session.commit()
+    url = f"/codex/{project}/entries"
+    rows = (await app_client.get(url, headers=headers)).json()
+    assert rows[0]["attrs"]["desire"] == "建一座桥"
+    assert character.attrs == {}
+    character.attrs = {"role": "船夫"}
+    await async_db_session.commit()
+    assert (await app_client.get(url, headers=headers)).json()[0]["attrs"] == {"role": "船夫"}
+
+
 async def test_create_project_assigns_initial_chapters_to_requested_volumes(
     app_client,
     async_db_session,
