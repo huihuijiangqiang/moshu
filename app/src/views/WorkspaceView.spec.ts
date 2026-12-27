@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { openWritingAction } from '@/router/writing-intent'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WorkspaceView from './WorkspaceView.vue'
 import { contentApi } from '@/api/content'
@@ -155,7 +156,7 @@ describe('mobile writing workspace', () => {
       history: createMemoryHistory(),
       routes: [{ path: '/projects/:projectId/write', component: WorkspaceView }]
     })
-    await router.push('/projects/p1/write?chapter=ch88&autoGenerate=1')
+    await openWritingAction(router, '/projects/p1/write?chapter=ch88&autoGenerate=1')
     await router.isReady()
     const store = useProjectStore()
     await Promise.all([store.load('p1'), useCodexStore().load('p1')])

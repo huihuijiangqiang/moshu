@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { projectPath } from '@/router/project-route'
+import { openWritingAction } from '@/router/writing-intent'
 import { getSessionUser } from '@/api/session'
 import { shelfApi } from '@/api/shelf'
 import { planWizard, type WizardPlan } from '@/api/wizard'
@@ -476,10 +477,12 @@ async function createProject(autoGenerate: boolean) {
     })
     removeDraft()
     const firstChapterId = book.firstChapterId
-    await router.push({
+    const target = {
       path: projectPath(book.id, 'write'),
       query: firstChapterId ? { chapter: firstChapterId, ...(autoGenerate ? { autoGenerate: '1' } : {}) } : undefined
-    })
+    }
+    if (autoGenerate && firstChapterId) await openWritingAction(router, target)
+    else await router.push(target)
   } catch {
     createError.value = '创建失败，请保留当前草稿后重试。'
   } finally {

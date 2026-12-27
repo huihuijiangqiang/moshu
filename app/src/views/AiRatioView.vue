@@ -14,6 +14,7 @@ import {
 } from '@/api/naturalization'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { projectPath } from '@/router/project-route'
+import { openWritingAction } from '@/router/writing-intent'
 import { useProjectStore } from '@/stores/project'
 import { useShellStore } from '@/stores/shell'
 
@@ -89,7 +90,7 @@ function selectChapter(event: Event) {
 
 function openSentence(item: SuspectedSentence, rewrite = false) {
   if (!projectId.value || !store.activeId) return
-  void router.push({
+  const target = {
     path: projectPath(projectId.value, 'write'),
     query: {
       chapter: store.activeId,
@@ -98,7 +99,9 @@ function openSentence(item: SuspectedSentence, rewrite = false) {
       end: String(item.end),
       ...(rewrite ? { rewrite: '1' } : {})
     }
-  })
+  }
+  if (rewrite) void openWritingAction(router, target)
+  else void router.push(target)
 }
 
 async function scanNaturalization() {

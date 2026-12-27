@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { consumeWritingAction } from '@/router/writing-intent'
 import { EditorContent } from '@tiptap/vue-3'
 import ChapterCheck from '@/components/layout/ChapterCheck.vue'
 import { shortTitle } from '@/components/layout/manuscript-title'
@@ -293,7 +294,9 @@ watch(
     // 查询参数只负责一次跨页定位，消费后移除，避免用户在章节栏切换时被拉回旧章节。
     if (requestedId === id) {
       const draftId = requestedDraftId.value
-      const shouldAutoGenerate = !draftId && autoGenerateRequested.value
+      const requestedAction = autoGenerateRequested.value || route.query.rewrite === '1'
+      const confirmedAction = requestedAction && consumeWritingAction(router)
+      const shouldAutoGenerate = confirmedAction && !draftId && autoGenerateRequested.value
         && !hasRenderableChapterContent(content)
         && (store.chapters.find((chapter) => chapter.id === id)?.outline.length ?? 0) > 0
       const query = { ...route.query }
@@ -321,10 +324,11 @@ watch(
         } else {
           chapterActionError.value = '候选链接无效，请从候选列表重新打开。'
         }
-      }
-      else if (rewriteSelection) runInline('改写语气')
+      } else if (requestedAction && !confirmedAction) {
+        chapterActionError.value = '已定位到原文。打开链接不会自动调用模型，如需生成请在写作台操作。'
+      } else if (rewriteSelection && confirmedAction) runInline('改写语气')
       else if (shouldAutoGenerate) {
-        void generateWhenEditorReady({
+        void generateWhenEditorReady(id, {
           targetWords: 3000,
           model: 'basic',
           useStyleProfile: false,
@@ -1069,9 +1073,11 @@ function generate(options: GenerationControls) {
  * view. Starting the stream in that gap silently drops every chunk because
  * there is no mounted AI draft node to receive it.
  */
-async function generateWhenEditorReady(options: GenerationControls) {
+async function generateWhenEditorReady(expectedChapter: string, options: GenerationControls) {
   for (let attempt = 0; attempt < 12; attempt += 1) {
     await nextTick()
+    if (disposed || route.path !== toProject('write') || store.activeId !== expectedChapter ||
+      !bodyReady.value || hasRenderableChapterContent(html.value) || recoveryDraft.value || saveConflict.value) return
     const current = editor.value
     if (!disposed && current && !current.isDestroyed && current.view.dom.isConnected) {
       generate(options)
