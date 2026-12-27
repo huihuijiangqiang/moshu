@@ -20,11 +20,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.auth import ProjectPermission, get_current_user, permissions_for_org_role
 from db.models_consistency import OutboxEvent
 from db.models_consistency_extended import ConsistencyRun
-from db.models_core import Chapter, ChapterBody, Project, User, Volume
+from db.models_core import ChapterBody, Project, User
 from db.models_embedding import CodexEmbeddingJob
 from db.models_org import OrgMember
 from db.models_usage import GenerationDraft
 from db.session import get_db
+from services.chapter_order import ordered_chapter_index
 from services.consistency import PIPELINE_VERSION
 from services.task_errors import public_task_error
 
@@ -218,19 +219,7 @@ def _task_index(project_ids: list[str], kind: TaskKind | None, q: str):
         ).where(event_project.in_(project_ids)),
     }
     index = (sources[kind] if kind else union_all(*sources.values())).subquery()
-    # Chapter.idx is a sparse ordering key. Numbers must follow the manuscript, including volumes.
-    chapters = (
-        select(
-            Chapter.id, Chapter.project_id, Chapter.title,
-            func.row_number().over(
-                partition_by=Chapter.project_id,
-                order_by=(Volume.idx.asc().nulls_last(), Volume.id, Chapter.idx, Chapter.id),
-            ).label("ordinal"),
-        )
-        .outerjoin(Volume, and_(Volume.id == Chapter.volume_id,
-                               Volume.project_id == Chapter.project_id, Volume.deleted_at.is_(None)))
-        .where(Chapter.project_id.in_(project_ids), Chapter.deleted_at.is_(None))
-    ).subquery()
+    chapters = ordered_chapter_index(project_ids)
     stmt = (
         select(index, Project.title.label("project_title"), chapters.c.title.label("chapter_title"),
                chapters.c.ordinal)

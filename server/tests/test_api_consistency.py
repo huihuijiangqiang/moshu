@@ -292,6 +292,9 @@ async def test_project_scan_queues_current_body_and_overview_exposes_runtime(
     assert body["status"] == "queued"
     assert body["queued"] == 1
     assert body["outbox_pending"] == 1
+    assert body["body_revisions"] == {"ch_a": 2}
+    assert body["can_run_guard"] is True
+    assert body["runs"][0]["chapter_index"] == 1
     assert body["runs"][0]["chapter_id"] == "ch_a"
     assert body["runs"][0]["body_rev"] == 2
 
@@ -897,3 +900,21 @@ async def test_manual_scan_rejects_empty_body_and_deduplicates_retries(
         response = await app_client.post("/consistency/scan", headers=headers, json=request)
         assert response.status_code == code, response.text
     assert len((await db.scalars(select(OutboxEvent))).all()) == 1
+
+
+async def test_guard_overview_includes_unscreened_bodies_and_omits_stale_runs(
+    app_client, async_db_session, seed_project, make_run, make_chapter, auth_headers
+):
+    await seed_project()
+    db = async_db_session
+    db.add(make_chapter("ch_b", project_id="proj_a", idx=4096, words=1100))
+    await db.flush()
+    db.add(ChapterBody(chapter_id="ch_b", rev=2, content_html="<p>更新稿</p>", content_json={}))
+    db.add(make_run(project_id="proj_a", chapter_id="ch_b", body_rev=1, status="completed",
+                    extract_state="succeeded", summary_state="succeeded", scan_state="succeeded"))
+    await db.commit()
+    response = await app_client.get("/consistency/projects/proj_a/overview", headers=auth_headers("user_a"))
+    assert response.status_code == 200
+    assert response.json()["body_revisions"] == {"ch_b": 2}
+    assert response.json()["runs"] == []
+    assert response.json()["status"] == "idle"

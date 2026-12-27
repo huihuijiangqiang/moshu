@@ -7,15 +7,16 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.auth import ProjectPermission, get_current_user, verify_project_permission
+from api.auth import ProjectPermission, get_current_user, get_project_permissions, verify_project_permission
 from db.models_consistency import OutboxEvent
 from db.models_consistency_extended import ConsistencyRun, GuardIssueEvidence, GuardResolution
 from db.models_core import Chapter, ChapterBody, User
 from db.models_guard import Foreshadow, GuardIssue
 from db.session import get_db
+from services.chapter_order import ordered_chapter_index
 from services.consistency import PIPELINE_VERSION, get_or_create_run
 from services.exporting import html_to_text
 from services.outbox import OutboxService
@@ -325,6 +326,8 @@ class RunOverview(BaseModel):
 
 
 class ProjectConsistencyOverview(BaseModel):
+    can_run_guard: bool
+    body_revisions: dict[str, int]
     status: str
     queued: int
     running: int
@@ -761,22 +764,25 @@ async def get_project_consistency_overview(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """返回每章最新 run 与 outbox 状态，供 Guard 展示真实运行进度。"""
-    await verify_project_permission(project_id, ProjectPermission.VIEW, user, db)
+    """返回当前稿件的覆盖情况，未扫描和旧稿不能代表当前正文。"""
+    _, grants = await get_project_permissions(project_id, user, db)
+    if ProjectPermission.VIEW not in grants:
+        raise HTTPException(status_code=403, detail="Access denied")
+    chapters = ordered_chapter_index([project_id])
     result = await db.execute(
-        select(ConsistencyRun, Chapter)
-        .join(Chapter, Chapter.id == ConsistencyRun.chapter_id)
-        .join(ChapterBody, ChapterBody.chapter_id == Chapter.id)
-        .where(
-            ConsistencyRun.project_id == project_id,
-            Chapter.project_id == project_id,
-            Chapter.deleted_at.is_(None),
-            ConsistencyRun.body_rev == ChapterBody.rev,
-            ConsistencyRun.pipeline_version == PIPELINE_VERSION,
-        )
-        .order_by(Chapter.idx, Chapter.id)
+        select(chapters, ChapterBody.rev, ConsistencyRun)
+        .select_from(chapters)
+        .join(ChapterBody, ChapterBody.chapter_id == chapters.c.id)
+        .outerjoin(ConsistencyRun, and_(
+            ConsistencyRun.chapter_id == chapters.c.id, ConsistencyRun.project_id == project_id,
+            ConsistencyRun.body_rev == ChapterBody.rev, ConsistencyRun.pipeline_version == PIPELINE_VERSION,
+        ))
+        .where(ChapterBody.rev > 0)
+        .order_by(chapters.c.ordinal)
     )
-    rows = result.all()
+    chapters_with_body = result.all()
+    body_revisions = {c.id: c.rev for c in chapters_with_body if c.words > 0 or c.ConsistencyRun}
+    rows = [(c.ConsistencyRun, c) for c in chapters_with_body if c.ConsistencyRun]
     queued = sum(run.status == "pending" for run, _ in rows)
     running = sum(run.status in {"extracting", "summarizing", "scanning"} for run, _ in rows)
     completed = sum(run.status == "completed" for run, _ in rows)
@@ -807,6 +813,8 @@ async def get_project_consistency_overview(
         overall = "idle"
 
     return ProjectConsistencyOverview(
+        can_run_guard=ProjectPermission.RUN_GUARD in grants,
+        body_revisions=body_revisions,
         status=overall,
         queued=queued,
         running=running,
@@ -818,7 +826,7 @@ async def get_project_consistency_overview(
         runs=[
             RunOverview(
                 chapter_id=run.chapter_id,
-                chapter_index=chapter.idx,
+                chapter_index=chapter.ordinal,
                 chapter_title=chapter.title,
                 body_rev=run.body_rev,
                 status=run.status,
