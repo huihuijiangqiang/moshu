@@ -393,6 +393,38 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('groups linked evidence by prior chapter and hides uncertain sources after trimming', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    useProjectStore(pinia).activeId = 'ch87'
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    const result = await generationApi.previewGeneration({
+      chapterId: 'ch87', targetWords: 3000, model: 'basic', useStyleProfile: true, dialogueDensity: 'high'
+    })
+    result.layers = [{
+      key: 'summary', tokens: 96, content: '远距原文与前情摘要',
+      items: ['ch86', 'ch85', 'ch86', 'ch87', 'ch88', 'other-book'].map(chapterId => ({
+        kind: 'chapter_chunk', chapterId, bodyRev: 4
+      }))
+    }]
+    vi.spyOn(generationApi, 'previewGeneration')
+      .mockResolvedValueOnce(result)
+      .mockResolvedValueOnce({ ...result, tokenBudget: { ...result.tokenBudget, trimmedLayers: ['summary'] } })
+    const preview = wrapper.findAll('button').find(button => button.text() === '预览提示词')!
+    await preview.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.prompt-reference').text()).toContain('2 章的 3 段远距原文')
+    const links = wrapper.findAll('.prompt-sources a')
+    expect(links.map(a => a.text())).toEqual(['第 85 章 · 1 段', '第 86 章 · 2 段'])
+    expect(links[0].attributes('href')).toBe('/projects/p1/write?chapter=ch85')
+    expect(links[0].attributes('target')).toBe('_blank')
+    expect(links[0].attributes('title')).toContain('第 4 版')
+    await preview.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.prompt-sources').exists()).toBe(false)
+    expect(wrapper.get('.prompt-reference').text()).toContain('已按预算裁剪')
+    wrapper.unmount()
+  })
+
   it('keeps legacy prompt previews usable without elastic context metadata', async () => {
     const basePreview = await generationApi.previewGeneration({
       chapterId: 'ch87', targetWords: 3000, model: 'basic', useStyleProfile: true, dialogueDensity: 'high'

@@ -626,16 +626,40 @@ const SKILL_LABELS: Record<string, string> = {
   'scene.combat': '战斗', 'scene.business': '经营', 'scene.investigation': '调查', 'scene.general': '通用场景'
 }
 
+const distantSources = computed(() => {
+  const layer = currentPreview.value?.layers.find(row => row.key === 'summary')
+  // The server's item list is approximate after trimming. Link only sources
+  // that can be checked against an intact layer and the current book's TOC.
+  if (!layer?.tokens || layer.trimReason || currentPreview.value?.tokenBudget.trimmedLayers.includes('summary')) return []
+  const current = project.active?.index ?? 0
+  const earlier = new Map(project.chapters.filter(c => c.index < current).map(c => [c.id, c]))
+  const groups = new Map<string, { id: string; title: string; index: number; count: number; revision?: number }>()
+  for (const item of layer.items) {
+    if (item.kind !== 'chapter_chunk' || typeof item.chapterId !== 'string') continue
+    const chapter = earlier.get(item.chapterId)
+    if (!chapter) continue
+    const group = groups.get(chapter.id)
+    if (group) group.count++
+    else groups.set(chapter.id, {
+      id: chapter.id, title: chapter.title, index: chapter.index, count: 1,
+      revision: typeof item.bodyRev === 'number' ? item.bodyRev : undefined
+    })
+  }
+  return [...groups.values()].sort((a, b) => a.index - b.index)
+})
+
 const previewLayers = computed(() => (preview.value?.layers ?? []).map(layer => {
   const trimmed = layer.trimReason || preview.value?.tokenBudget.trimmedLayers.includes(layer.key)
   // 裁剪后的条目清单是估算值，只以实际装配文本为准。
   const names = [...new Set(layer.items.map(item => item.name)
     .filter((name): name is string => typeof name === 'string' && !!name.trim()))]
+  const sources = layer.key === 'summary' ? distantSources.value : []
   const summary = trimmed ? '已按预算裁剪，展开核对保留内容'
     : !layer.tokens ? '本次没有引用'
-    : names.length ? names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 项` : '')
+    : sources.length ? `含 ${sources.length} 章的 ${sources.reduce((count, source) => count + source.count, 0)} 段远距原文，展开核对来源`
+    : names.length ? names.slice(0, 3).join('、') + (layer.items.length > 3 ? ` 等 ${layer.items.length} 项` : '')
     : `共 ${layer.items.length} 项`
-  return { ...layer, label: layer.label ?? LAYER_LABEL[layer.key] ?? layer.key, summary }
+  return { ...layer, label: layer.label ?? LAYER_LABEL[layer.key] ?? layer.key, summary, sources }
 }))
 
 const previewContextSections = computed(() => (preview.value?.sections ?? []).map((section, index) => ({
@@ -989,6 +1013,14 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
               </span>
               <AppIcon name="chevron" :size="14" />
             </summary>
+            <nav v-if="layer.sources.length" class="prompt-sources" aria-label="远距原文来源">
+              <p>在新标签页核对章节当前正文</p>
+              <RouterLink
+                v-for="source in layer.sources" :key="source.id" target="_blank" rel="noopener"
+                :to="{ path: toProject('write'), query: { chapter: source.id } }"
+                :title="source.title + (source.revision ? ` · 引用正文第 ${source.revision} 版` : '')"
+              >第 {{ source.index }} 章 · {{ source.count }} 段</RouterLink>
+            </nav>
             <pre>{{ layer.content || '（这一层为空）' }}</pre>
           </details>
           <p v-if="preview.tokenBudget.trimmedLayers.length" class="prompt-preview-note prompt-preview-warning">
@@ -1671,6 +1703,10 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .prompt-reference { display: grid; min-width: 0; gap: 2px; }
 .prompt-reference small { margin-left: var(--u2); color: var(--ink-3); font: var(--fs-xs) var(--font-mono); }
 .prompt-reference > span:last-child { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ink-3); font-size: var(--fs-xs); }
+.prompt-sources { display: flex; flex-wrap: wrap; gap: 6px; padding: var(--u2); font-size: var(--fs-xs); }
+.prompt-sources p { width: 100%; margin: 0; color: var(--ink-3); }
+.prompt-sources a { padding: 4px 7px; color: var(--primary); background: var(--primary-soft); text-decoration: none; }
+.prompt-sources a:is(:hover, :focus-visible) { text-decoration: underline; }
 .prompt-layer pre, .prompt-message pre { max-height: min(50vh, 460px); overflow: auto; margin: 0; padding: var(--u3); color: var(--ink-2); border-top: var(--hair) solid var(--line); font: var(--fs-sm)/1.8 var(--font-ui); white-space: pre-wrap; overflow-wrap: anywhere; }
 .prompt-preview-state { margin: var(--u4) 0; color: var(--ink-3); font-size: var(--fs-sm); line-height: 1.7; }
 .prompt-preview-error { color: var(--alert-ink); }
