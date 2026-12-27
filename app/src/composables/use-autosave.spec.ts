@@ -93,6 +93,32 @@ describe('useAutosave', () => {
     wrapper.unmount()
   })
 
+  it('忽略撤销后空段落的编号变化，同时允许删除正文和保留空行', async () => {
+    const save = vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 1 })
+    const { html, autosave, wrapper } = setup()
+    const blank = '<p data-paragraph-id="p-4e2158e5-1097-4841-a583-9eab188f8933"></p>'
+    vi.mocked(idbGet).mockResolvedValueOnce({ html: blank, at: 10 })
+    await autosave.prepareChapter('ch-1', '')
+    expect(autosave.recoveryDraft.value).toBeNull()
+    html.value = '<p>临时文字</p>'
+    await nextTick()
+    html.value = blank
+    await nextTick()
+    await vi.runAllTimersAsync()
+    expect(save).not.toHaveBeenCalled()
+    html.value = blank + '<p></p>'
+    await nextTick()
+    await autosave.flushAll()
+    expect(save).toHaveBeenCalledTimes(1)
+    autosave.markClean('ch-1', '<p>旧稿</p>')
+    html.value = blank
+    await nextTick()
+    await autosave.flushAll()
+    expect(save).toHaveBeenLastCalledWith('ch-1', { content: blank })
+    expect(save).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it('keeps local drafts scoped to the author and does not upload after switching accounts', async () => {
     const user = vi.spyOn(session, 'getSessionUser').mockReturnValue({ id: 'alice', name: 'A', email: null, plan: 'free' })
     const save = vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 1 })

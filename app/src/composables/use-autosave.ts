@@ -19,6 +19,13 @@ interface StoredDraft {
   at: number
 }
 
+// 空白章节首次排版后，编辑器会替唯一的空段落分配编号。撤销输入时只剩编号，
+// 它不应产生修订。保留作者显式加入的空行、格式、分隔线和清空已有正文的操作。
+const emptyEditor = /^\s*(?:<p(?: data-paragraph-id="[^"]*")?><\/p>)?\s*$/
+function sameBody(saved: string | undefined, current: string) {
+  return saved === current || (saved !== undefined && emptyEditor.test(saved) && emptyEditor.test(current))
+}
+
 /**
  * Three-layer protection: IndexedDB first, throttled server upload second,
  * immutable server revisions last. Every unsaved chapter keeps its own queue slot.
@@ -68,7 +75,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     const requestedDraft = targetChapterId ? pendingByChapter.get(targetChapterId) : undefined
     if (targetChapterId && !requestedDraft) return
     const draft = requestedDraft ?? pendingByChapter.values().next().value as PendingDraft
-    if (cleanByChapter.get(draft.chapterId) === draft.html) {
+    if (sameBody(cleanByChapter.get(draft.chapterId), draft.html)) {
       pendingByChapter.delete(draft.chapterId)
       await removeStoredDraft(draft.chapterId)
       if (pendingByChapter.size) schedule()
@@ -135,7 +142,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   function markClean(id: string, content: string) {
     cleanByChapter.set(id, content)
     const pending = pendingByChapter.get(id)
-    if (pending?.html === content) pendingByChapter.delete(id)
+    if (pending && sameBody(pending.html, content)) pendingByChapter.delete(id)
     if (!pendingByChapter.size && !saving) state.value = 'idle'
   }
 
@@ -152,7 +159,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
       return
     }
     if (sequence !== prepareSequence || pendingByChapter.has(id) || disposed) return
-    if (stored && typeof stored.html === 'string' && typeof stored.at === 'number' && stored.html !== serverHtml) {
+    if (stored && typeof stored.html === 'string' && typeof stored.at === 'number' && !sameBody(stored.html, serverHtml)) {
       recoveryDraft.value = { chapterId: id, html: stored.html, at: stored.at }
       return
     }
@@ -225,7 +232,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     if (!id) return
     // Undo before the debounce expires cancels that edit. If a save is already
     // in flight the undo itself must remain queued as the next revision.
-    if (cleanByChapter.get(id) === next && inFlightChapter !== id && conflict.value?.chapterId !== id) {
+    if (sameBody(cleanByChapter.get(id), next) && inFlightChapter !== id && conflict.value?.chapterId !== id) {
       if (pendingByChapter.delete(id)) {
         if (!pendingByChapter.size && !saving) state.value = 'idle'
         await removeStoredDraft(id)
