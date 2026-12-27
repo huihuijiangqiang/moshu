@@ -1,24 +1,23 @@
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { del as idbDel, get as idbGet, set as idbSet } from 'idb-keyval'
+import { get as idbGet, update as idbUpdate } from 'idb-keyval'
 import { BodyConflictError, contentApi } from '@/api/content'
 import { useAutosave } from './use-autosave'
 import * as session from '@/api/session'
 
-vi.mock('idb-keyval', () => ({
-  del: vi.fn().mockResolvedValue(undefined),
-  get: vi.fn().mockResolvedValue(undefined),
-  set: vi.fn().mockResolvedValue(undefined)
-}))
+vi.mock('idb-keyval', () => ({ get: vi.fn(), update: vi.fn() }))
+const local = new Map<IDBValidKey, unknown>()
 
 describe('useAutosave', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.clearAllMocks()
-    vi.mocked(idbDel).mockResolvedValue(undefined)
-    vi.mocked(idbGet).mockResolvedValue(undefined)
-    vi.mocked(idbSet).mockResolvedValue(undefined)
+    local.clear()
+    vi.mocked(idbGet).mockImplementation(async key => local.get(key))
+    vi.mocked(idbUpdate).mockImplementation(async (key, updater) => {
+      local.set(key, updater(local.get(key)))
+    })
   })
   afterEach(() => {
     vi.restoreAllMocks()
@@ -54,7 +53,7 @@ describe('useAutosave', () => {
     await vi.runAllTimersAsync()
     expect(save).toHaveBeenCalledWith('ch-1', { content: '<p>edited</p>' })
     expect(autosave.state.value).toBe('saved')
-    expect(idbDel).toHaveBeenCalledWith('draft:ch-1')
+    expect(local.get('draft:ch-1')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -68,7 +67,7 @@ describe('useAutosave', () => {
     await nextTick()
     await vi.runAllTimersAsync()
     expect(save).not.toHaveBeenCalled()
-    expect(idbDel).toHaveBeenCalledWith('draft:ch-1')
+    expect(local.get('draft:ch-1')).toBeUndefined()
     expect(autosave.state.value).toBe('idle')
     wrapper.unmount()
   })
@@ -127,7 +126,7 @@ describe('useAutosave', () => {
     expect(idbGet).toHaveBeenCalledWith('draft:alice:ch-1')
     html.value = '<p>本地未发布内容</p>'
     await nextTick()
-    expect(idbSet).toHaveBeenCalledWith('draft:alice:ch-1', expect.objectContaining({ html: html.value }))
+    expect(local.get('draft:alice:ch-1')).toMatchObject({ copies: [{ html: html.value }] })
     user.mockReturnValue({ id: 'bob', name: 'B', email: null, plan: 'free' })
     await vi.runAllTimersAsync()
     expect(save).not.toHaveBeenCalled()
@@ -206,7 +205,58 @@ describe('useAutosave', () => {
     await vi.runAllTimersAsync()
 
     expect(save).toHaveBeenCalledWith('ch-1', { content: '<p>one local</p>' })
-    expect(idbDel).toHaveBeenCalledWith('draft:ch-1')
+    expect(local.get('draft:ch-1')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('分别保存同章的离线副本，撤销和保存均不删除其他窗口的新稿', async () => {
+    const a = setup(), b = setup()
+    window.dispatchEvent(new Event('offline'))
+    a.autosave.markClean('ch-1', '')
+    b.autosave.markClean('ch-1', '')
+    a.html.value = '<p>A</p>'
+    b.html.value = '<p>B</p>'
+    await nextTick()
+    expect(local.get('draft:ch-1')).toMatchObject({ copies: [{ html: '<p>A</p>' }, { html: '<p>B</p>' }] })
+    b.html.value = ''
+    await nextTick()
+    expect(local.get('draft:ch-1')).toMatchObject({ copies: [{ html: '<p>A</p>' }] })
+    const c = setup()
+    await c.autosave.prepareChapter('ch-1', '')
+    expect(c.autosave.recoveryDraft.value?.html).toBe('<p>A</p>')
+    a.html.value = '<p>A2</p>'
+    await nextTick()
+    await c.autosave.discardLocalDraft()
+    expect(local.get('draft:ch-1')).toMatchObject({ copies: [{ html: '<p>A2</p>' }] })
+    await c.autosave.prepareChapter('ch-1', '')
+    c.autosave.restoreLocalDraft()
+    c.html.value = '<p>A3</p>'
+    await nextTick()
+    a.html.value = '<p>A4</p>'
+    await nextTick()
+    vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 2 })
+    await c.autosave.flushAll()
+    expect(local.get('draft:ch-1')).toMatchObject({ copies: [{ html: '<p>A4</p>' }] })
+    a.wrapper.unmount(); b.wrapper.unmount(); c.wrapper.unmount()
+  })
+
+  it('恢复选择的本地稿，不覆盖另一份，也能识别旧版草稿', async () => {
+    const { autosave, wrapper } = setup()
+    const other = { owner: 'other', at: 222, html: '<p>另一份</p>' }
+    local.set('draft:ch-1', { copies: [{ owner: 'first', at: 101, html: '<p>早稿</p>' }, other] })
+    await autosave.prepareChapter('ch-1', '')
+    expect(autosave.recoveryDraft.value?.html).toBe(other.html)
+    autosave.recoveryIndex.value = 1
+    expect(autosave.restoreLocalDraft()?.html).toBe('<p>早稿</p>')
+    vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 4 })
+    await autosave.flushAll()
+    expect(local.get('draft:ch-1')).toEqual({ copies: [other] })
+    await autosave.prepareChapter('ch-1', '<p>早稿</p>')
+    await autosave.discardLocalDraft()
+    expect(local.get('draft:ch-1')).toBeUndefined()
+    local.set('draft:ch-1', { html: '<p>旧稿</p>', at: 42 })
+    await autosave.prepareChapter('ch-1', '<p>早稿</p>')
+    expect(autosave.recoveryDraft.value?.html).toBe('<p>旧稿</p>')
     wrapper.unmount()
   })
 
@@ -242,7 +292,7 @@ describe('useAutosave', () => {
 
     expect(autosave.state.value).toBe('conflict')
     expect(autosave.conflict.value?.serverRev).toBe(7)
-    expect(idbSet).toHaveBeenCalled()
+    expect(idbUpdate).toHaveBeenCalled()
 
     await autosave.keepLocalVersion()
     expect(save).toHaveBeenCalledTimes(2)
@@ -251,7 +301,7 @@ describe('useAutosave', () => {
   })
 
   it('continues cloud autosave when IndexedDB writes fail', async () => {
-    vi.mocked(idbSet).mockRejectedValueOnce(new Error('storage unavailable'))
+    vi.mocked(idbUpdate).mockRejectedValueOnce(new Error('storage unavailable'))
     const save = vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 2 })
     const { html, autosave, wrapper } = setup()
 
@@ -267,7 +317,7 @@ describe('useAutosave', () => {
   })
 
   it('keeps a successful cloud save successful when IndexedDB cleanup fails', async () => {
-    vi.mocked(idbDel).mockRejectedValueOnce(new Error('storage unavailable'))
+    vi.mocked(idbUpdate).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('storage unavailable'))
     vi.spyOn(contentApi, 'saveChapter').mockResolvedValue({ rev: 2 })
     const { html, autosave, wrapper } = setup()
 
@@ -299,7 +349,7 @@ describe('useAutosave', () => {
     expect(accepted).toEqual({ chapterId: 'ch-1', html: '<p>server newer</p>', rev: 7 })
     expect(autosave.conflict.value).toBeNull()
     expect(autosave.state.value).toBe('idle')
-    expect(idbDel).toHaveBeenCalledWith('draft:ch-1')
+    expect(local.get('draft:ch-1')).toBeUndefined()
     wrapper.unmount()
   })
 

@@ -1,5 +1,5 @@
-import { onBeforeUnmount, ref, watch, type Ref } from 'vue'
-import { del as idbDel, get as idbGet, set as idbSet } from 'idb-keyval'
+import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import { changeDraftCopies, readDraftCopies, type DraftCopy } from './draft-copies'
 import { BodyConflictError, contentApi, type BodyConflict } from '@/api/content'
 import { getSessionUser } from '@/api/session'
 
@@ -10,14 +10,7 @@ interface PendingDraft {
   html: string
 }
 
-export interface RecoveryDraft extends PendingDraft {
-  at: number
-}
-
-interface StoredDraft {
-  html: string
-  at: number
-}
+export interface RecoveryDraft extends DraftCopy { chapterId: string }
 
 // 空白章节首次排版后，编辑器会替唯一的空段落分配编号。撤销输入时只剩编号，
 // 它不应产生修订。保留作者显式加入的空行、格式、分隔线和清空已有正文的操作。
@@ -35,7 +28,9 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   const savedAt = ref<Date | null>(null)
   const savedRevision = ref<{ chapterId: string; rev: number }>()
   const online = ref(navigator.onLine)
-  const recoveryDraft = ref<RecoveryDraft | null>(null)
+  const recoveryCopies = ref<RecoveryDraft[]>([])
+  const recoveryIndex = ref(0)
+  const recoveryDraft = computed(() => recoveryCopies.value[recoveryIndex.value] ?? null)
   const conflict = ref<BodyConflict | null>(null)
   const storageWarning = ref(false)
   let timer: number | undefined
@@ -43,6 +38,8 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   let inFlightChapter: string | undefined
   let finishedSaving: Promise<void> | undefined
   const accountId = getSessionUser()?.id
+  const owner = crypto.getRandomValues(new Uint32Array(4)).join('-')
+  const restored = new Map<string, DraftCopy>()
   const storageKey = (id: string) => accountId ? `draft:${accountId}:${id}` : `draft:${id}`
   let disposed = false
   let prepareSequence = 0
@@ -54,9 +51,12 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
 
-  async function removeStoredDraft(id: string) {
+  async function persistDraft(id: string, content?: string) {
+    const source = restored.get(id)
     try {
-      await idbDel(storageKey(id))
+      const copy = content === undefined ? undefined : { owner, html: content, at: Date.now() }
+      await changeDraftCopies(storageKey(id), owner, copy, source ? [source] : [])
+      if (source && restored.get(id) === source) restored.delete(id)
     } catch {
       storageWarning.value = true
     }
@@ -77,7 +77,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     const draft = requestedDraft ?? pendingByChapter.values().next().value as PendingDraft
     if (sameBody(cleanByChapter.get(draft.chapterId), draft.html)) {
       pendingByChapter.delete(draft.chapterId)
-      await removeStoredDraft(draft.chapterId)
+      await persistDraft(draft.chapterId)
       if (pendingByChapter.size) schedule()
       else state.value = 'idle'
       return
@@ -95,7 +95,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
       const latest = pendingByChapter.get(draft.chapterId)
       if (latest?.html === draft.html) {
         pendingByChapter.delete(draft.chapterId)
-        await removeStoredDraft(draft.chapterId)
+        await persistDraft(draft.chapterId)
       }
       savedAt.value = new Date()
       state.value = 'saved'
@@ -148,39 +148,46 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
 
   async function prepareChapter(id: string, serverHtml: string) {
     const sequence = ++prepareSequence
-    recoveryDraft.value = null
+    recoveryCopies.value = []
+    recoveryIndex.value = 0
     if (pendingByChapter.has(id)) return
     if (!cleanByChapter.has(id)) markClean(id, serverHtml)
-    let stored: StoredDraft | undefined
     try {
-      stored = await idbGet<StoredDraft>(storageKey(id))
+      const copies = await readDraftCopies(storageKey(id))
+      if (sequence !== prepareSequence || pendingByChapter.has(id) || disposed) return
+      recoveryCopies.value = copies.filter(copy => !sameBody(copy.html, serverHtml))
+        .map(copy => ({ ...copy, chapterId: id }))
+      const synced = copies.filter(copy => sameBody(copy.html, serverHtml))
+      if (synced.length) await changeDraftCopies(storageKey(id), null, undefined, synced)
     } catch {
       storageWarning.value = true
-      return
     }
-    if (sequence !== prepareSequence || pendingByChapter.has(id) || disposed) return
-    if (stored && typeof stored.html === 'string' && typeof stored.at === 'number' && !sameBody(stored.html, serverHtml)) {
-      recoveryDraft.value = { chapterId: id, html: stored.html, at: stored.at }
-      return
-    }
-    if (stored) await removeStoredDraft(id)
   }
 
   function restoreLocalDraft() {
     const draft = recoveryDraft.value
-    if (!draft) return null
-    recoveryDraft.value = null
+    if (!draft || draft.chapterId !== chapterId.value) return null
+    recoveryCopies.value = []
+    restored.set(draft.chapterId, draft)
     pendingByChapter.set(draft.chapterId, draft)
-    state.value = 'dirty'
+    state.value = online.value ? 'dirty' : 'offline'
     schedule()
     return draft
   }
 
   async function discardLocalDraft() {
     const draft = recoveryDraft.value
-    if (!draft) return
-    recoveryDraft.value = null
-    await removeStoredDraft(draft.chapterId)
+    if (!draft || draft.chapterId !== chapterId.value) return
+    const sequence = prepareSequence
+    try {
+      await changeDraftCopies(storageKey(draft.chapterId), null, undefined, [draft])
+    } catch {
+      storageWarning.value = true
+      return
+    }
+    if (sequence !== prepareSequence) return
+    recoveryCopies.value = recoveryCopies.value.filter(item => item !== draft)
+    recoveryIndex.value = 0
   }
 
   async function acceptServerVersion() {
@@ -189,7 +196,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     conflict.value = null
     pendingByChapter.delete(current.chapterId)
     cleanByChapter.set(current.chapterId, current.serverContentHtml)
-    await removeStoredDraft(current.chapterId)
+    await persistDraft(current.chapterId)
     state.value = pendingByChapter.size ? 'dirty' : 'idle'
     if (pendingByChapter.size) schedule()
     return { chapterId: current.chapterId, html: current.serverContentHtml, rev: current.serverRev }
@@ -214,11 +221,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
       html: next.clientContentHtml
     })
     state.value = 'conflict'
-    try {
-      await idbSet(storageKey(next.chapterId), { html: next.clientContentHtml, at: Date.now() })
-    } catch {
-      storageWarning.value = true
-    }
+    await persistDraft(next.chapterId, next.clientContentHtml)
   }
 
   async function retry() {
@@ -235,7 +238,7 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
     if (sameBody(cleanByChapter.get(id), next) && inFlightChapter !== id && conflict.value?.chapterId !== id) {
       if (pendingByChapter.delete(id)) {
         if (!pendingByChapter.size && !saving) state.value = 'idle'
-        await removeStoredDraft(id)
+        await persistDraft(id)
       }
       return
     }
@@ -245,13 +248,8 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
       conflict.value = { ...conflict.value, clientContentHtml: next }
     }
     state.value = conflict.value ? 'conflict' : online.value ? 'dirty' : 'offline'
-    try {
-      await idbSet(storageKey(id), { html: next, at: Date.now() })
-    } catch {
-      storageWarning.value = true
-    } finally {
-      if (pendingByChapter.size && !saving && online.value && !conflict.value) schedule()
-    }
+    await persistDraft(id, next)
+    if (pendingByChapter.size && !saving && online.value && !conflict.value) schedule()
   })
 
   onBeforeUnmount(() => {
@@ -263,7 +261,8 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   })
 
   return {
-    state, savedAt, savedRevision, online, recoveryDraft, conflict, storageWarning, flush, flushAll, retry, markClean,
+    state, savedAt, savedRevision, online, recoveryDraft, recoveryCopies, recoveryIndex,
+    conflict, storageWarning, flush, flushAll, retry, markClean,
     prepareChapter, restoreLocalDraft, discardLocalDraft, acceptServerVersion, keepLocalVersion,
     recordConflict
   }
