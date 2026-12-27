@@ -4,6 +4,13 @@ import { contentApi } from '@/api/content'
 import { USE_MOCK } from '@/api/http'
 import type { Chapter, ChapterPlanPatch, Project, ProjectPatch, ProjectTrash } from '@/types'
 
+function initialChapterId(list: Chapter[]) {
+  // 深链和本机阅读位置由工作台优先恢复。旧版目录未标注续写章节时，跳过预建的空章。
+  return list.find(c => c.status === 'drafting')?.id
+    ?? [...list].reverse().find(c => c.words > 0 || c.hasCandidate)?.id
+    ?? list[0]?.id ?? null
+}
+
 export const useProjectStore = defineStore('project', () => {
   const project = ref<Project | null>(null)
   const chapters = ref<Chapter[]>([])
@@ -45,7 +52,7 @@ export const useProjectStore = defineStore('project', () => {
       project.value = p
       chapters.value = list
       loadedProjectId.value = projectId
-      activeId.value = list.find((c) => c.status === 'drafting')?.id ?? list.at(-1)?.id ?? null
+      activeId.value = initialChapterId(list)
     } finally {
       if (generation === loadGeneration) loading.value = false
     }
@@ -75,7 +82,7 @@ export const useProjectStore = defineStore('project', () => {
     nextProject.chapterCount = list.length
     project.value = nextProject
     chapters.value = list
-    if (!list.some((chapter) => chapter.id === activeId.value)) activeId.value = list.at(-1)?.id ?? null
+    if (!list.some((chapter) => chapter.id === activeId.value)) activeId.value = initialChapterId(list)
   }
 
   /** 首屏预取、工作台切章和其他视图共享同一章的读取；切换作品或正文被替换时使旧请求失效。 */
@@ -135,6 +142,8 @@ export const useProjectStore = defineStore('project', () => {
     if (!c) return
     const delta = words - c.words
     c.words = words
+    if (words > 0 && c.status === 'outlined') c.status = 'drafting'
+    if (words === 0 && !c.hasCandidate) c.status = 'outlined'
     if (project.value?.wordCount !== undefined) project.value.wordCount += delta
   }
 
@@ -153,7 +162,12 @@ export const useProjectStore = defineStore('project', () => {
     const updated = await contentApi.updateChapterPlan(id, patch)
     if (!updated) throw new Error('chapter_not_found')
     const index = chapters.value.findIndex((chapter) => chapter.id === id)
-    if (index >= 0) chapters.value[index] = { ...chapters.value[index], ...updated }
+    if (index >= 0) {
+      // 章纲响应可能晚于正文编辑，不能用请求前缓存的正文、序号或候选状态覆盖当前稿。
+      const { title, outline, outlineNote, outlineRevision, outlineUpdatedAt, bodyNeedsRevision } = updated
+      Object.assign(chapters.value[index], { title, outline, outlineNote, outlineRevision, outlineUpdatedAt, bodyNeedsRevision })
+      return chapters.value[index]
+    }
     return updated
   }
 

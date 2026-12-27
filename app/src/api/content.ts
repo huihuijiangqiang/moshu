@@ -52,6 +52,8 @@ interface TrashDto {
 
 interface ChapterListDto {
   id: string
+  resume?: boolean
+  has_candidate?: boolean
   volume_id: string | null
   title: string
   idx: number
@@ -785,6 +787,7 @@ function chapterFromDto(dto: ChapterListDto, status: Chapter['status']): Chapter
     title: dto.title,
     words: dto.words,
     status,
+    hasCandidate: dto.has_candidate === true,
     outline: dto.outline ?? [],
     outlineNote: dto.outline_note ?? '',
     outlineRevision: dto.outline_revision ?? 0,
@@ -901,8 +904,8 @@ const realApi = {
 
   async listChapters(projectId = 'p1'): Promise<Chapter[]> {
     const rows = await request<ChapterListDto[]>(`/projects/${projectId}/chapters`)
-    const chapters = rows.map((row, index) =>
-      chapterFromDto(row, row.words === 0 ? 'outlined' : index === rows.length - 1 ? 'drafting' : 'done')
+    const chapters = rows.map(row =>
+      chapterFromDto(row, row.resume && (row.words > 0 || row.has_candidate) ? 'drafting' : row.words > 0 ? 'done' : 'outlined')
     )
     chapters.forEach((chapter) => chapterCache.set(chapter.id, chapter))
     return chapters

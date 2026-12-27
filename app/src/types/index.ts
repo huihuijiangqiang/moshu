@@ -135,6 +135,8 @@ export interface Chapter {
   title: string
   words: number
   status: ChapterStatus
+  /** 仅标记本账号有权限打开、且已有文字的候选。 */
+  hasCandidate?: boolean
   /** 章纲节点，一键成章按它逐点推进 */
   outline: string[]
   outlineNote: string

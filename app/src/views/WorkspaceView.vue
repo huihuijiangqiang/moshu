@@ -706,7 +706,14 @@ async function loadGenerationDrafts() {
   draftsLoading.value = true
   try {
     const rows = await generationDraftApi.list(id)
-    if (!disposed && sequence === draftLoadSequence && store.activeId === id) generationDrafts.value = rows
+    if (!disposed && sequence === draftLoadSequence && store.activeId === id) {
+      generationDrafts.value = rows
+      if (store.active) {
+        store.active.hasCandidate = rows.some(draft =>
+          (draft.status === 'ready' || draft.status === 'failed') && draft.generatedWords > 0)
+        if (!store.active.hasCandidate && !store.active.words) store.active.status = 'outlined'
+      }
+    }
   } catch (error) {
     if (!disposed && sequence === draftLoadSequence && store.activeId === id) {
       generationDrafts.value = []

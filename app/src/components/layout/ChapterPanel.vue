@@ -107,7 +107,7 @@ const stickyGroup = computed(() => {
 function chapterLabel(chapter: Chapter) {
   const status = chapter.status === 'outlined' ? (chapter.outline.length ? `章纲 ${chapter.outline.length} 条` : '待写')
     : `${chapter.words.toLocaleString()} 字`
-  return `第${chapter.index}章 ${shortTitle(chapter.title, '章') || '未命名'} · ${status}`
+  return `第${chapter.index}章 ${shortTitle(chapter.title, '章') || '未命名'} · ${status}${chapter.hasCandidate ? ' · 有候选' : ''}`
 }
 
 function measureViewport() {
@@ -337,7 +337,8 @@ onBeforeUnmount(() => {
             >
               <span class="wk-row-num">{{ String(item.chapter.index).padStart(3, '0') }}</span>
               <span class="wk-row-name">{{ shortTitle(item.chapter.title, '章') || '未命名' }}</span>
-              <span v-if="item.chapter.status === 'outlined'" class="wk-row-meta chapter-outline">{{ item.chapter.outline.length ? `章纲 ${item.chapter.outline.length}` : '待写' }}</span>
+              <span v-if="item.chapter.hasCandidate" class="wk-row-meta chapter-candidate">有候选</span>
+              <span v-else-if="item.chapter.status === 'outlined'" class="wk-row-meta chapter-outline">{{ item.chapter.outline.length ? `章纲 ${item.chapter.outline.length}` : '待写' }}</span>
               <span v-else class="wk-row-meta chapter-words">{{ item.chapter.words < 1000 ? item.chapter.words : (item.chapter.words / 1000).toFixed(1) + 'k' }}</span>
             </button>
           </template>
@@ -374,6 +375,7 @@ onBeforeUnmount(() => {
   font-size: var(--fs-md);
   font-weight: 650;
 }
+.chapter-panel .chapter-candidate { color: var(--bookmark); font-weight: 600; }
 .chapter-count {
   min-width: 0;
   overflow: hidden;

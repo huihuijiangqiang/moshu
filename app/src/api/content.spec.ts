@@ -15,6 +15,19 @@ describe('chapter detail responses', () => {
     outline: [], summary: null, content_html: '<p>正文</p>', rev: 4
   }
 
+  it('采用服务端续写标记并识别未入稿的候选', async () => {
+    vi.mocked(request).mockResolvedValueOnce([
+      { ...detail, id: 'a', words: 0, has_candidate: true, resume: true },
+      { ...detail, id: 'b', idx: 2, words: 1 },
+      { ...detail, id: 'c', idx: 3, words: 0 }
+    ])
+    expect(await contentApi.listChapters('resume')).toMatchObject([
+      { id: 'a', status: 'drafting', hasCandidate: true },
+      { id: 'b', status: 'done', hasCandidate: false },
+      { id: 'c', status: 'outlined', hasCandidate: false }
+    ])
+  })
+
   it('rejects incomplete responses without changing cached content or the revision used to save', async () => {
     const http = vi.mocked(request)
     http.mockResolvedValueOnce(detail)

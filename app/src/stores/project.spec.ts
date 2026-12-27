@@ -30,6 +30,35 @@ describe('project chapter loading', () => {
   })
   afterEach(() => vi.restoreAllMocks())
 
+  it('优先续写标记，旧目录跳过预建空章，只有章纲时从第一章开始', async () => {
+    const store = useProjectStore()
+    const blank: Chapter = { ...chapter, id: 'next', index: 2, words: 0, status: 'outlined' }
+    vi.spyOn(contentApi, 'getProject').mockResolvedValue({ ...project })
+    vi.spyOn(contentApi, 'listChapters')
+      .mockResolvedValueOnce([chapter, blank, { ...blank, id: 'last', index: 3 }])
+      .mockResolvedValueOnce([{ ...blank, id: 'first', index: 1 }, blank])
+      .mockResolvedValueOnce([{ ...chapter, status: 'drafting' }, { ...blank, words: 100 }])
+      .mockResolvedValueOnce([chapter, { ...blank, hasCandidate: true }])
+      .mockResolvedValueOnce([])
+    for (const [i, expected] of ['ch', 'first', 'ch', 'next', null].entries()) {
+      await store.load('book-' + i)
+      expect(store.activeId).toBe(expected)
+    }
+  })
+
+  it('修改章纲响应只更新大纲，不替换尚在编辑中的正文和版本', async () => {
+    const store = useProjectStore()
+    const pending = deferred<Chapter>()
+    vi.spyOn(contentApi, 'updateChapterPlan').mockReturnValueOnce(pending.promise)
+    const updating = store.updateChapterPlan('ch', {
+      title: '新标题', outline: [], outlineNote: '', baseRevision: 0, bodyNeedsRevision: false
+    })
+    store.setContent('ch', '<p>新正文</p>', 9)
+    pending.resolve({ ...detail, title: '新标题', outlineRevision: 1 })
+    await updating
+    expect(store.active).toMatchObject({ title: '新标题', content: '<p>新正文</p>', rev: 9, outlineRevision: 1 })
+  })
+
   it('coalesces a preload and a workspace request and caches even an empty chapter', async () => {
     const store = useProjectStore()
     const read = deferred<Chapter>()
