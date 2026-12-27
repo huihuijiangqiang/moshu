@@ -66,6 +66,11 @@ def normalize_retrieval_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+def normalize_query_term(text: str) -> str:
+    """Use the same Unicode form for scene and full-outline semantic queries."""
+    return unicodedata.normalize("NFKC", text).strip()
+
+
 def normalize_structured_queries(
     queries: Mapping[str, str | Sequence[str]],
     *,
@@ -93,7 +98,7 @@ def normalize_structured_queries(
         for raw_term in terms:
             if not isinstance(raw_term, str):
                 raise ValueError(f"structured query group {raw_group!r} contains a non-string term")
-            term = unicodedata.normalize("NFKC", raw_term).strip()
+            term = normalize_query_term(raw_term)
             identity = normalize_retrieval_text(term)
             if not identity or identity in seen[group]:
                 continue

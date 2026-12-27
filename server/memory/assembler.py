@@ -20,7 +20,7 @@ from db.models_core import Chapter, ChapterBody, Volume
 from db.models_positioning import ProjectPositioning
 from db.models_scene_cards import ChapterScene
 from services.codex_states import latest_author_states
-from services.retrieval import ConsistencyRetrieval
+from services.retrieval import ConsistencyRetrieval, normalize_query_term
 from services.timeline import author_override_offset
 
 
@@ -872,7 +872,9 @@ class ContextAssembler:
                 semantic = await self.retrieval.retrieve_similar_entities_l3(
                     self.db,
                     project_id,
-                    query_text,
+                    # Keep literal name/alias matches on the author's text above.
+                    # Do not truncate the full query to the scene group's 12 terms.
+                    "\n".join(normalize_query_term(node) for node in outline_nodes if node.strip()),
                     top_k=8,
                     threshold=0.62,
                     exclude_entry_ids=[*matched, *resident_ids],

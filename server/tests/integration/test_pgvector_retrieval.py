@@ -186,6 +186,16 @@ async def test_one_query_vector_per_assembly_serves_both_codex_and_distant_prose
     # Identical text in a later assembly is embedded afresh.
     assert calls == ["近似角色", "近似角色"]
 
+    calls.clear()
+    await assembler.build("proj_pg", "ch_pg", ["近似角色，查证"])
+    assert calls == ["近似角色", "近似角色,查证"]
+
+    # A full outline beyond the scene limit is a genuinely different query.
+    calls.clear()
+    nodes = [f"线段{index}" for index in range(13)]
+    await assembler.build("proj_pg", "ch_pg", nodes)
+    assert calls == ["\n".join(nodes[:12]), "\n".join(nodes)]
+
 
 async def test_embedding_round_trips_as_a_halfvec(seeded):
     """HALFVEC(2048) round-trips with expected half-precision quantization."""
