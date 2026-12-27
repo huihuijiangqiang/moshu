@@ -538,6 +538,15 @@ const saveLabel = computed(() => {
 })
 
 const activeSaveConflict = computed(() => saveConflict.value?.chapterId === store.activeId ? saveConflict.value : null)
+const generationDisabledReason = computed(() => {
+  if (largeChapter.value) return '本章已进入分页阅读，拆分后才能生成整章。'
+  if (activeRecovery.value) return '请先选择要保留的草稿。'
+  if (!online.value || saveState.value === 'offline') return '当前离线，联网后才能生成整章。'
+  if (activeSaveConflict.value || saveState.value === 'conflict') return '请先处理正文版本冲突。'
+  if (saveState.value === 'error') return '请先重试保存正文。'
+  if (saveState.value === 'dirty' || saveState.value === 'saving') return '正文同步后即可生成整章。'
+  return undefined
+})
 const restoreDisabledReason = computed(() => {
   if (activeRecovery.value) return '请先处理本地草稿，再恢复历史版本。'
   if (!online.value) return '联网后才能恢复历史版本。当前草稿仍保存在本地。'
@@ -1464,6 +1473,7 @@ function openActiveSceneGuard() {
         @edit-outline="editChapterPlan"
         :inert="(!bodyReady || !!activeRecovery) && !mobileReadOnly"
         :generating="generating"
+        :generation-disabled-reason="generationDisabledReason"
         :generation-error="generationError"
         :generation-error-code="generationErrorCode"
         :last-generation-options="lastGenerationOptions"

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { contentApi } from '@/api/content'
+import { ApiError } from '@/api/http'
 import { useProjectStore } from '@/stores/project'
 import { codexEntrySearchText, useCodexStore } from '@/stores/codex'
 import { useGuardStore } from '@/stores/guard'
@@ -22,6 +23,7 @@ import type { GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSum
 const props = withDefaults(defineProps<{
   online?: boolean
   generating?: boolean
+  generationDisabledReason?: string
   generationError?: string
   generationErrorCode?: string
   lastGenerationOptions?: GenerationControls | null
@@ -98,6 +100,8 @@ const referenceStatesLoading = ref(false)
 const referenceStatesError = ref('')
 const previewOpen = ref(false)
 const previewLoading = ref(false)
+const checkingGeneration = ref(false)
+const generationNotice = ref('')
 const previewError = ref('')
 const preview = ref<GenerationPreview | null>(null)
 const previewOptionsKey = ref('')
@@ -463,6 +467,10 @@ async function loadBudget() {
   const chapterId = project.activeId
   if (!projectId || !chapterId || tab.value !== 'ai' || props.mobileReadOnly ||
       loadingContext.value || previewLoading.value || contextBudget.value || currentPreview.value) return
+  if (!props.online) {
+    contextError.value = '当前离线，联网后可以重试。'
+    return
+  }
   const controller = new AbortController()
   budgetRequest = controller
   loadingContext.value = true
@@ -470,8 +478,8 @@ async function loadBudget() {
   try {
     const result = await contentApi.getContextBudget(projectId, chapterId, contextMode.value, controller.signal)
     if (!controller.signal.aborted) contextBudget.value = result
-  } catch (error) {
-    if (!controller.signal.aborted) contextError.value = error instanceof Error ? error.message : '上下文加载失败'
+  } catch {
+    if (!controller.signal.aborted) contextError.value = '未能读取本章参考资料，请稍后重试。'
   } finally {
     if (controller === budgetRequest) {
       budgetRequest = undefined
@@ -512,9 +520,14 @@ watch(() => generationOptionsKey(), () => {
   contextBudget.value = null
   contextError.value = ''
   if (previewLoading.value) {
+    if (checkingGeneration.value) generationNotice.value = '内容或参数已变化，已取消检查。请确认后重新生成。'
     cancelPreviewRequest()
     if (previewOpen.value) previewError.value = '本章内容或生成参数已变化，请重新检查。'
   }
+})
+
+watch(() => props.generationDisabledReason || !props.online || props.generating, blocked => {
+  if (blocked && checkingGeneration.value) stopPreflight()
 })
 
 watch(tab, value => {
@@ -533,6 +546,8 @@ async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview 
   const options = generationOptions()
   const optionsKey = generationOptionsKey(options)
   if (showPanel) previewOpen.value = true
+  generationNotice.value = ''
+  checkingGeneration.value = !showPanel
   previewLoading.value = true
   previewError.value = ''
   try {
@@ -545,23 +560,28 @@ async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview 
   } catch (error) {
     if (!controller.signal.aborted) {
       preview.value = null
-      previewError.value = error instanceof Error ? error.message : '提示词预览加载失败'
+      previewError.value = error instanceof ApiError && error.status === 403
+        ? '当前账号没有本章生成权限，请核对团队角色和章节分工。'
+        : '本章检查未完成，没有发起正文生成。请检查网络后重试。'
       previewOpen.value = true
     }
     return null
   } finally {
     if (previewRequest === controller) {
       previewRequest = undefined
+      checkingGeneration.value = false
       previewLoading.value = false
     }
   }
 }
 
 async function requestGeneration() {
+  if (previewLoading.value || props.generating || props.generationDisabledReason || !props.online) return
+  generationNotice.value = ''
   // 只复用刚展示的同章检查。生成端仍按最新内容装配并校验权限和预算后才预扣。
   const recent = previewOpen.value && Date.now() - previewTime < 30_000 ? currentPreview.value : null
   const result = recent ?? await loadPromptPreview(false)
-  if (!result) return
+  if (!result || props.generationDisabledReason || props.generating || !props.online) return
   if (result.preflight.blocking) {
     previewOpen.value = true
     return
@@ -580,7 +600,13 @@ function openPromptPreview() {
 function cancelPreviewRequest() {
   previewRequest?.abort()
   previewRequest = undefined
+  checkingGeneration.value = false
   previewLoading.value = false
+}
+
+function stopPreflight() {
+  closePromptPreview()
+  generationNotice.value = '检查已取消，未提交正文生成。'
 }
 
 function closePromptPreview() {
@@ -768,6 +794,7 @@ const effectiveReferenceStates = computed(() => {
 
 watch(() => project.activeId, () => {
   ++referenceStateRequest
+  generationNotice.value = ''
   ++draftRequest
   draftDetailLoading.value = false
   closePromptPreview()
@@ -1101,7 +1128,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <header class="assistant-heading">
           <h2>AI 助手</h2>
           <button
-            v-if="!props.generating" class="assistant-link" type="button" :disabled="previewLoading || !project.active"
+            v-if="!props.generating" class="assistant-link" type="button" :disabled="previewLoading || !project.active || !props.online"
             @click="openPromptPreview"
           >预览提示词</button>
         </header>
@@ -1136,10 +1163,17 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <button
           v-if="props.generating" class="wk-btn wk-btn-block" type="button" @click="emit('stop')"
         >停止生成</button>
+        <div v-else-if="checkingGeneration" class="preflight-progress">
+          <span role="status">正在检查本章，尚未生成正文</span>
+          <button class="wk-btn wk-btn-xs" type="button" @click="stopPreflight">取消检查</button>
+        </div>
         <button
           v-else class="wk-btn wk-btn-block" type="button" data-primary="true"
-          :disabled="previewLoading || !project.active" @click="requestGeneration"
-        >{{ previewLoading ? '正在检查本章…' : '按章纲生成整章' }}</button>
+          :disabled="previewLoading || !project.active || !props.online || !!props.generationDisabledReason" @click="requestGeneration"
+        >{{ previewLoading ? '正在预览提示词…' : '按章纲生成整章' }}</button>
+        <p v-if="!props.generating && (props.generationDisabledReason || generationNotice)" class="prompt-preview-note" role="status">
+          {{ props.generationDisabledReason || generationNotice }}
+        </p>
         <div v-if="props.generationError" class="generation-recovery" role="alert">
           <div class="generation-recovery-title">
             <strong>{{ generationErrorLabel }}</strong>
@@ -1150,14 +1184,14 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
               v-if="canRetryGeneration"
               class="wk-btn wk-btn-xs"
               type="button"
-              :disabled="props.generating"
+              :disabled="props.generating || previewLoading || !!props.generationDisabledReason"
               @click="emit('retryGeneration')"
             >重试</button>
             <button
               v-if="canDowngradeGeneration"
               class="wk-btn wk-btn-xs"
               type="button"
-              :disabled="props.generating"
+              :disabled="props.generating || previewLoading || !!props.generationDisabledReason"
               data-primary="true"
               @click="emit('downgradeGeneration')"
             >切换基础档重试</button>
@@ -1591,6 +1625,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .generation-fields > div { grid-column: 1 / -1; }
 .generation-fields .row-between > :last-child { max-width: 75%; text-align: right; }
 .context-budget { padding-block: var(--u1); }
+.preflight-progress { display: flex; align-items: center; justify-content: space-between; gap: var(--u2); font-size: var(--fs-sm); color: var(--ink-2); }
+.preflight-progress button { flex: none; }
 .context-budget[open] { padding-bottom: var(--u4); }
 .budget-layer { display: grid; gap: var(--u1); margin-top: var(--u2); }
 .assistant-guard { border-bottom: 0; }

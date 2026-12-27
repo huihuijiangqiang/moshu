@@ -276,6 +276,31 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it.each(['cancel', 'offline', 'editing', 'settings', 'another-stream'])('does not generate from a superseded check (%s)', async action => {
+    const { wrapper } = await mountPanel()
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    const result = await generationApi.previewGeneration({
+      chapterId: 'ch87', targetWords: 3000, model: 'basic', useStyleProfile: true, dialogueDensity: 'high'
+    })
+    let resolve!: (value: generationApi.GenerationPreview) => void
+    const preview = vi.spyOn(generationApi, 'previewGeneration').mockReturnValue(new Promise(done => { resolve = done }))
+    await wrapper.get('.assistant-generation button[data-primary="true"]').trigger('click')
+    expect(wrapper.get('.preflight-progress').text()).toContain('取消检查')
+    if (action === 'cancel') await wrapper.get('.preflight-progress button').trigger('click')
+    if (action === 'offline') await wrapper.setProps({ online: false })
+    if (action === 'editing') await wrapper.setProps({ generationDisabledReason: '正在同步' })
+    if (action === 'settings') await wrapper.get('input[type="number"]').setValue('4500')
+    if (action === 'another-stream') await wrapper.setProps({ generating: true })
+    expect(preview.mock.calls[0][1]?.aborted).toBe(true)
+    resolve(result)
+    await flushPromises()
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    expect(wrapper.find('.preflight-progress').exists()).toBe(false)
+    if (action === 'cancel') expect(wrapper.text()).toContain('检查已取消，未提交正文生成')
+    if (action === 'editing') expect(wrapper.get('.assistant-generation button[data-primary="true"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('previews the assembled prompt without starting generation', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
