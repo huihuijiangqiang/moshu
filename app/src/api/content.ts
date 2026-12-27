@@ -1365,11 +1365,11 @@ const realApi = {
       body: JSON.stringify({ action, issue_rev: issueRev })
     })
   },
-  async getContextLayers(_projectId: string, chapterId: string, contextMode = 'smart'): Promise<ContextLayer[]> {
-    const result = await request<{ layers: ContextLayer[] }>(
-      `/generate/context/${chapterId}?contextMode=${encodeURIComponent(contextMode)}`
+  async getContextBudget(_projectId: string, chapterId: string, contextMode = 'smart', signal?: AbortSignal) {
+    return request<{ layers: ContextLayer[]; contextBudget?: number }>(
+      `/generate/context/${encodeURIComponent(chapterId)}?contextMode=${encodeURIComponent(contextMode)}`,
+      { signal }
     )
-    return result.layers
   },
   draftParagraphs: []
 }

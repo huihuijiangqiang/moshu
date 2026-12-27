@@ -24,7 +24,7 @@ async function loadContext() {
     return
   }
   try {
-    layers.value = await contentApi.getContextLayers(projectId, chapterId, 'smart')
+    layers.value = (await contentApi.getContextBudget(projectId, chapterId, 'smart')).layers
   } catch {
     layers.value = []
   }

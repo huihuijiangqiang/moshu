@@ -43,7 +43,7 @@ async function mountPanel() {
   await router.push('/projects/p1/write')
   await router.isReady()
   await Promise.all([useProjectStore().load('p1'), useCodexStore().load('p1')])
-  vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+  vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
   const wrapper = mount(AiSidePanel, {
     attachTo: document.body,
     props: { drafts: [], draftsLoading: false },
@@ -223,6 +223,59 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('assembles context only on demand, keeps the elastic limit and invalidates it on chapter changes', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    const store = useProjectStore(pinia)
+    const budget = vi.mocked(contentApi.getContextBudget).mockResolvedValue({
+      layers: [{ key: 'resident', label: '常驻设定', tokens: 1600, detail: '1 项' }],
+      contextBudget: 64000
+    })
+    const ai = wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!
+    await ai.trigger('click')
+    const first = store.activeId
+    store.activeId = store.chapters.find(c => c.id !== first)!.id
+    await flushPromises()
+    const details = wrapper.get<HTMLDetailsElement>('.context-budget')
+    expect(budget).not.toHaveBeenCalled()
+    expect(details.text()).toContain('展开查看')
+    details.element.open = true
+    await details.trigger('toggle')
+    await flushPromises()
+    expect(budget).toHaveBeenCalledTimes(1)
+    expect(details.text()).toContain('1.6k / 64.0k')
+    details.element.open = false
+    await details.trigger('toggle')
+    details.element.open = true
+    await details.trigger('toggle')
+    store.activeId = first
+    await flushPromises()
+    expect(details.element.open).toBe(false)
+    expect(details.text()).not.toContain('1.6k')
+    expect(budget).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('cancels pending checks on chapter switches and never starts generation for a different chapter', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    const store = useProjectStore(pinia)
+    const result = await generationApi.previewGeneration({
+      chapterId: store.activeId!, targetWords: 3000, model: 'basic', useStyleProfile: true, dialogueDensity: 'high'
+    })
+    let finish!: (preview: generationApi.GenerationPreview) => void
+    const preview = vi.spyOn(generationApi, 'previewGeneration').mockReturnValue(new Promise(resolve => { finish = resolve }))
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    await wrapper.get('button[data-primary="true"]').trigger('click')
+    store.activeId = store.chapters.find(c => c.id !== store.activeId)!.id
+    await flushPromises()
+    expect(preview.mock.calls[0][1]?.aborted).toBe(true)
+    finish(result)
+    await flushPromises()
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    expect(wrapper.find('.prompt-preview').exists()).toBe(false)
+    expect(contentApi.getContextBudget).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('previews the assembled prompt without starting generation', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
@@ -233,7 +286,7 @@ describe('writing reference side panel', () => {
     await router.push('/projects/p1/write')
     await router.isReady()
     await Promise.all([useProjectStore().load('p1'), useCodexStore().load('p1')])
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     const wrapper = mount(AiSidePanel, {
       attachTo: document.body,
       props: { drafts: [], draftsLoading: false },
@@ -294,7 +347,7 @@ describe('writing reference side panel', () => {
     await router.push('/projects/p1/write')
     await router.isReady()
     await Promise.all([useProjectStore().load('p1'), useCodexStore().load('p1')])
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     const wrapper = mount(AiSidePanel, {
       attachTo: document.body,
       props: { drafts: [], draftsLoading: false },
@@ -312,16 +365,31 @@ describe('writing reference side panel', () => {
     await previewButton.trigger('click')
     await flushPromises()
 
-    expect(previewSpy).toHaveBeenLastCalledWith(expect.objectContaining({ contextMode: 'deep' }))
+    expect(previewSpy).toHaveBeenLastCalledWith(expect.objectContaining({ contextMode: 'deep' }), expect.any(AbortSignal))
     const region = wrapper.get('[role="region"]')
     expect(region.text()).toContain('上下文用量 · 深度')
     expect(region.text()).toContain('156,000 / 208,000')
     expect(region.text()).toContain('正文向量召回')
     expect(region.text()).toContain('低相关内容已省略')
 
+    const details = wrapper.get<HTMLDetailsElement>('.context-budget')
+    details.element.open = true
+    await details.trigger('toggle')
+    expect(details.text()).toContain('156.0k / 208.0k')
+    expect(contentApi.getContextBudget).not.toHaveBeenCalled()
     await wrapper.get('button[data-primary="true"]').trigger('click')
     await flushPromises()
     expect(wrapper.emitted('generate')?.[0]?.[0]).toMatchObject({ contextMode: 'deep' })
+    expect(previewSpy).toHaveBeenCalledTimes(1)
+    const active = useProjectStore(pinia).active!
+    active.outlineRevision = (active.outlineRevision ?? 0) + 1
+    await flushPromises()
+    expect(region.text()).toContain('请重新检查')
+    expect(details.text()).toContain('展开查看')
+    expect(contentApi.getContextBudget).not.toHaveBeenCalled()
+    await wrapper.get('button[data-primary="true"]').trigger('click')
+    await flushPromises()
+    expect(previewSpy).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 
@@ -346,7 +414,7 @@ describe('writing reference side panel', () => {
     await router.push('/projects/p1/write')
     await router.isReady()
     await Promise.all([useProjectStore().load('p1'), useCodexStore().load('p1')])
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     const wrapper = mount(AiSidePanel, {
       attachTo: document.body,
       props: { drafts: [], draftsLoading: false },
@@ -387,7 +455,7 @@ describe('writing reference side panel', () => {
     await router.push('/projects/p1/write')
     await router.isReady()
     await Promise.all([useProjectStore().load('p1'), useCodexStore().load('p1')])
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     const wrapper = mount(AiSidePanel, {
       attachTo: document.body,
       props: { drafts: [], draftsLoading: false },
@@ -652,7 +720,7 @@ describe('writing reference side panel', () => {
       id: 'pn-1', projectId: 'p1', chapterId: 'ch87', chapterIndex: 87,
       chapterTitle: '断刃', content: '让老周头先认出剑穗。', createdAt: '2026-09-07T10:00:00Z'
     }
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([existing])
     const create = vi.spyOn(contentApi, 'createProjectNote').mockResolvedValue({
       ...existing, id: 'pn-2', content: '雨停后再揭示玄铁令。'
@@ -692,7 +760,7 @@ describe('writing reference side panel', () => {
     await Promise.all([project.load('p1'), useCodexStore().load('p1')])
     let resolveP1!: (value: ProjectNote[]) => void
     let resolveP2!: (value: ProjectNote[]) => void
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockImplementation((projectId) => new Promise((resolve) => {
       if (projectId === 'p1') resolveP1 = resolve
       else resolveP2 = resolve

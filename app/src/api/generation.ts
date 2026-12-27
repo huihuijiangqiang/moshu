@@ -154,7 +154,7 @@ export function streamInline(opts: InlineGenerateOptions, h: StreamHandlers): ()
   return startStream('/generate/inline', opts, h)
 }
 
-export async function previewGeneration(opts: GenerateOptions | InlineGenerateOptions): Promise<GenerationPreview> {
+export async function previewGeneration(opts: GenerateOptions | InlineGenerateOptions, signal?: AbortSignal): Promise<GenerationPreview> {
   if (USE_MOCK) {
     const mockBudget = opts.contextMode === 'fast'
       ? 64000
@@ -198,6 +198,7 @@ export async function previewGeneration(opts: GenerateOptions | InlineGenerateOp
     }
   }
   return request<GenerationPreview>('/generate/preview', {
+    signal,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(opts)

@@ -30,7 +30,7 @@ describe('writing workspace word count', () => {
     chapter.content = undefined
     store.activeId = chapter.id
     vi.spyOn(contentApi, 'getChapter').mockResolvedValue({ ...chapter, content: '<p>四字正文</p>', rev: 1 })
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
 
     const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })

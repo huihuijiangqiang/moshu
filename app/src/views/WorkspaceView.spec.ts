@@ -46,7 +46,7 @@ describe('mobile writing workspace', () => {
     await router.push('/projects/p1/write')
     await router.isReady()
     await Promise.all([useProjectStore().load('p1'), useCodexStore().load('p1')])
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
 
     const wrapper = mount(WorkspaceView, {
@@ -133,7 +133,7 @@ describe('mobile writing workspace', () => {
     expect(new DOMParser().parseFromString(large.content, 'text/html').body.children.length).toBe(200)
     normal.content = '<p>普通章节正文</p>'
     store.activeId = large.id
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
 
     const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
@@ -164,7 +164,7 @@ describe('mobile writing workspace', () => {
     const chapter = store.chapters.find((item) => item.id === 'ch88')
     if (!chapter) throw new Error('chapter not found')
     chapter.content = '<p data-paragraph-id="empty-first-paragraph"></p>'
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
 
     const wrapper = mount(WorkspaceView, {
@@ -232,7 +232,7 @@ describe('mobile writing workspace', () => {
       createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z'
     }
     vi.spyOn(scenesApi, 'list').mockResolvedValue([scene])
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
     await router.push('/projects/p1/write?chapter=ch89&scene=scene-ch89-review')
     await router.isReady()
@@ -282,7 +282,7 @@ describe('mobile writing workspace', () => {
     })
     store.activeId = 'ch87'
     await store.openChapter('ch87')
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
     const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
     await vi.waitFor(() => expect(wrapper.get('.ProseMirror').text()).toContain('沈砚'), { timeout: 3000 })
@@ -357,7 +357,7 @@ describe('mobile writing workspace', () => {
       content: '雨声压住了院外的脚步。',
       segments: [{ id: 'segment-1', text: '雨声压住了院外的脚步。', decision: 'pending' }]
     }
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
     vi.spyOn(generationDraftApi, 'list').mockResolvedValue([summary])
     vi.spyOn(generationDraftApi, 'get').mockResolvedValue(detail)

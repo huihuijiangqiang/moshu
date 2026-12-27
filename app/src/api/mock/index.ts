@@ -1307,13 +1307,14 @@ export const mockApi = {
     if (i) i.resolved = true
   },
 
-  async getContextLayers(
+  async getContextBudget(
     _projectId?: string,
     _chapterId?: string,
-    _contextMode?: string
-  ): Promise<ContextLayer[]> {
+    _contextMode?: string,
+    _signal?: AbortSignal
+  ): Promise<{ layers: ContextLayer[]; contextBudget?: number }> {
     await delay(150)
-    return structuredClone(seed.contextLayers)
+    return { layers: structuredClone(seed.contextLayers) }
   },
 
   draftParagraphs: seed.draftParagraphs

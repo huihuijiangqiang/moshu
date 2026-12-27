@@ -64,7 +64,7 @@ describe('manuscript positions', () => {
       removeItem: (key: string) => memory.delete(key)
     })
     vi.spyOn(session, 'getSessionUser').mockReturnValue({ id: 'writer', name: '作者', email: null, plan: 'studio' })
-    vi.spyOn(contentApi, 'getContextLayers').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
     vi.mocked(idbGet).mockReset()
   })

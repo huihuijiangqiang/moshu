@@ -6,7 +6,7 @@ import { useProjectStore } from '@/stores/project'
 import { codexEntrySearchText, useCodexStore } from '@/stores/codex'
 import { useGuardStore } from '@/stores/guard'
 import { useStylesStore } from '@/stores/styles'
-import { CODEX_KIND_LABEL, type CodexEntry, type CodexStateHistoryItem, type ContextLayer, type ContextMode, type GenerationControls, type GuardIssue, type ProjectNote } from '@/types'
+import { CODEX_KIND_LABEL, type CodexEntry, type CodexStateHistoryItem, type ContextMode, type GenerationControls, type GuardIssue, type ProjectNote } from '@/types'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
 import AppIcon from '@/components/ui/AppIcon.vue'
@@ -63,7 +63,9 @@ const guard = useGuardStore()
 const styles = useStylesStore()
 const { toProject } = useProjectNavigation()
 
-const layers = ref<ContextLayer[]>([])
+const contextBudget = ref<Awaited<ReturnType<typeof contentApi.getContextBudget>> | null>(null)
+const budgetExpanded = ref(false)
+let budgetRequest: AbortController | undefined
 const tabLabels = { ai: 'AI', long: '长篇', drafts: '候选', refs: '资料', review: '审稿', notes: '笔记' }
 type PanelTab = keyof typeof tabLabels
 const tab = ref<PanelTab>('ai')
@@ -117,7 +119,8 @@ const longAutoRun = ref(false)
 let longPollTimer: number | null = null
 let longPumpInFlight = false
 let referenceStateRequest = 0
-let previewRequest = 0
+let previewRequest: AbortController | undefined
+let previewTime = 0
 let notesRequest = 0
 
 const CONTEXT_MODES: ReadonlyArray<{ value: ContextMode; label: string; budget: number; title: string }> = [
@@ -140,7 +143,7 @@ const tabCounts = computed<Partial<Record<PanelTab, number>>>(() => ({
 
 function openTab(target: PanelTab) {
   if (!availableTabs.value.includes(target)) return
-  if (target !== 'ai' && previewOpen.value) closePromptPreview()
+  if (target !== 'ai') closePromptPreview()
   tab.value = target
   const pane = tabsEl.value?.closest<HTMLElement>('.wk-pane-right')
   if (pane) pane.scrollTop = 0
@@ -162,12 +165,12 @@ function moveTab(event: KeyboardEvent) {
 }
 
 const reviewingDraft = computed(() => tab.value === 'drafts' && !!(selectedDraft.value || draftDetailLoading.value))
-defineExpose({ openTab, openDraft, reviewingDraft })
+defineExpose({ openTab, openDraft, reviewingDraft, previewOpen })
 
 watch(() => props.mobileReadOnly, (value) => {
   if (value) {
     if (tab.value !== 'drafts') tab.value = 'notes'
-    if (previewOpen.value) closePromptPreview()
+    closePromptPreview()
   }
 }, { immediate: true })
 
@@ -396,6 +399,8 @@ watch(() => tab.value, (value) => {
 onBeforeUnmount(() => {
   clearLongPoll()
   longAutoRun.value = false
+  closePromptPreview()
+  cancelBudgetRequest()
 })
 
 watch(() => project.project?.id, () => void loadNotes(), { immediate: true })
@@ -442,32 +447,43 @@ function noteTime(value: string) {
   })
 }
 
-watch(
-  () => [project.project?.id, project.activeId, contextMode.value] as const,
-  async ([projectId, chapterId, selectedContextMode], _, onCleanup) => {
-    let current = true
-    onCleanup(() => { current = false })
-    layers.value = []
-    if (!projectId || !chapterId) {
+watch(() => project.project?.styleProfile, id => {
+  if (id) void styles.load().catch(() => { /* 保留「已绑定风格档」的降级显示 */ })
+}, { immediate: true })
+
+function cancelBudgetRequest() {
+  budgetRequest?.abort()
+  budgetRequest = undefined
+  loadingContext.value = false
+}
+
+// 装配会执行向量检索。仅在作者主动展开时请求，浏览章节和改稿不应触发。
+async function loadBudget() {
+  const projectId = project.project?.id
+  const chapterId = project.activeId
+  if (!projectId || !chapterId || tab.value !== 'ai' || props.mobileReadOnly ||
+      loadingContext.value || previewLoading.value || contextBudget.value || currentPreview.value) return
+  const controller = new AbortController()
+  budgetRequest = controller
+  loadingContext.value = true
+  contextError.value = ''
+  try {
+    const result = await contentApi.getContextBudget(projectId, chapterId, contextMode.value, controller.signal)
+    if (!controller.signal.aborted) contextBudget.value = result
+  } catch (error) {
+    if (!controller.signal.aborted) contextError.value = error instanceof Error ? error.message : '上下文加载失败'
+  } finally {
+    if (controller === budgetRequest) {
+      budgetRequest = undefined
       loadingContext.value = false
-      return
     }
-    loadingContext.value = true
-    contextError.value = ''
-    try {
-      const [context] = await Promise.all([
-        contentApi.getContextLayers(projectId, chapterId, selectedContextMode),
-        styles.load()
-      ])
-      if (current) layers.value = context
-    } catch (error) {
-      if (current) contextError.value = error instanceof Error ? error.message : '上下文加载失败'
-    } finally {
-      if (current) loadingContext.value = false
-    }
-  },
-  { immediate: true }
-)
+  }
+}
+
+function toggleBudget(event: Event) {
+  budgetExpanded.value = (event.currentTarget as HTMLDetailsElement).open
+  if (budgetExpanded.value) void loadBudget()
+}
 
 function generationOptions(): GenerationControls {
   return {
@@ -480,14 +496,39 @@ function generationOptions(): GenerationControls {
 }
 
 function generationOptionsKey(options = generationOptions()) {
-  return JSON.stringify({ chapterId: project.activeId, ...options })
+  const chapter = project.active
+  return JSON.stringify({
+    projectId: project.project?.id, chapterId: project.activeId, rev: chapter?.rev,
+    outline: chapter?.outlineRevision, pov: chapter?.povRevision, style: project.project?.styleProfile, ...options
+  })
 }
 
 const previewStale = computed(() => Boolean(preview.value && previewOptionsKey.value !== generationOptionsKey()))
+const currentPreview = computed(() => previewStale.value ? null : preview.value)
+
+watch(() => generationOptionsKey(), () => {
+  cancelBudgetRequest()
+  budgetExpanded.value = false
+  contextBudget.value = null
+  contextError.value = ''
+  if (previewLoading.value) {
+    cancelPreviewRequest()
+    if (previewOpen.value) previewError.value = '本章内容或生成参数已变化，请重新检查。'
+  }
+})
+
+watch(tab, value => {
+  if (value === 'ai') return
+  budgetExpanded.value = false
+  cancelBudgetRequest()
+})
 
 async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview | null> {
-  if (!project.activeId || previewLoading.value) return null
-  const requestId = ++previewRequest
+  if (!project.activeId || previewLoading.value || props.mobileReadOnly || tab.value !== 'ai') return null
+  cancelBudgetRequest()
+  contextError.value = ''
+  const controller = new AbortController()
+  previewRequest = controller
   const chapterId = project.activeId
   const options = generationOptions()
   const optionsKey = generationOptionsKey(options)
@@ -495,25 +536,31 @@ async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview 
   previewLoading.value = true
   previewError.value = ''
   try {
-    const result = await previewGeneration({ chapterId, ...options })
-    if (requestId !== previewRequest || chapterId !== project.activeId || optionsKey !== generationOptionsKey()) return null
+    const result = await previewGeneration({ chapterId, ...options }, controller.signal)
+    if (controller.signal.aborted || optionsKey !== generationOptionsKey()) return null
     preview.value = result
     previewOptionsKey.value = optionsKey
+    previewTime = Date.now()
     return result
   } catch (error) {
-    if (requestId === previewRequest) {
+    if (!controller.signal.aborted) {
       preview.value = null
       previewError.value = error instanceof Error ? error.message : '提示词预览加载失败'
       previewOpen.value = true
     }
     return null
   } finally {
-    if (requestId === previewRequest) previewLoading.value = false
+    if (previewRequest === controller) {
+      previewRequest = undefined
+      previewLoading.value = false
+    }
   }
 }
 
 async function requestGeneration() {
-  const result = await loadPromptPreview(false)
+  // 只复用刚展示的同章检查。生成端仍按最新内容装配并校验权限和预算后才预扣。
+  const recent = previewOpen.value && Date.now() - previewTime < 30_000 ? currentPreview.value : null
+  const result = recent ?? await loadPromptPreview(false)
   if (!result) return
   if (result.preflight.blocking) {
     previewOpen.value = true
@@ -524,16 +571,28 @@ async function requestGeneration() {
 
 function openPromptPreview() {
   void loadPromptPreview(true)
+  void nextTick(() => {
+    const pane = tabsEl.value?.closest<HTMLElement>('.wk-pane-right')
+    if (pane) pane.scrollTop = 0
+  })
 }
 
-function closePromptPreview() {
-  ++previewRequest
-  previewOpen.value = false
+function cancelPreviewRequest() {
+  previewRequest?.abort()
+  previewRequest = undefined
   previewLoading.value = false
 }
 
-const total = computed(() => layers.value.reduce((s, l) => s + l.tokens, 0))
-const contextBudgetLimit = computed(() => CONTEXT_MODE_BUDGET[contextMode.value])
+function closePromptPreview() {
+  cancelPreviewRequest()
+  previewOpen.value = false
+}
+
+const layers = computed(() => currentPreview.value?.layers.map(layer => ({
+  key: layer.key, tokens: layer.tokens, detail: `${layer.items.length} 项`, label: LAYER_LABEL[layer.key] ?? layer.key
+})) ?? contextBudget.value?.layers ?? [])
+const total = computed(() => currentPreview.value?.tokenBudget.context ?? layers.value.reduce((s, l) => s + l.tokens, 0))
+const contextBudgetLimit = computed(() => currentPreview.value?.tokenBudget.total ?? contextBudget.value?.contextBudget ?? CONTEXT_MODE_BUDGET[contextMode.value])
 const over = computed(() => total.value > contextBudgetLimit.value)
 const k = (n: number) => (n / 1000).toFixed(1) + 'k'
 const layerShare = (tokens: number) => total.value ? Math.min(100, (tokens / total.value) * 100) : 0
@@ -680,18 +739,16 @@ watch(() => project.activeId, () => {
   ++referenceStateRequest
   ++draftRequest
   draftDetailLoading.value = false
-  ++previewRequest
+  closePromptPreview()
   outlineExpanded.value = false
   selectedDraft.value = null
   draftDetailError.value = ''
   selectedReferenceId.value = null
   referenceStates.value = []
   referenceStatesLoading.value = false
-  previewOpen.value = false
   preview.value = null
   previewOptionsKey.value = ''
   previewError.value = ''
-  previewLoading.value = false
 })
 
 watch(
@@ -887,14 +944,14 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <button class="prompt-preview-close" type="button" aria-label="关闭提示词预览" @click="closePromptPreview"><AppIcon name="close" :size="15" /></button>
       </div>
 
-      <p v-if="previewLoading" class="prompt-preview-state">正在装配本章设定，不会调用模型或扣除积分…</p>
+      <p v-if="previewLoading" class="prompt-preview-state" role="status">正在查找相关设定和前文，不生成正文、不扣写作积分…</p>
       <div v-else-if="previewError" class="prompt-preview-state prompt-preview-error" role="alert">
         <p>{{ previewError }}</p>
         <button class="wk-btn wk-btn-xs" type="button" @click="openPromptPreview">重新检查</button>
       </div>
       <template v-else-if="preview">
         <div v-if="previewStale" class="prompt-preview-stale" role="status">
-          <span>生成参数已变化，这份提示词不再对应当前设置。</span>
+          <span>本章内容或生成参数已变化，请重新检查。</span>
           <button class="wk-btn wk-btn-xs" type="button" @click="openPromptPreview">按当前参数刷新</button>
         </div>
         <div class="prompt-preview-summary">
@@ -1075,15 +1132,20 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         </div>
       </section>
 
-      <details class="assistant-section assistant-details context-budget">
+      <details class="assistant-section assistant-details context-budget" :open="budgetExpanded" @toggle="toggleBudget">
         <summary>
           <span>上下文预算 · {{ contextModeLabel(contextMode) }}</span>
-          <span v-if="loadingContext" class="assistant-metric">装配中…</span>
+          <span v-if="loadingContext || previewLoading" class="assistant-metric">装配中…</span>
           <span v-else-if="contextError" class="assistant-warning">读取失败</span>
+          <span v-else-if="!currentPreview && !contextBudget" class="assistant-metric">展开查看</span>
           <span v-else class="assistant-metric" :class="{ 'assistant-warning': over }">{{ k(total) }} / {{ k(contextBudgetLimit) }}</span>
           <AppIcon name="chevron" :size="13" />
         </summary>
         <p v-if="contextError" class="assistant-warning">{{ contextError }}</p>
+        <button
+          v-if="!loadingContext && !previewLoading && !currentPreview && !contextBudget"
+          class="assistant-link" type="button" @click="loadBudget"
+        >{{ contextError ? '重试' : '查看预算' }}</button>
         <div v-for="layer in layers" :key="layer.key" class="budget-layer">
           <div class="row-between">
             <span :title="layer.detail">{{ layer.label }}</span><span class="assistant-metric">{{ k(layer.tokens) }}</span>
