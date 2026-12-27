@@ -175,6 +175,8 @@ interface GuardIssueDto {
 }
 
 interface GuardOverviewDto {
+  can_run_guard?: boolean
+  body_revisions?: Record<string, number>
   status: GuardOverview['status']
   queued: number
   running: number
@@ -420,6 +422,8 @@ export function guardIssueFromDto(dto: GuardIssueDto): GuardIssue {
 
 export function guardOverviewFromDto(dto: GuardOverviewDto): GuardOverview {
   return {
+    canRunGuard: dto.can_run_guard,
+    bodyRevisions: dto.body_revisions,
     status: dto.status,
     queued: dto.queued,
     running: dto.running,
@@ -1294,8 +1298,17 @@ const realApi = {
   async getGuardOverview(projectId: string): Promise<GuardOverview> {
     return guardOverviewFromDto(await request<GuardOverviewDto>(`/consistency/projects/${projectId}/overview`))
   },
-  async scanProject(projectId: string): Promise<{ queued: number; run_ids: number[] }> {
-    return request(`/consistency/projects/${projectId}/scan`, { method: 'POST' })
+  async scanProject(projectId: string, failed?: Record<string, number>): Promise<{ queued: number; run_ids: number[] }> {
+    return request(`/consistency/projects/${projectId}/scan`, {
+      method: 'POST',
+      ...(failed ? { body: JSON.stringify({ failed_revisions: failed }) } : {})
+    })
+  },
+  async scanChapter(chapterId: string, bodyRev: number, retryOnly: boolean) {
+    return request<{ run_id: number; status: string }>('/consistency/scan', {
+      method: 'POST',
+      body: JSON.stringify({ chapter_id: chapterId, body_rev: bodyRev, retry_failed_only: retryOnly })
+    })
   },
   async reflowProjectTimeline(projectId: string): Promise<TimelineReflowResult> {
     const dto = await request<TimelineReflowDto>(`/consistency/projects/${projectId}/timeline/reflow`, { method: 'POST' })

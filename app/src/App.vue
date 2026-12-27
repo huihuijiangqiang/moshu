@@ -32,6 +32,13 @@ const onUnauthorized = () => {
 onMounted(() => window.addEventListener('moshu:unauthorized', onUnauthorized))
 onUnmounted(() => window.removeEventListener('moshu:unauthorized', onUnauthorized))
 
+// Returning from the editor can change body revisions without changing projectId.
+watch([() => route.name, () => route.params.projectId], ([name, id], [from, previousId]) => {
+  if (name === 'guard' && from !== name && id === previousId && typeof id === 'string') {
+    void guard.load(id, true)
+  }
+})
+
 watch(
   () => route.params.projectId,
   async (value) => {

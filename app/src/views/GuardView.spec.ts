@@ -9,7 +9,55 @@ import { contentApi } from '@/api/content'
 
 describe('chapter-scoped guard navigation', () => {
   beforeEach(() => { document.body.innerHTML = '' })
-  afterEach(() => { document.body.innerHTML = '' })
+  afterEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+  it('does not report success for failed checks or scan another chapter without consent', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/projects/:projectId/guard', component: GuardView }
+    ] })
+    await router.push('/projects/p1/guard?chapter=ch87')
+    await useProjectStore().load('p1')
+    const guard = useGuardStore()
+    guard.loaded = true
+    guard.loadedProjectId = 'p1'
+    guard.overview = {
+      ...guard.overview, failed: 7, status: 'failed', canRunGuard: true,
+      bodyRevisions: { ch87: 4, ch84: 2 },
+      runs: Array.from({ length: 7 }, (_, i) => ({
+        chapterId: 'ch' + (87 + i), chapterIndex: 87 + i, chapterTitle: '章名',
+        bodyRev: 4, status: 'failed', phases: { extract: 'failed', summary: 'pending', scan: 'pending' },
+        errorDetail: '模型响应超时', updatedAt: '2026-01-01'
+      }))
+    }
+    const scan = vi.spyOn(guard, 'rescan').mockResolvedValue()
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true)
+    vi.stubGlobal('confirm', confirm)
+    const wrapper = mount(GuardView, { global: { plugins: [pinia, router] } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('全书前后一致')
+    expect(wrapper.text()).toContain('本章扫描失败')
+    expect(wrapper.text()).toContain('模型响应超时')
+    expect(wrapper.text()).not.toContain('扫描全书')
+    const retry = wrapper.get('.guard-controls button')
+    await retry.trigger('click')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('可能产生费用'))
+    expect(scan).not.toHaveBeenCalled()
+    await retry.trigger('click')
+    expect(scan).toHaveBeenCalledWith({ chapterId: 'ch87', rev: 4, retry: true })
+    await wrapper.get('.guard-chapter-scope button').trigger('click')
+    await flushPromises()
+    await wrapper.get('.guard-controls button').trigger('click')
+    expect(wrapper.findAll('.failed-list button')).toHaveLength(7)
+    await wrapper.get('.failed-title button').trigger('click')
+    expect(scan).toHaveBeenLastCalledWith({ failed: { ch87: 4, ch88: 4, ch89: 4, ch90: 4, ch91: 4 } })
+    guard.overview.canRunGuard = false
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('扫描全书')
+    expect(wrapper.find('.failed-title button').exists()).toBe(false)
+    wrapper.unmount()
+  })
 
   it('filters issues to the requested chapter and can restore the whole book', async () => {
     const pinia = createPinia()

@@ -472,6 +472,8 @@ export interface ConsistencyRunOverview {
 }
 
 export interface GuardOverview {
+  canRunGuard?: boolean
+  bodyRevisions?: Record<string, number>
   status: 'idle' | 'queued' | 'running' | 'completed' | 'failed'
   queued: number
   running: number

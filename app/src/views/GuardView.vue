@@ -7,6 +7,7 @@ import { useShellStore } from '@/stores/shell'
 import { guardResolutionAction } from '@/api/content'
 import type { GuardIssue, GuardKind } from '@/types'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
+import { shortTitle } from '@/components/layout/manuscript-title'
 import AppIcon from '@/components/ui/AppIcon.vue'
 
 /**
@@ -35,7 +36,7 @@ const tabs: { key: GuardKind | 'resolved'; label: string; note: string }[] = [
   { key: 'conflict', label: '设定冲突', note: '需要你判断' },
   { key: 'foreshadow', label: '伏笔待回收', note: '超期会持续提醒' },
   { key: 'pending-entry', label: '新设定待确认', note: '自动抽取，确认后入库' },
-  { key: 'resolved', label: '已处置', note: '本卷累计' }
+  { key: 'resolved', label: '已处置', note: '已记录的判断' }
 ]
 
 /** 高严重度排前面，这是唯一的优先级信号——不引入黄绿蓝色阶 */
@@ -65,21 +66,90 @@ function hasEvidenceAnchor(value: GuardIssue['evidence'][number]) {
   return Boolean(item.chapterId || item.paragraphId || item.sourceAnchor)
 }
 
-const runtimeLabel = computed(() => ({
-  idle: '尚未扫描',
-  queued: '等待任务',
-  running: '正在扫描',
-  completed: '扫描完成',
-  failed: '扫描失败'
-}[guard.overview.status]))
+const scopedRun = computed(() => guard.overview.runs.find((run) => run.chapterId === scopedChapterId.value))
+const scopedRev = computed(() => scopedChapterId.value
+  ? guard.overview.bodyRevisions?.[scopedChapterId.value] ?? scopedRun.value?.bodyRev
+  : undefined)
+const temporalReviews = computed(() => scopedChapterId.value
+  ? guard.temporalReviews.filter((item) => item.chapterId === scopedChapterId.value)
+  : guard.temporalReviews)
+const failedRuns = computed(() => guard.overview.runs.filter((run) => run.status === 'failed'))
+const failedBatch = computed(() => failedRuns.value.slice(0, 5))
+const bodyCount = computed(() => Object.keys(guard.overview.bodyRevisions ?? {}).length)
+const active = computed(() => scopedChapterId.value
+  ? !!scopedRun.value && !['completed', 'failed'].includes(scopedRun.value.status)
+  : guard.overview.queued + guard.overview.running + guard.overview.outboxPending > 0)
+const scanStatus = computed(() => {
+  if (guard.loadError) return '检查状态未知'
+  if (!guard.loaded) return '正在读取检查记录…'
+  if (scopedChapterId.value) {
+    if (!scopedRev.value) return '本章暂无正文'
+    if (!scopedRun.value) return '本章尚未扫描'
+    if (active.value) return scopedRun.value.status === 'pending' ? '本章排队中' : '正在扫描本章'
+    return scopedRun.value.status === 'failed' ? '本章扫描失败' : '本章扫描完成'
+  }
+  if (!bodyCount.value) return '暂无可扫描的正文'
+  return `已完成 ${guard.overview.completed} / ${bodyCount.value} 章`
+})
+const scanDetail = computed(() => {
+  if (guard.loadError || !guard.loaded) return ''
+  if (scopedChapterId.value) return scopedRev.value ? `正文版本 ${scopedRev.value}` : ''
+  const overview = guard.overview
+  const pending = Math.max(overview.queued, overview.outboxPending)
+  return [overview.running && `${overview.running} 运行`, pending && `${pending} 排队`,
+    overview.failed && `${overview.failed} 失败`, overview.outboxDeadLetter && `${overview.outboxDeadLetter} 投递失败`]
+    .filter(Boolean).join(' · ')
+})
+const incomplete = computed(() => Boolean(guard.loadError || !guard.loaded || active.value ||
+  (scopedChapterId.value ? scopedRun.value?.status !== 'completed'
+    : !bodyCount.value || guard.overview.completed < bodyCount.value || guard.overview.outboxDeadLetter)))
+const canScan = computed(() => guard.overview.canRunGuard && !guard.loadError && guard.loaded &&
+  guard.loadedProjectId === route.params.projectId)
+const scanMessage = computed(() => guard.loadError || guard.scanError || guard.scanNotice)
+const showFailures = ref(false)
+const scopedCounts = computed(() => {
+  if (!scopedChapterId.value) return guard.counts
+  const counts = { conflict: 0, foreshadow: 0, 'pending-entry': 0, resolved: 0 }
+  for (const item of guard.issues) {
+    if (item.chapterId === scopedChapterId.value) counts[item.resolved ? 'resolved' : item.kind]++
+  }
+  return counts
+})
 
-// A pending run and its not-yet-dispatched outbox event describe the same work.
-const queuedCount = computed(() => Math.max(guard.overview.queued, guard.overview.outboxPending))
+function askScan(mode: 'chapter' | 'all' | 'failed') {
+  if (!canScan.value || guard.scanRequestPending) return
+  const cost = '会调用模型，可能产生费用。'
+  if (mode === 'chapter') {
+    const chapter = scopedChapter.value
+    const rev = scopedRev.value
+    if (!chapter || !rev) return
+    const retry = scopedRun.value?.status === 'failed'
+    if (!window.confirm(`只扫描第 ${chapter.index} 章当前正文？${cost}`)) return
+    void guard.rescan({ chapterId: chapter.id, rev, retry })
+    return
+  }
+  if (scopedChapterId.value) return
+  if (mode === 'failed') {
+    const batch = failedBatch.value
+    if (!batch.length) return
+    const numbers = batch.map(item => item.chapterIndex).join('、')
+    if (!window.confirm(`只重试第 ${numbers} 章，共 ${batch.length} 章？已更新或完成的章节会跳过。${cost}`)) return
+    void guard.rescan({ failed: Object.fromEntries(batch.map(run => [run.chapterId, run.bodyRev])) })
+    return
+  }
+  if (window.confirm(`重新扫描全书 ${bodyCount.value} 章正文？已完成的章节也会重新检查。${cost}`)) {
+    void guard.rescan()
+  }
+}
 
-const activityText = computed(() => {
-  if (!guard.overview.latestActivityAt) return '暂无运行记录'
-  const value = new Date(guard.overview.latestActivityAt)
-  return Number.isNaN(value.getTime()) ? '已有运行记录' : value.toLocaleString('zh-CN', { hour12: false })
+function openFailure(chapterId: string) {
+  void router.push({ query: { chapter: chapterId } })
+}
+
+watch([scopedChapterId, () => route.params.projectId], () => {
+  showFailures.value = false
+  guard.scanNotice = ''
+  guard.scanError = ''
 })
 
 const timelineStatus = computed(() => {
@@ -98,14 +168,14 @@ const timelineStatus = computed(() => {
 })
 
 const activeTemporalReview = computed(() =>
-  guard.temporalReviews.find((item) => item.claimId === selectedTemporalClaimId.value)
-  ?? guard.temporalReviews[0]
+  temporalReviews.value.find((item) => item.claimId === selectedTemporalClaimId.value)
+  ?? temporalReviews.value[0]
   ?? null
 )
 
 const temporalReviewCounts = computed(() => ({
-  pending: guard.temporalReviews.filter((item) => item.overrideSeconds == null).length,
-  confirmed: guard.temporalReviews.filter((item) => item.overrideSeconds != null).length
+  pending: temporalReviews.value.filter((item) => item.overrideSeconds == null).length,
+  confirmed: temporalReviews.value.filter((item) => item.overrideSeconds != null).length
 }))
 
 const reviewRangeDays = computed(() => {
@@ -124,8 +194,10 @@ const temporalValueValid = computed(() =>
 const guardGridRows = computed(() => [
   'auto',
   scopedChapterId.value ? 'auto' : '',
+  scanMessage.value ? 'auto' : '',
+  showFailures.value && failedRuns.value.length && !scopedChapterId.value ? 'auto' : '',
   timelineStatus.value ? 'auto' : '',
-  guard.temporalReviews.length ? 'auto' : '',
+  temporalReviews.value.length ? 'auto' : '',
   'minmax(0, 1fr)'
 ].filter(Boolean).join(' '))
 
@@ -177,7 +249,7 @@ watch(activeTemporalReview, (item) => {
 }, { immediate: true })
 
 watch(
-  [() => route.query.temporalClaim, () => guard.temporalReviews],
+  [() => route.query.temporalClaim, () => temporalReviews.value],
   ([value, reviews]) => {
     if (typeof value !== 'string') return
     const claimId = Number(value)
@@ -258,23 +330,30 @@ function clearChapterScope() {
         <span
           :style="{
             display: 'block', fontFamily: 'var(--font-mono)', fontSize: '30px', fontWeight: 700, lineHeight: 1,
-            color: t.key === 'conflict' && guard.counts[t.key] ? 'var(--alert)' : 'var(--ink)'
+            color: t.key === 'conflict' && scopedCounts[t.key] ? 'var(--alert)' : 'var(--ink)'
           }"
-        >{{ guard.counts[t.key] }}</span>
+        >{{ scopedCounts[t.key] }}</span>
         <span :style="{ display: 'block', marginTop: '6px', fontSize: 'var(--fs)', fontWeight: 700 }">{{ t.label }}</span>
         <span :style="{ display: 'block', marginTop: '2px', fontSize: 'var(--fs-sm)', color: 'var(--ink-3)' }">{{ t.note }}</span>
       </button>
 
-      <div class="guard-scan" :style="{ background: 'var(--panel-sunken)', padding: 'var(--u3) var(--u4)', display: 'grid', alignContent: 'center', gap: '6px' }">
-        <span :style="{ fontSize: 'var(--fs-sm)', color: 'var(--ink-3)', whiteSpace: 'nowrap' }">
-          {{ runtimeLabel }} · {{ activityText }}<br>
-          {{ guard.overview.running }} 运行 / {{ queuedCount }} 排队 / {{ guard.overview.failed + guard.overview.outboxDeadLetter }} 失败
-        </span>
-        <div class="row" :style="{ gap: 'var(--u2)' }">
-          <button class="wk-btn" type="button" :disabled="guard.scanRequestPending" @click="guard.rescan()">
-            {{ guard.scanRequestPending ? '正在下发…' : guard.scanning ? '重新检查' : '扫描当前版本' }}
+      <div class="guard-scan">
+        <div class="guard-status" role="status">
+          <strong>{{ scanStatus }}</strong>
+          <span v-if="scanDetail">{{ scanDetail }}</span>
+        </div>
+        <div class="guard-controls">
+          <button v-if="!scopedChapterId && failedRuns.length" class="wk-btn" type="button"
+            :aria-expanded="showFailures" @click="showFailures = !showFailures">
+            {{ showFailures ? '收起失败章节' : '查看失败章节' }}
           </button>
-          <button
+          <button v-if="canScan && scopedChapterId && scopedRev" class="wk-btn" type="button"
+            :disabled="guard.scanRequestPending || active" @click="askScan('chapter')">
+            {{ guard.scanRequestPending ? '正在下发…' : scopedRun?.status === 'failed' ? '重试本章' : '扫描本章' }}
+          </button>
+          <button v-if="canScan && !scopedChapterId && bodyCount" class="wk-btn" type="button"
+            :disabled="guard.scanRequestPending" @click="askScan('all')">扫描全书</button>
+          <button v-if="canScan && !scopedChapterId"
             class="wk-btn"
             type="button"
             :disabled="guard.timelineReflowPending"
@@ -289,9 +368,30 @@ function clearChapterScope() {
     </div>
 
     <div v-if="scopedChapterId" class="guard-chapter-scope">
-      <span><strong>本章守卫</strong>{{ scopedChapter ? `第 ${scopedChapter.index} 章 · ${scopedChapter.title || '未命名'}` : '当前章节' }}</span>
+      <span><strong>本章守卫</strong>{{ scopedChapter ? `第 ${scopedChapter.index} 章 · ${shortTitle(scopedChapter.title, '章') || '未命名'}` : '当前章节' }}</span>
       <button class="wk-btn wk-btn-xs" type="button" @click="clearChapterScope">查看全书</button>
     </div>
+
+    <div v-if="scanMessage" class="guard-notice" :role="guard.loadError || guard.scanError ? 'alert' : 'status'">
+      {{ scanMessage }}
+      <button v-if="guard.loadError && guard.loadedProjectId" class="wk-btn" type="button"
+        @click="guard.load(guard.loadedProjectId, true)">刷新</button>
+    </div>
+
+    <section v-if="showFailures && failedRuns.length && !scopedChapterId" class="failed-chapters" aria-label="失败章节">
+      <div class="failed-title">
+        <strong>当前正文有 {{ failedRuns.length }} 章未通过扫描</strong>
+        <button v-if="canScan" class="wk-btn" type="button" :disabled="guard.scanRequestPending"
+          @click="askScan('failed')">重试{{ failedRuns.length > 5 ? '前' : '失败的' }} {{ failedBatch.length }} 章</button>
+      </div>
+      <div class="failed-list">
+        <button v-for="run in failedRuns" :key="run.chapterId" type="button" @click="openFailure(run.chapterId)">
+          <span>第 {{ run.chapterIndex }} 章 · {{ shortTitle(run.chapterTitle, '章') || '未命名' }}</span>
+          <span>{{ run.errorDetail || '检查未能完成。' }}</span>
+          <span>查看本章 ›</span>
+        </button>
+      </div>
+    </section>
 
     <div
       v-if="timelineStatus"
@@ -309,7 +409,7 @@ function clearChapterScope() {
       <span>{{ timelineStatus }}</span>
     </div>
 
-    <section v-if="guard.temporalReviews.length" class="temporal-review" aria-label="模糊时间确认">
+    <section v-if="temporalReviews.length" class="temporal-review" aria-label="模糊时间确认">
       <div class="temporal-review-head">
         <span class="wk-label">时间校对</span>
         <span>未确认 {{ temporalReviewCounts.pending }} 条 · 已定点 {{ temporalReviewCounts.confirmed }} 条</span>
@@ -320,7 +420,7 @@ function clearChapterScope() {
       <div class="temporal-review-body">
         <div class="temporal-review-list" role="listbox" aria-label="待确认时间表达">
           <button
-            v-for="item in guard.temporalReviews"
+            v-for="item in temporalReviews"
             :key="item.claimId"
             type="button"
             :aria-selected="item.claimId === activeTemporalReview?.claimId"
@@ -419,8 +519,7 @@ function clearChapterScope() {
         </button>
 
         <p v-if="!rows.length" :style="{ padding: 'var(--u5) var(--u3)', color: 'var(--ink-3)', lineHeight: 1.7 }">
-          这一类没有待处理项。<br>
-          {{ guard.tab === 'conflict' ? '全书前后一致，继续写。' : '' }}
+          {{ guard.tab === 'resolved' ? '还没有处置记录。' : '当前分类暂时没有告警。' }}
         </p>
       </div>
 
@@ -533,16 +632,43 @@ function clearChapterScope() {
           </div>
         </template>
 
-        <p v-else :style="{ padding: 'var(--u6)', color: 'var(--ink-3)', lineHeight: 1.8 }">
-          没有需要处理的告警。<br>
-          守卫会在你每写完一章后增量扫描，发现问题再回到这里。
-        </p>
+        <section v-else class="guard-coverage">
+          <h2>{{ incomplete ? scanStatus : '当前分类没有待处理项' }}</h2>
+          <p v-if="guard.loadError">获取结果失败，请先刷新。</p>
+          <p v-else-if="scopedRun?.status === 'failed'">{{ scopedRun.errorDetail || '这次扫描未能完成。' }}</p>
+          <p v-else-if="!scopedChapterId && failedRuns.length">还有 {{ failedRuns.length }} 章扫描失败，当前结果未覆盖全书。</p>
+          <p v-else-if="active">扫描仍在进行，结果会自动更新。</p>
+          <p v-else-if="incomplete && guard.loaded">检查尚未覆盖当前正文，暂时无法判断是否存在冲突。</p>
+          <p v-else-if="guard.loaded">本次检查已结束。修改正文后，守卫会重新检查更新的章节。</p>
+          <button v-if="!scopedChapterId && failedRuns.length && !showFailures" class="wk-btn" type="button"
+            @click="showFailures = true">选择要重试的章节</button>
+        </section>
       </main>
     </div>
   </div>
 </template>
 
 <style scoped>
+.guard-scan { display: grid; align-content: center; gap: 9px; background: var(--panel-sunken); padding: 12px 16px; }
+.guard-status, .guard-controls, .guard-notice, .failed-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.guard-status strong { font-size: 14px; }
+.guard-status span, .failed-list button span:nth-child(2) { color: var(--ink-3); font-size: 13px; }
+.guard-coverage { max-width: 560px; padding: 56px 24px; }
+.guard-coverage h2 { margin: 0; font: 600 22px/1.5 var(--font-prose); }
+.guard-coverage p { color: var(--ink-2); line-height: 1.8; margin: 12px 0 18px; }
+.guard-notice, .failed-chapters { padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.guard-notice[role=alert] { color: var(--alert-ink); background: var(--alert-soft); }
+.failed-title { justify-content: space-between; margin-bottom: 8px; }
+.failed-list { max-height: min(28vh, 260px); overflow: auto; }
+.failed-list button { width: 100%; display: grid; grid-template-columns: minmax(115px, 1fr) 2fr auto; text-align: left; align-items: center;
+  gap: 6px 18px; padding: 11px 4px; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; line-height: 1.6; }
+.failed-list button:hover { background: var(--panel-sunken); }
+.failed-list button span:last-child { color: var(--primary); }
+@media (max-width: 760px) {
+  .failed-list button { grid-template-columns: 1fr auto; }
+  .failed-list button span:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  .guard-coverage { padding: 26px 16px; }
+}
 .guard-chapter-scope { min-height: 38px; display: flex; align-items: center; justify-content: space-between; gap: var(--u3); padding: 6px var(--u4); border-bottom: var(--hair) solid var(--line-strong); background: var(--panel); color: var(--ink-3); font-size: var(--fs-sm); }
 .guard-chapter-scope span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .guard-chapter-scope strong { margin-right: 8px; color: var(--alert-ink); }

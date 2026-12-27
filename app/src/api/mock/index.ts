@@ -1297,6 +1297,10 @@ export const mockApi = {
     return { queued: chaptersFor(projectId).filter((chapter) => chapter.words > 0).length, run_ids: [] }
   },
 
+  async scanChapter(_chapterId: string, _bodyRev: number, _retryOnly: boolean): Promise<{ run_id: number; status: string }> {
+    throw new Error('请在连接服务端后扫描章节。')
+  },
+
   async resolveGuardIssue(_projectId: string, id: string, _issueRev: number, _action: GuardResolutionAction): Promise<void> {
     await delay(120)
     const i = state.issues.find((x) => x.id === id)

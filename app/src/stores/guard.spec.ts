@@ -48,6 +48,21 @@ describe('guard store', () => {
     expect(contentApi.getGuardOverview).toHaveBeenCalledTimes(2)
   })
 
+  it('clears results immediately on project changes even if the new request fails', async () => {
+    vi.spyOn(contentApi, 'listGuardIssues').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getGuardOverview')
+      .mockResolvedValueOnce({ ...overview('failed', 0), failed: 3 })
+      .mockRejectedValueOnce(new Error('offline'))
+    const store = useGuardStore()
+    await store.load('p1')
+    expect(store.overview.failed).toBe(3)
+    const pending = store.load('p2')
+    expect(store.overview.failed).toBe(0)
+    expect(store.loaded).toBe(false)
+    await pending
+    expect(store.loadError).toContain('刷新')
+  })
+
   it('shares one poller between repeated loads', async () => {
     vi.useFakeTimers()
     vi.spyOn(contentApi, 'listGuardIssues').mockResolvedValue([])

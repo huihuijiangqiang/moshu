@@ -47,11 +47,16 @@ const EMPTY_OVERVIEW: GuardOverview = {
   outboxPending: 0, outboxDeadLetter: 0, runs: []
 }
 
+type ScanTarget = { chapterId: string; rev: number; retry: boolean } | { failed: Record<string, number> }
+
 export const useGuardStore = defineStore('guard', () => {
   const issues = ref<GuardIssue[]>([])
   const tab = ref<GuardKind | 'resolved'>('conflict')
   const scanning = ref(false)
   const scanRequestPending = ref(false)
+  const scanNotice = ref('')
+  const scanError = ref('')
+  const loadError = ref('')
   const timelineReflowPending = ref(false)
   const timelineReflowResult = ref<TimelineReflowResult | null>(null)
   const timelineReflowError = ref<string | null>(null)
@@ -65,6 +70,8 @@ export const useGuardStore = defineStore('guard', () => {
   let polling: Promise<void> | null = null
   let pollingProjectId: string | null = null
   let pollingGeneration = 0
+  let refreshGeneration = 0
+  let scanGeneration = 0
   let timelineReflowGeneration = 0
   let temporalDecisionGeneration = 0
 
@@ -92,17 +99,24 @@ export const useGuardStore = defineStore('guard', () => {
   }
 
   async function refresh(projectId: string) {
-    const [nextIssues, nextOverview, nextReviews] = await Promise.all([
-      contentApi.listGuardIssues(projectId),
-      contentApi.getGuardOverview(projectId),
-      contentApi.listTemporalReviews(projectId)
-    ])
-    if (loadedProjectId.value !== projectId) return
-    issues.value = nextIssues
-    overview.value = nextOverview
-    temporalReviews.value = nextReviews
-    loadedProjectId.value = projectId
-    loaded.value = true
+    const version = ++refreshGeneration
+    try {
+      const [nextIssues, nextOverview, nextReviews] = await Promise.all([
+        contentApi.listGuardIssues(projectId),
+        contentApi.getGuardOverview(projectId),
+        contentApi.listTemporalReviews(projectId)
+      ])
+      if (version !== refreshGeneration || loadedProjectId.value !== projectId) return
+      issues.value = nextIssues
+      overview.value = nextOverview
+      temporalReviews.value = nextReviews
+      loadError.value = ''
+      loaded.value = true
+    } catch {
+      if (version === refreshGeneration && loadedProjectId.value === projectId) {
+        loadError.value = '未能读取最新检查结果，请刷新。'
+      }
+    }
   }
 
   function pollUntilSettled(projectId: string, firstDelay = 250) {
@@ -120,7 +134,7 @@ export const useGuardStore = defineStore('guard', () => {
         first = false
         if (generation !== pollingGeneration || loadedProjectId.value !== projectId) return
         await refresh(projectId)
-        if (!hasActiveWork(overview.value)) return
+        if (loadError.value || !hasActiveWork(overview.value)) return
       }
     })()
     polling = current
@@ -143,6 +157,19 @@ export const useGuardStore = defineStore('guard', () => {
       return
     }
     if (loadedProjectId.value !== projectId) {
+      ++pollingGeneration
+      ++scanGeneration
+      polling = null
+      pollingProjectId = null
+      scanning.value = false
+      scanRequestPending.value = false
+      loaded.value = false
+      loadError.value = ''
+      scanError.value = ''
+      scanNotice.value = ''
+      issues.value = []
+      overview.value = { ...EMPTY_OVERVIEW }
+      tab.value = 'conflict'
       ++timelineReflowGeneration
       ++temporalDecisionGeneration
       timelineReflowPending.value = false
@@ -157,21 +184,40 @@ export const useGuardStore = defineStore('guard', () => {
       loadedProjectId.value = projectId
     }
     await refresh(projectId)
-    if (hasActiveWork(overview.value)) void pollUntilSettled(projectId).catch(() => undefined)
+    if (projectId === loadedProjectId.value && !loadError.value && hasActiveWork(overview.value)) {
+      void pollUntilSettled(projectId).catch(() => undefined)
+    }
   }
 
-  async function rescan() {
+  async function rescan(target?: ScanTarget) {
     const projectId = loadedProjectId.value
-    if (!projectId || scanRequestPending.value) return
+    if (!projectId || scanRequestPending.value || overview.value.canRunGuard === false) return
+    const version = ++scanGeneration
     scanRequestPending.value = true
+    scanNotice.value = ''
+    scanError.value = ''
     try {
-      await contentApi.scanProject(projectId)
-      await refresh(projectId)
-      if (hasActiveWork(overview.value)) {
-        void pollUntilSettled(projectId).catch(() => undefined)
+      if (target && 'chapterId' in target) {
+        await contentApi.scanChapter(target.chapterId, target.rev, target.retry)
+        if (version !== scanGeneration) return
+        scanNotice.value = '本章扫描已提交，可在任务中心查看进度。'
+      } else {
+        const result = target ? await contentApi.scanProject(projectId, target.failed) : await contentApi.scanProject(projectId)
+        if (version !== scanGeneration) return
+        scanNotice.value = result.queued ? `已将 ${result.queued} 章加入扫描队列。` : '没有可加入队列的新任务。'
       }
+    } catch (error) {
+      if (version !== scanGeneration) return
+      scanError.value = error instanceof ApiError && error.status === 409
+        ? '正文或任务状态已变化，请核对最新版本。'
+        : error instanceof ApiError && error.status === 422
+          ? '当前版本没有可扫描的正文。'
+          : '未能确认下发结果，请先检查任务状态。'
     } finally {
-      scanRequestPending.value = false
+      if (version === scanGeneration) {
+        await load(projectId, true)
+        if (version === scanGeneration) scanRequestPending.value = false
+      }
     }
   }
 
@@ -251,7 +297,7 @@ export const useGuardStore = defineStore('guard', () => {
   }
 
   return {
-    issues, tab, scanning, scanRequestPending, timelineReflowPending,
+    issues, tab, loaded, loadError, scanning, scanRequestPending, scanNotice, scanError, timelineReflowPending,
     timelineReflowResult, timelineReflowError, temporalReviews,
     temporalDecisionPendingId, temporalDecisionError, overview, open, counts, visible, resolutions,
     topThree, load, rescan, reflowTimeline, decideTemporalReview, resolve, loadedProjectId
