@@ -91,6 +91,7 @@ TaskResult = TypeVar("TaskResult")
 # the dead-letter queue.
 ROUTED_OUTBOX_TOPICS = frozenset(
     {
+        "codex.initial_index_requested",
         "chapter.body_saved",
         "chapter.chunk_embedding_requested",
         "chapter.chunk_reindex_requested",

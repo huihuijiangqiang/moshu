@@ -159,6 +159,7 @@ def _phase_label(value: str) -> str:
 
 def _event_destination(topic: str, project_id: str, chapter_id: str | None) -> tuple[str, str]:
     title, section = {
+        "codex.initial_index_requested": ("建立开书设定索引", "codex"),
         "chapter.body_saved": ("保存正文", "write"),
         "chapter.outline_updated": ("更新章纲", "outline"),
         "chapter.scene_updated": ("更新场景", "outline"),
