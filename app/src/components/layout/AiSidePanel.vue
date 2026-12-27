@@ -161,7 +161,8 @@ function moveTab(event: KeyboardEvent) {
   openTab(tabs[next])
 }
 
-defineExpose({ openTab, openDraft })
+const reviewingDraft = computed(() => tab.value === 'drafts' && !!(selectedDraft.value || draftDetailLoading.value))
+defineExpose({ openTab, openDraft, reviewingDraft })
 
 watch(() => props.mobileReadOnly, (value) => {
   if (value) {

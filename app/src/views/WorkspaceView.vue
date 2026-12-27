@@ -362,6 +362,11 @@ function syncViewport() {
   const previous = layout
   layout = next
   if (shell.zen) return
+  if (next !== 'wide' && !mobileReadOnly.value && shell.rightOpen && aiPanel.value?.reviewingDraft) {
+    // 改变窗口大小时保留当前候选、审阅进度和滚动位置。
+    shell.leftOpen = false
+    return
+  }
   if (next === 'overlay') {
     shell.leftOpen = false
     shell.rightOpen = false

@@ -375,6 +375,12 @@ describe('mobile writing workspace', () => {
     expect(router.currentRoute.value.query.draft).toBeUndefined()
     expect(streamChapter).not.toHaveBeenCalled()
     expect(continuation).not.toHaveBeenCalled()
+    for (const width of [1024, 768, 1280]) {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+      window.dispatchEvent(new Event('resize'))
+      await flushPromises()
+      expect(wrapper.get('.draft-detail').text()).toContain('雨声压住了院外的脚步。')
+    }
     const continueButton = wrapper.findAll('.draft-actions button').find((button) => button.text() === '从末尾继续')
     if (!continueButton) throw new Error('continue button not found')
     await continueButton.trigger('click')
