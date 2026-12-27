@@ -56,6 +56,11 @@ class MissingChapterBody(ValueError):
     """正文计数与存储不符时中止导出，不能静默漏掉章节。"""
 
 
+def _export_chapter_title(title: str, number: int) -> str:
+    """插章或移章后按目录更新系统章号。手写标题、正文与备份保留原文。"""
+    return re.sub(r"^第 [0-9]+ 章 · ", f"第 {number} 章 · ", title, count=1)
+
+
 async def collect_manuscript(
     db: AsyncSession, project: Project, *, include_outline: bool, include_codex: bool, include_empty: bool
 ) -> dict[str, Any]:
@@ -73,12 +78,13 @@ async def collect_manuscript(
     chapters, plans = [], []
     for number, row in enumerate(await db.execute(query), start=1):
         text = html_to_text(row.content_html or "")
+        title = _export_chapter_title(row.title, number)
         if not text and row.words > 0:
             raise MissingChapterBody(row.id)
         if text or include_empty:
-            chapters.append({"number": number, "title": row.title, "text": text})
+            chapters.append({"number": number, "title": title, "text": text})
         if include_outline:
-            plans.append({"title": row.title, "outline": row.outline or [], "note": row.note})
+            plans.append({"title": title, "outline": row.outline or [], "note": row.note})
 
     volumes = []
     if include_outline:

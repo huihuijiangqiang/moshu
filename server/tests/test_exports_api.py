@@ -72,6 +72,30 @@ async def test_txt_export_reads_every_body_from_database(
     assert "正文未加载" not in text
 
 
+async def test_export_reorders_generated_numbers_without_modifying_authored_titles_or_originals(
+    app_client, async_db_session, make_user, make_project, make_chapter, auth_headers
+):
+    await _seed_export_project(async_db_session, make_user, make_project, make_chapter)
+    db = async_db_session
+    chapter = await db.get(Chapter, "export_ch2")
+    chapter.title = "第 2 章 · 赶集"
+    db.add(make_chapter("inserted", project_id="export_project", idx=1536, title="第一章鱼市场"))
+    await db.commit()
+    result = await app_client.get(
+        "/projects/export_project/export?format=markdown&split=zip&include_outline=true",
+        headers=auth_headers("export_owner"),
+    )
+    assert result.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(result.content)) as bundle:
+        assert "003-第 3 章 · 赶集.md" in bundle.namelist()
+        assert "第 3 章 · 赶集" in bundle.read("003-第 3 章 · 赶集.md").decode()
+        outline = bundle.read("000-大纲.md").decode()
+        assert "第一章 开田" in outline and "第一章鱼市场" in outline
+        assert "第 3 章 · 赶集" in outline and "第 2 章 · 赶集" not in outline
+    await db.refresh(chapter)
+    assert chapter.title == "第 2 章 · 赶集"
+
+
 async def test_split_zip_docx_and_epub_are_valid_archives(
     app_client, async_db_session, make_user, make_project, make_chapter, auth_headers
 ):
