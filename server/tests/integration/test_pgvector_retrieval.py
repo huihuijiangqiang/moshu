@@ -152,6 +152,41 @@ async def test_short_manuscript_with_resident_codex_skips_all_vector_requests(se
     assert "中等角色" in result.layer2_retrieved.content
 
 
+async def test_one_query_vector_per_assembly_serves_both_codex_and_distant_prose(seeded):
+    # Seven prior chapters leave exactly one outside the six-chapter window.
+    seeded.add_all([
+        Chapter(id=f"past_{index}", project_id="proj_pg", title=f"旧章 {index}", idx=index, words=4, outline=[])
+        for index in range(1, 8)
+    ])
+    await seeded.flush()
+    seeded.add(ChapterBody(chapter_id="past_1", content_html="<p>旧章证词</p>", content_json={}, rev=1))
+    await seeded.flush()
+    seeded.add(ChapterChunk(
+        id="past_chunk", project_id="proj_pg", chapter_id="past_1", body_rev=1, chunk_index=0,
+        paragraph_start=0, paragraph_end=0, paragraph_ids=["first"], content_text="旧章证词",
+        content_hash="past-hash", status="pending",
+    ))
+    await seeded.flush()
+    assert await embed_pending_chapter_chunks(
+        seeded, StubEmbeddingProvider({"旧章证词": unit_vector(0)}), project_id="proj_pg"
+    ) == 1
+    calls = []
+
+    class CountingProvider(StubEmbeddingProvider):
+        async def embed_text(self, text, model=None):
+            calls.append(text)
+            return unit_vector(0)
+
+    assembler = ContextAssembler(seeded, tokenizer, ConsistencyRetrieval(CountingProvider({})))
+    for _ in range(2):
+        context = await assembler.build("proj_pg", "ch_pg", ["近似角色"])
+        assert "近似角色" in context.layer2_retrieved.content
+        assert "中等角色" in context.layer2_retrieved.content
+        assert "旧章证词" in context.layer3_summary.content
+    # Identical text in a later assembly is embedded afresh.
+    assert calls == ["近似角色", "近似角色"]
+
+
 async def test_embedding_round_trips_as_a_halfvec(seeded):
     """HALFVEC(2048) round-trips with expected half-precision quantization."""
     entry = (

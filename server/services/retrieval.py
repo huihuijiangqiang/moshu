@@ -151,6 +151,14 @@ class ConsistencyRetrieval:
     def __init__(self, embedding_provider: EmbeddingProvider):
         self.embedding_provider = embedding_provider
 
+    async def _query_vector(self, text: str, vectors: dict[str, list[float]] | None) -> list[float]:
+        """Share exact query inputs within one assembly, never its database hits."""
+        if vectors is None:
+            return await self.embedding_provider.embed_text(text)
+        if text not in vectors:
+            vectors[text] = await self.embedding_provider.embed_text(text)
+        return vectors[text]
+
     async def resolve_entity_by_alias_l2(
         self,
         db: AsyncSession,
@@ -232,6 +240,8 @@ class ConsistencyRetrieval:
         kinds: list[str] | None = None,
         exclude_entry_ids: list[str] | None = None,
         statuses: list[str] | None = None,
+        *,
+        query_vectors: dict[str, list[float]] | None = None,
     ) -> list[dict]:
         """
         Layer 3: 向量相似度召回
@@ -257,8 +267,7 @@ class ConsistencyRetrieval:
         if not query_text or not query_text.strip():
             return []
 
-        # Generate query embedding
-        query_embedding = await self.embedding_provider.embed_text(query_text)
+        query_embedding = await self._query_vector(query_text, query_vectors)
         return await self._retrieve_similar_entities_for_embedding(
             db,
             project_id,
@@ -499,6 +508,7 @@ class ConsistencyRetrieval:
         top_k: int = 8,
         threshold: float = 0.50,
         chapter_ids: list[str] | None = None,
+        query_vectors: dict[str, list[float]] | None = None,
     ) -> list[dict]:
         """Semantic retrieval over current, ready chapter-body chunks.
 
@@ -514,7 +524,7 @@ class ConsistencyRetrieval:
             raise ValueError("threshold must be between 0 and 1")
         if not query_text or not query_text.strip():
             return []
-        query_embedding = await self.embedding_provider.embed_text(query_text)
+        query_embedding = await self._query_vector(query_text, query_vectors)
         distance = ChapterChunk.embedding.cosine_distance(query_embedding)
         stmt = current_chunk_query(project_id=project_id, chapter_ids=chapter_ids).with_only_columns(
             ChapterChunk.id,
@@ -630,6 +640,7 @@ class ConsistencyRetrieval:
         chapter_ids: list[str] | None = None,
         statuses: list[str] | None = None,
         needed_entity_kinds: set[str] | None = None,
+        query_vectors: dict[str, list[float]] | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve explainable Codex and distant-body evidence by semantic group.
 
@@ -665,6 +676,8 @@ class ConsistencyRetrieval:
         )
         active_groups = [group for group in STRUCTURED_QUERY_GROUPS if group in normalized_queries]
         base_budget, remainder = divmod(top_k, len(active_groups))
+        if query_vectors is None:
+            query_vectors = {}
         results: list[dict[str, Any]] = []
 
         for position, group in enumerate(active_groups):
@@ -709,6 +722,7 @@ class ConsistencyRetrieval:
                         threshold=entity_threshold,
                         kinds=codex_kinds,
                         statuses=statuses,
+                        query_vectors=query_vectors,
                     )
                     for row in semantic_entities:
                         candidates.append(
@@ -733,6 +747,7 @@ class ConsistencyRetrieval:
                         top_k=group_budget,
                         threshold=chunk_threshold,
                         chapter_ids=eligible_chapters,
+                        query_vectors=query_vectors,
                     )
                     for row in semantic_chunks:
                         candidates.append(

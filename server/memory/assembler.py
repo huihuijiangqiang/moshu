@@ -214,18 +214,22 @@ class ContextAssembler:
         # Scene/positioning text participates in the existing exact/vector
         # retrieval route instead of creating a second RAG implementation.
         retrieval_nodes = [*outline_nodes, *guidance.pop("retrievalNodes", [])]
+        # Local to this call even when a service instance prepares several chapters.
+        query_vectors: dict[str, list[float]] = {}
         structured_results = await self._retrieve_structured_evidence(
             project_id,
             chapter_id,
             retrieval_nodes,
             near_window=policy.adjacent_chapters,
             top_k={"fast": 8, "standard": 16, "deep": 24, "smart": 24}[policy.mode],
+            query_vectors=query_vectors,
         )
         layer2 = await self._build_layer2_retrieved(
             project_id,
             chapter_id,
             retrieval_nodes,
             structured_results=structured_results,
+            query_vectors=query_vectors,
         )
 
         # Layer 3: 前情摘要（本卷章摘要 + 更早的卷摘要）
@@ -809,6 +813,7 @@ class ContextAssembler:
         outline_nodes: list[str],
         *,
         structured_results: list[dict] | None = None,
+        query_vectors: dict[str, list[float]] | None = None,
     ) -> ContextLayer:
         """
         Layer 2: 章纲精确命中设定名/别名，向量检索补足语义相关条目。
@@ -871,6 +876,7 @@ class ContextAssembler:
                     top_k=8,
                     threshold=0.62,
                     exclude_entry_ids=[*matched, *resident_ids],
+                    query_vectors=query_vectors,
                 )
                 semantic_ids = [row["entry_id"] for row in semantic]
                 for entry_id in semantic_ids:
@@ -1066,6 +1072,7 @@ class ContextAssembler:
         *,
         near_window: int,
         top_k: int,
+        query_vectors: dict[str, list[float]] | None = None,
     ) -> list[dict] | None:
         """Build bounded semantic groups and retrieve distant evidence once."""
         if self.retrieval is None:
@@ -1127,6 +1134,7 @@ class ContextAssembler:
                 top_k=top_k,
                 near_window=near_window,
                 needed_entity_kinds={entry.kind for entry in entries if not entry.resident},
+                query_vectors=query_vectors,
             )
         except Exception:
             # Summaries, exact in-process matching and adjacent prose remain

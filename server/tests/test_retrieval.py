@@ -47,7 +47,7 @@ class RecordingStructuredRetrieval(ConsistencyRetrieval):
 
     async def retrieve_similar_entities_l3(
         self, db, project_id, query_text, top_k=5, threshold=0.8, kinds=None,
-        exclude_entry_ids=None, statuses=None,
+        exclude_entry_ids=None, statuses=None, *, query_vectors=None,
     ):
         self.entity_calls.append(
             {"query_text": query_text, "top_k": top_k, "threshold": threshold, "kinds": kinds}
@@ -55,7 +55,7 @@ class RecordingStructuredRetrieval(ConsistencyRetrieval):
         return list(self.entity_results.get(query_text, []))
 
     async def retrieve_chapter_chunks_l3(
-        self, db, project_id, query_text, *, top_k=8, threshold=0.55, chapter_ids=None,
+        self, db, project_id, query_text, *, top_k=8, threshold=0.55, chapter_ids=None, query_vectors=None,
     ):
         self.chunk_calls.append(
             {"query_text": query_text, "top_k": top_k, "threshold": threshold, "chapter_ids": chapter_ids}
