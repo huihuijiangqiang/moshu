@@ -5,7 +5,9 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from db.models_codex import CodexEntry
-from db.models_core import Chapter, Project, ProjectNote, Volume
+from db.models_core import Chapter, ChapterBody, Project, ProjectNote, Volume
+from db.models_org import ChapterAssignment, Org, OrgMember
+from db.models_usage import GenerationDraft
 from db.models_writing import ProjectDailyWriting
 
 
@@ -13,6 +15,41 @@ async def test_project_list_requires_authentication(app_client):
     response = await app_client.get("/projects")
 
     assert response.status_code in (401, 403)
+
+
+async def test_resume_only_uses_accessible_candidates_and_written_chapters(
+    app_client, async_db_session, seed_project, make_user, auth_headers,
+):
+    db = async_db_session
+    db.add(Org(id="team", name="编辑部"))
+    db.add_all([make_user("reader"), make_user("writer")])
+    await db.flush()
+    first, second, _ = await seed_project(org_id="team", chapter_ids=("one", "two", "three"))
+    first.words = 2
+    first.title = "首章"
+    db.add_all([
+        OrgMember(org_id="team", user_id="reader", role="viewer"),
+        OrgMember(org_id="team", user_id="writer", role="writer"),
+        ChapterAssignment(chapter_id="two", assigned_to="user_a", assigned_by="user_a"),
+        ChapterBody(chapter_id="one", content_html="正文", content_json={},
+                    updated_at=datetime.now(UTC) - timedelta(days=1)),
+    ])
+    for number, status, words in [(2, "ready", 10), (3, "failed", 0), (3, "accepted", 10)]:
+        db.add(GenerationDraft(
+            id=f"draft-{status}", project_id="proj_a", chapter_id=second.id if number == 2 else "three",
+            user_id="user_a", kind="chapter", status=status, generated_words=words, content_text="私有候选",
+        ))
+    await db.commit()
+    for user, expected in [("user_a", "two"), ("reader", "one"), ("writer", "one")]:
+        result = await app_client.get("/projects/proj_a/chapters", headers=auth_headers(user))
+        assert result.status_code == 200
+        assert "私有候选" not in result.text and "content_html" not in result.text
+        assert [c["id"] for c in result.json() if c.get("resume")] == [expected]
+        assert [c["id"] for c in result.json() if c.get("has_candidate")] == (
+            ["two"] if user == "user_a" else []
+        )
+    shelf = await app_client.get("/projects", headers=auth_headers("user_a"))
+    assert shelf.json()[0]["last_chapter_title"] == "首章"
 
 
 async def test_project_list_only_returns_accessible_projects_with_real_counts(

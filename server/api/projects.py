@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import (
@@ -21,9 +21,10 @@ from api.auth import (
 from db import Chapter, Project, ProjectNote, ProjectPositioning, ProjectPositioningRevision, Volume
 from db.models_codex import CodexEntry
 from db.models_consistency import ChapterOutlineState
-from db.models_core import User
+from db.models_core import ChapterBody, User
 from db.models_guard import GuardIssue
-from db.models_org import OrgMember
+from db.models_org import ChapterAssignment, OrgMember
+from db.models_usage import GenerationDraft
 from db.models_writing import ProjectDailyWriting
 from db.session import get_db
 from services.codex import create_entry
@@ -114,6 +115,8 @@ class ChapterListItem(BaseModel):
     outline_revision: int = 0
     outline_updated_at: str | None = None
     body_needs_revision: bool = False
+    has_candidate: bool = False
+    resume: bool = False
     updated_at: str
 
 class ProjectListItem(BaseModel):
@@ -467,7 +470,13 @@ async def list_projects(
     latest_chapter_title = (
         select(Chapter.title)
         .where(Chapter.project_id == Project.id, Chapter.deleted_at.is_(None))
-        .order_by(Chapter.updated_at.desc(), Chapter.idx.desc())
+        .outerjoin(ChapterBody, ChapterBody.chapter_id == Chapter.id)
+        .order_by(
+            (Chapter.words > 0).desc(),
+            case((Chapter.words > 0, func.coalesce(ChapterBody.updated_at, Chapter.updated_at))).desc(),
+            case((Chapter.words > 0, Chapter.idx)).desc(),
+            Chapter.idx,
+        )
         .limit(1)
         .correlate(Project)
         .scalar_subquery()
@@ -1376,46 +1385,72 @@ async def list_project_permissions(
     return sorted(permission.value for permission in permissions)
 
 
-@router.get("/{project_id}/chapters", response_model=list[ChapterListItem])
+@router.get("/{project_id}/chapters", response_model=list[ChapterListItem], response_model_exclude_unset=True)
 async def list_chapters(
     project_id: str,
-    _project: Project = Depends(verify_project_access),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    获取章节列表 - 响应绝不含正文
-    对应前端 mock: listChapters
-
-    验收标准：80万字作品（约270章）这个响应应在 100KB 以内
-    """
-    stmt = (
-        select(Chapter, ChapterOutlineState)
-        .outerjoin(ChapterOutlineState, ChapterOutlineState.chapter_id == Chapter.id)
-        .where(Chapter.project_id == project_id, Chapter.deleted_at.is_(None))
-        .order_by(Chapter.idx)
-    )
-    result = await db.execute(stmt)
-    chapters = result.all()
-
-    return [
-        ChapterListItem(
-            id=ch.id,
-            volume_id=ch.volume_id,
-            title=ch.title,
-            idx=ch.idx,
-            words=ch.words,
-            outline=ch.outline,
-            summary=ch.summary,
-            pov_entry_id=ch.pov_entry_id,
-            pov_revision=ch.pov_revision,
-            outline_note=state.note if state else "",
-            outline_revision=state.revision if state else 0,
-            outline_updated_at=state.updated_at.isoformat() if state and state.updated_at else None,
-            body_needs_revision=state.body_needs_revision if state else False,
-            updated_at=ch.updated_at.isoformat(),
+    """目录只读正文更新时间和可访问候选的时间，不加载正文或候选内容。"""
+    project, permissions = await get_project_permissions(project_id, user, db)
+    if ProjectPermission.VIEW not in permissions:
+        raise HTTPException(status_code=403, detail="Access denied")
+    candidates: dict[str, datetime] = {}
+    if ProjectPermission.EDIT_BODY in permissions:
+        candidate_times = (
+            select(GenerationDraft.chapter_id, func.max(GenerationDraft.updated_at))
+            .where(
+                GenerationDraft.project_id == project_id,
+                GenerationDraft.status.in_(("ready", "failed")),
+                GenerationDraft.generated_words > 0,
+            )
+            .group_by(GenerationDraft.chapter_id)
         )
-        for ch, state in chapters
-    ]
+        if project.owner_id != user.id and project.org_id:
+            role = await db.scalar(select(OrgMember.role).where(
+                OrgMember.org_id == project.org_id, OrgMember.user_id == user.id,
+            ))
+            if role == "writer":
+                # 与 verify_chapter_assignment 使用同一条当前分派，避免泄露其他作者的候选。
+                assigned_to = (
+                    select(ChapterAssignment.assigned_to)
+                    .where(
+                        ChapterAssignment.chapter_id == GenerationDraft.chapter_id,
+                        ChapterAssignment.status.in_(("assigned", "claimed")),
+                    )
+                    .order_by(ChapterAssignment.id.desc())
+                    .limit(1)
+                    .correlate(GenerationDraft)
+                    .scalar_subquery()
+                )
+                candidate_times = candidate_times.where(func.coalesce(assigned_to, user.id) == user.id)
+        candidates = dict((await db.execute(candidate_times)).all())
+
+    rows = await db.execute(
+        select(Chapter, ChapterOutlineState, ChapterBody.updated_at)
+        .outerjoin(ChapterOutlineState, ChapterOutlineState.chapter_id == Chapter.id)
+        .outerjoin(ChapterBody, ChapterBody.chapter_id == Chapter.id)
+        .where(Chapter.project_id == project_id, Chapter.deleted_at.is_(None))
+        .order_by(Chapter.idx, Chapter.id)
+    )
+    items: list[ChapterListItem] = []
+    latest = None
+    resume = None
+    for chapter, state, body_time in rows:
+        item = _chapter_list_item(chapter, state)
+        items.append(item)
+        candidate_time = candidates.get(chapter.id)
+        if candidate_time:
+            item.has_candidate = True
+        # 修改章纲、移动分卷和预建空章都不应该覆盖真正的写作位置。
+        work_time = (body_time or chapter.updated_at) if chapter.words > 0 else None
+        if candidate_time and (work_time is None or candidate_time > work_time):
+            work_time = candidate_time
+        if work_time and (latest is None or work_time >= latest):
+            latest, resume = work_time, item
+    if resume:
+        resume.resume = True
+    return items
 
 
 @router.post("/{project_id}/chapters", response_model=ChapterListItem, status_code=201)
