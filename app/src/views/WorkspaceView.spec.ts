@@ -60,7 +60,7 @@ describe('mobile writing workspace', () => {
     expect(wrapper.find('.ai-floating').exists()).toBe(false)
     await wrapper.get('.mobile-readonly-banner button').trigger('click')
     await flushPromises()
-    expect(wrapper.findAll('.wk-pane-right .wk-tab').map((button) => button.text())).toEqual(['笔记'])
+    expect(wrapper.findAll('.wk-pane-right .wk-tab').map((button) => button.text())).toEqual(['笔记', '候选'])
     wrapper.unmount()
   })
 
@@ -375,11 +375,16 @@ describe('mobile writing workspace', () => {
     expect(router.currentRoute.value.query.draft).toBeUndefined()
     expect(streamChapter).not.toHaveBeenCalled()
     expect(continuation).not.toHaveBeenCalled()
-    for (const width of [1024, 768, 1280]) {
+    for (const width of [1024, 768, 390, 320, 1280]) {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
       window.dispatchEvent(new Event('resize'))
       await flushPromises()
       expect(wrapper.get('.draft-detail').text()).toContain('雨声压住了院外的脚步。')
+      if (width <= 700) {
+        expect(wrapper.get('.draft-detail').text()).toContain('只读预览')
+        expect(wrapper.find('.draft-actions, .draft-review-tools, .draft-segment button').exists()).toBe(false)
+        expect(wrapper.get('.ProseMirror').attributes('contenteditable')).toBe('false')
+      }
     }
     const continueButton = wrapper.findAll('.draft-actions button').find((button) => button.text() === '从末尾继续')
     if (!continueButton) throw new Error('continue button not found')

@@ -317,9 +317,7 @@ watch(
       }
       if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
       if (draftId) {
-        if (mobileReadOnly.value) {
-          chapterActionError.value = '已定位到候选所在章节。请在桌面端审阅候选，当前只读。'
-        } else if (/^[a-zA-Z0-9_-]{1,32}$/.test(draftId)) {
+        if (/^[a-zA-Z0-9_-]{1,32}$/.test(draftId)) {
           await showDraftReview(draftId)
         } else {
           chapterActionError.value = '候选链接无效，请从候选列表重新打开。'
@@ -362,7 +360,7 @@ function syncViewport() {
   const previous = layout
   layout = next
   if (shell.zen) return
-  if (next !== 'wide' && !mobileReadOnly.value && shell.rightOpen && aiPanel.value?.reviewingDraft) {
+  if (next !== 'wide' && shell.rightOpen && aiPanel.value?.reviewingDraft) {
     // 改变窗口大小时保留当前候选、审阅进度和滚动位置。
     shell.leftOpen = false
     return
@@ -1438,7 +1436,7 @@ function openActiveSceneGuard() {
     </main>
 
     <!-- 右：AI -->
-    <aside class="wk-pane wk-pane-right" :data-collapsed="!shell.rightOpen" :aria-label="mobileReadOnly ? '灵感速记' : 'AI 面板'">
+    <aside class="wk-pane wk-pane-right" :data-collapsed="!shell.rightOpen" :aria-label="mobileReadOnly ? '灵感速记与候选预览' : 'AI 面板'">
       <button class="panel-mobile-close" type="button" title="关闭 AI 面板" aria-label="关闭 AI 面板" @click="shell.rightOpen = false">
         <AppIcon name="close" />
       </button>

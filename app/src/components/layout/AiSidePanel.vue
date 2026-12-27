@@ -130,7 +130,7 @@ const CONTEXT_MODE_BUDGET = Object.fromEntries(
   CONTEXT_MODES.map((item) => [item.value, item.budget])
 ) as Record<ContextMode, number>
 const availableTabs = computed<PanelTab[]>(() => props.mobileReadOnly
-  ? ['notes']
+  ? ['notes', 'drafts']
   : ['ai', 'long', 'drafts', 'refs', 'review', 'notes'])
 const tabCounts = computed<Partial<Record<PanelTab, number>>>(() => ({
   drafts: props.draftsLoading || props.draftsError ? undefined : props.drafts?.length,
@@ -166,7 +166,7 @@ defineExpose({ openTab, openDraft, reviewingDraft })
 
 watch(() => props.mobileReadOnly, (value) => {
   if (value) {
-    tab.value = 'notes'
+    if (tab.value !== 'drafts') tab.value = 'notes'
     if (previewOpen.value) closePromptPreview()
   }
 }, { immediate: true })
@@ -730,7 +730,7 @@ let draftRequest = 0
 const showPendingOnly = ref(false)
 const reviewSegments = computed(() => {
   const segments = selectedDraft.value?.segments ?? []
-  return showPendingOnly.value ? segments.filter(segment => segment.decision === 'pending') : segments
+  return showPendingOnly.value && !props.mobileReadOnly ? segments.filter(segment => segment.decision === 'pending') : segments
 })
 
 watch(() => selectedDraft.value?.review.pending, count => {
@@ -774,7 +774,7 @@ function draftTime(value: string) {
 }
 
 function rejectSelected() {
-  if (!selectedDraft.value) return
+  if (props.mobileReadOnly || !selectedDraft.value) return
   emit('rejectDraft', selectedDraft.value.id)
   selectedDraft.value = null
 }
@@ -796,7 +796,7 @@ const DRAFT_REVIEW_BATCH_SIZE = 400
 
 async function decideDraftSegments(segmentIds: string[], decision: GenerationDraftDecision) {
   const draft = selectedDraft.value
-  if (!draft || draftReviewBusy.value || props.acceptingDraft || draft.status === 'streaming' || !segmentIds.length) return
+  if (props.mobileReadOnly || !draft || draftReviewBusy.value || props.acceptingDraft || draft.status === 'streaming' || !segmentIds.length) return
   const sequence = draftRequest
   draftReviewBusy.value = true
   draftDetailError.value = ''
@@ -836,7 +836,7 @@ function decideAllDraftSegments(decision: Exclude<GenerationDraftDecision, 'pend
 
 function insertReviewedDraft() {
   const draft = selectedDraft.value
-  if (!draft || draft.review.pending > 0 || !acceptedDraftContent.value) return
+  if (props.mobileReadOnly || !draft || draft.review.pending > 0 || !acceptedDraftContent.value) return
   emit('insertDraft', { ...draft, content: acceptedDraftContent.value })
 }
 
@@ -1156,7 +1156,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         </button>
       </div>
 
-      <div v-if="selectedDraft" class="draft-detail">
+      <div v-if="selectedDraft" class="draft-detail" :class="{ 'draft-reading': props.mobileReadOnly }">
         <button class="draft-back" type="button" @click="selectedDraft = null">返回候选列表</button>
         <div class="row-between">
           <strong>{{ draftLabel(selectedDraft) }}</strong>
@@ -1182,7 +1182,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             </li>
           </ul>
         </details>
-        <div v-if="selectedDraft.review.pending" class="draft-review-tools">
+        <div v-if="props.mobileReadOnly" class="draft-meta">只读预览，接受、舍弃或续写请在电脑上操作。</div>
+        <div v-else-if="selectedDraft.review.pending" class="draft-review-tools">
           <label v-if="selectedDraft.review.pending < selectedDraft.segments.length"><input v-model="showPendingOnly" type="checkbox">只看待定</label>
           <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('accepted')">{{ selectedDraft.review.pending === selectedDraft.segments.length ? '全部接受' : '接受待定' }}</button>
           <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('rejected')">{{ selectedDraft.review.pending === selectedDraft.segments.length ? '全部拒绝' : '拒绝待定' }}</button>
@@ -1195,7 +1196,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             :data-decision="segment.decision"
           >
             <p>{{ segment.text }}</p>
-            <footer>
+            <footer v-if="!props.mobileReadOnly">
               <span>{{ segment.decision === 'accepted' ? '已接受' : segment.decision === 'rejected' ? '已拒绝' : '待决定' }}</span>
               <button
                 v-if="segment.decision !== 'accepted'"
@@ -1222,7 +1223,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <p v-if="selectedDraft.status === 'failed'" class="draft-warning">这次生成提前中断，已保留完成的部分。</p>
         <p v-else-if="selectedDraft.status === 'streaming'" class="draft-warning">候选仍在写入，完成或停止后才能处理。</p>
         <p v-if="draftDetailError" class="draft-warning" role="alert">{{ draftDetailError }}</p>
-        <div class="draft-actions">
+        <div v-if="!props.mobileReadOnly" class="draft-actions">
           <button
             v-if="selectedDraft.status === 'failed'"
             class="wk-btn wk-btn-xs"
@@ -1636,7 +1637,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .draft-status-failed { color: var(--alert-ink); font-size: var(--fs-sm); }
 .draft-state { margin: 0; padding: var(--u5) var(--u3); color: var(--ink-3); line-height: 1.7; }
 .draft-state-error { color: var(--alert-ink); }
-.draft-detail { display: grid; gap: var(--u3); padding: var(--u3); }
+.draft-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--u3); padding: var(--u3); overflow-wrap: anywhere; }
 .draft-quality { padding: var(--u3); color: var(--alert-ink); background: var(--alert-soft); border-left: 3px solid var(--alert); }
 .draft-quality-head { display: flex; align-items: baseline; gap: var(--u2); cursor: pointer; }
 .draft-quality-head::after { content: '展开'; color: var(--ink-3); margin-left: auto; font-size: var(--fs-xs); }
@@ -1684,6 +1685,10 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .draft-segment[data-decision='rejected'] { color: var(--ink-4); border-left-color: var(--alert); }
 .draft-segment p { margin: 0; font-family: var(--font-serif); font-size: var(--fs); line-height: 1.85; white-space: pre-wrap; }
 .draft-segment[data-decision='rejected'] p { text-decoration: line-through; }
+.draft-reading .draft-segments, .draft-reading .draft-prose { max-height: none; overflow: visible; }
+.draft-reading .draft-segments { gap: 1em; padding-block: var(--u3); border-top: var(--hair) solid var(--line); }
+.draft-reading .draft-segment { padding: 0; background: transparent; border-left: none; }
+.draft-reading .draft-segment p, .draft-reading .draft-prose { font-size: 16px; line-height: 1.9; }
 .draft-segment footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--u2); color: var(--ink-3); font-size: var(--fs-xs); }
 .draft-segment footer span { margin-right: auto; }
 .draft-segment footer button { padding: 2px 5px; color: var(--ink-2); background: transparent; border: 0; cursor: pointer; }
