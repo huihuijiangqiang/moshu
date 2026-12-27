@@ -46,8 +46,16 @@ export function useAutosave(chapterId: Ref<string | null>, html: Ref<string>, th
   const pendingByChapter = new Map<string, PendingDraft>()
   const cleanByChapter = new Map<string, string>()
 
-  const onOnline = () => { online.value = true; if (pendingByChapter.size) void flush() }
-  const onOffline = () => { online.value = false; state.value = 'offline' }
+  const onOnline = () => {
+    online.value = true
+    if (conflict.value) state.value = 'conflict'
+    else if (pendingByChapter.size) void flush()
+    else if (state.value === 'offline') state.value = 'idle'
+  }
+  const onOffline = () => {
+    online.value = false
+    if (!conflict.value) state.value = 'offline'
+  }
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
 

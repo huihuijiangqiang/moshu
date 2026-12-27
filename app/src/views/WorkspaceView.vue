@@ -12,7 +12,7 @@ import ChapterVersionDrawer from '@/components/editor/ChapterVersionDrawer.vue'
 import TextReplacementDrawer from '@/components/editor/TextReplacementDrawer.vue'
 import CodexSuggestList from '@/components/editor/CodexSuggestList.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
-import { useNovelEditor } from '@/editor/use-novel-editor'
+import { canonicalBody, useNovelEditor } from '@/editor/use-novel-editor'
 import { findParagraphTextSelection } from '@/editor/paragraph-selection'
 import { useAutosave } from '@/composables/use-autosave'
 import { useManuscriptPosition } from '@/composables/useManuscriptPosition'
@@ -119,6 +119,8 @@ const {
   savedRevision,
   online,
   recoveryDraft,
+  recoveryCopies,
+  recoveryIndex,
   conflict: saveConflict,
   storageWarning,
   retry: retrySave,
@@ -132,6 +134,12 @@ const {
   markClean,
   recordConflict
 } = useAutosave(chapterId, html)
+
+const activeRecovery = computed(() => recoveryDraft.value?.chapterId === store.activeId ? recoveryDraft.value : null)
+const canEditBody = computed(() => bodyReady.value && !mobileReadOnly.value && !largeChapter.value && !activeRecovery.value)
+watch([canEditBody, editor], ([editable, current]) => {
+  if (current && !current.isDestroyed && current.isEditable !== editable) current.setEditable(editable, false)
+})
 
 const requestedChapterId = computed(() => typeof route.query.chapter === 'string' ? route.query.chapter : null)
 const requestedDraftId = computed(() => typeof route.query.draft === 'string' ? route.query.draft : null)
@@ -356,7 +364,6 @@ let layout: 'overlay' | 'single' | 'wide' | undefined
 function syncViewport() {
   const next = window.innerWidth <= 840 ? 'overlay' : window.innerWidth <= 1200 ? 'single' : 'wide'
   mobileReadOnly.value = window.innerWidth <= 700
-  editor.value?.setEditable(bodyReady.value && !mobileReadOnly.value && !largeChapter.value, false)
   if (next === layout) return
   const previous = layout
   layout = next
@@ -508,6 +515,7 @@ const cols = computed(() => {
 
 const saveLabel = computed(() => {
   if (bodyFailed.value) return '读取失败'
+  if (activeRecovery.value) return '等待选择草稿'
   if (!bodyReady.value) return store.activeId ? '读取中…' : '—'
   switch (saveState.value) {
     case 'saving':
@@ -515,9 +523,9 @@ const saveLabel = computed(() => {
     case 'dirty':
       return '未保存'
     case 'offline':
-      return '离线 · 已存本地'
+      return storageWarning.value ? '离线 · 本地存储异常' : '离线 · 本地草稿'
     case 'error':
-      return '保存失败 · 已存本地'
+      return storageWarning.value ? '保存失败 · 请复制备份' : '保存失败 · 本地草稿'
     case 'conflict':
       return '版本冲突 · 等待处理'
     case 'saved':
@@ -527,9 +535,9 @@ const saveLabel = computed(() => {
   }
 })
 
-const activeRecovery = computed(() => recoveryDraft.value?.chapterId === store.activeId ? recoveryDraft.value : null)
 const activeSaveConflict = computed(() => saveConflict.value?.chapterId === store.activeId ? saveConflict.value : null)
 const restoreDisabledReason = computed(() => {
+  if (activeRecovery.value) return '请先处理本地草稿，再恢复历史版本。'
   if (!online.value) return '联网后才能恢复历史版本。当前草稿仍保存在本地。'
   if (saveConflict.value) return '请先处理正文版本冲突，再恢复历史版本。'
   if (saveState.value === 'saving') return '当前正文正在保存，请稍候。'
@@ -537,6 +545,7 @@ const restoreDisabledReason = computed(() => {
   return undefined
 })
 const replacementDisabledReason = computed(() => {
+  if (activeRecovery.value) return '请先处理本地草稿，再执行全书替换。'
   if (!online.value) return '联网后才能执行全书替换。当前草稿仍保存在本地。'
   if (saveConflict.value) return '请先处理正文版本冲突，再执行全书替换。'
   if (saveState.value === 'error') return '仍有正文未保存成功，请先重试保存。'
@@ -544,6 +553,7 @@ const replacementDisabledReason = computed(() => {
   return undefined
 })
 const reviewSubmitDisabledReason = computed(() => {
+  if (activeRecovery.value) return '请先处理本地草稿，再提交审稿。'
   if (!online.value) return '联网后才能提交审稿。'
   if (saveConflict.value) return '先处理正文版本冲突，再提交审稿。'
   if (saveState.value === 'error') return '正文尚未保存成功。'
@@ -615,7 +625,7 @@ function replaceEditorContent(content: string, rev?: number) {
     readerParagraphs.value = []
     readerPage.value = 1
     largeChapter.value = false
-    currentEditor.setEditable(!mobileReadOnly.value, false)
+    currentEditor.setEditable(!mobileReadOnly.value && !activeRecovery.value, false)
     currentEditor.commands.setContent(content, { emitUpdate: false })
   }
   loadedChapter.value = id
@@ -642,7 +652,10 @@ function showReaderParagraph(paragraphId: string) {
 
 function recoverDraft() {
   const draft = restoreLocalDraft()
-  if (draft && draft.chapterId === store.activeId) replaceEditorContent(draft.html)
+  if (draft && draft.chapterId === store.activeId) {
+    replaceEditorContent(draft.html)
+    if (editor.value && !largeChapter.value) store.setWords(draft.chapterId, canonicalBody(editor.value).characters)
+  }
 }
 
 async function discardDraft() {
@@ -653,6 +666,7 @@ async function useServerVersion() {
   const accepted = await acceptServerVersion()
   if (accepted && accepted.chapterId === store.activeId) {
     replaceEditorContent(accepted.html, accepted.rev)
+    if (editor.value && !largeChapter.value) store.setWords(accepted.chapterId, canonicalBody(editor.value).characters)
   }
 }
 
@@ -887,6 +901,10 @@ function attachDraftIdentity(meta: { draftId?: string }) {
 
 function editorActionBlocked() {
   if (!bodyReady.value) return true
+  if (activeRecovery.value) {
+    chapterActionError.value = '请先选择要保留的草稿，再继续写作。'
+    return true
+  }
   if (!largeChapter.value) return false
   generationError.value = '本章已切换分页阅读，不能直接编辑或插入候选。请先将正文拆成常规章节。'
   return true
@@ -1301,26 +1319,37 @@ function openActiveSceneGuard() {
       </div>
 
       <div v-if="!online" :style="{ padding: '5px var(--u4)', fontSize: 'var(--fs-sm)', fontWeight: 700, background: 'var(--alert)', color: 'var(--on-alert)' }">
-        {{ mobileReadOnly ? '离线中 · 当前正文保持只读' : '离线中 · 你可以继续写，内容已存在本地，联网后自动同步' }}
+        {{ mobileReadOnly ? '离线中 · 当前正文保持只读' : storageWarning ? '离线中 · 本地保存异常，请先复制正文备份' : '离线中 · 联网后会自动同步本地修改' }}
       </div>
 
       <div
         v-if="storageWarning"
         :style="{ padding: '6px var(--u4)', fontSize: 'var(--fs-sm)', fontWeight: 700, background: 'var(--alert)', color: 'var(--on-alert)' }"
       >
-        本地草稿存储不可用 · 请保持联网，云端自动保存仍会继续
+        本地存储出现异常，请保持联网，确认云端保存成功后再关闭页面。
       </div>
 
-      <div
-        v-if="activeRecovery"
-        :style="{ padding: '8px var(--u4)', display: 'flex', alignItems: 'center', gap: 'var(--u3)', flexWrap: 'wrap', background: 'var(--alert-soft)', borderBottom: 'var(--hair) solid var(--alert-line)' }"
-      >
-        <strong :style="{ color: 'var(--alert-ink)' }">发现未同步的本地草稿</strong>
-        <span :style="{ color: 'var(--ink-3)', fontSize: 'var(--fs-sm)' }">
-          {{ new Date(activeRecovery.at).toLocaleString('zh-CN', { hour12: false }) }}
-        </span>
-        <template v-if="!mobileReadOnly"><span :style="{ marginLeft: 'auto' }" /><button class="wk-btn wk-btn-xs" type="button" @click="discardDraft">使用云端版本</button><button class="wk-btn wk-btn-xs" type="button" data-primary="true" @click="recoverDraft">恢复本地草稿</button></template>
-      </div>
+      <section v-if="activeRecovery" class="local-recovery" aria-label="本地草稿恢复">
+        <header>
+          <strong>发现未同步的本地草稿</strong>
+          <select v-if="recoveryCopies.length > 1" v-model.number="recoveryIndex" aria-label="选择本地草稿">
+            <option v-for="(copy, i) in recoveryCopies" :key="copy.owner" :value="i">
+              {{ i + 1 }} / {{ recoveryCopies.length }} · {{ new Date(copy.at).toLocaleString('zh-CN', { hour12: false }) }}
+            </option>
+          </select>
+          <time v-else>{{ new Date(activeRecovery.at).toLocaleString('zh-CN', { hour12: false }) }}</time>
+        </header>
+        <div class="recovery-preview" aria-live="polite">
+          <div><b>云端正文</b><p>{{ excerpt(store.active?.content ?? '') }}</p></div>
+          <div><b>本地草稿</b><p>{{ excerpt(activeRecovery.html) }}</p></div>
+        </div>
+        <footer v-if="!mobileReadOnly">
+          <span>恢复后会自动同步。{{ recoveryCopies.length > 1 ? '其他副本会保留。' : '' }}</span>
+          <button class="wk-btn wk-btn-xs" type="button" @click="discardDraft">舍弃这份本地稿</button>
+          <button class="wk-btn wk-btn-xs" type="button" data-primary="true" @click="recoverDraft">恢复本地草稿</button>
+        </footer>
+        <p v-else>小屏只读，请在本机放大窗口后选择版本。</p>
+      </section>
 
       <div
         v-if="activeSaveConflict"
@@ -1353,7 +1382,7 @@ function openActiveSceneGuard() {
         v-if="saveState === 'error'"
         :style="{ padding: '7px var(--u4)', display: 'flex', alignItems: 'center', gap: 'var(--u3)', background: 'var(--alert-soft)', borderBottom: 'var(--hair) solid var(--alert-line)', color: 'var(--alert-ink)' }"
       >
-        <strong>云端保存失败，本地草稿仍在</strong>
+        <strong>{{ storageWarning ? '保存失败，请复制正文备份后再重试' : '云端保存失败，本地草稿仍在' }}</strong>
         <button v-if="!mobileReadOnly" class="wk-btn wk-btn-xs" type="button" @click="retrySave">重试保存</button>
       </div>
 
@@ -1396,7 +1425,7 @@ function openActiveSceneGuard() {
       <!-- v-show 而非 v-if：编辑器不能因为切标签被卸载 -->
       <div v-show="bodyReady && paneTab === 'body' && !largeChapter" class="prose">
         <EditorContent :editor="editor" />
-        <AiFloatingBar v-if="bodyReady && !mobileReadOnly && !largeChapter && !shell.zen" @run="runInline" />
+        <AiFloatingBar v-if="canEditBody && !shell.zen" @run="runInline" />
       </div>
 
       <footer v-if="bodyReady && paneTab === 'body' && (!largeChapter || readerPage === readerPageCount)" class="chapter-end">
@@ -1447,7 +1476,7 @@ function openActiveSceneGuard() {
         :online="online"
         :drafts-error="draftsError"
         @edit-outline="editChapterPlan"
-        :inert="!bodyReady && !mobileReadOnly"
+        :inert="(!bodyReady || !!activeRecovery) && !mobileReadOnly"
         :generating="generating"
         :generation-error="generationError"
         :generation-error-code="generationErrorCode"
@@ -1509,6 +1538,21 @@ function openActiveSceneGuard() {
 </template>
 
 <style scoped>
+.local-recovery {
+  padding: 14px clamp(14px, 3vw, 32px);
+  background: var(--alert-soft);
+  border-bottom: var(--hair) solid var(--alert-line);
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+}
+.local-recovery header, .local-recovery footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.local-recovery header strong { color: var(--alert-ink); margin-right: auto; }
+.local-recovery select { color: var(--ink); font: inherit; background: var(--panel); border: var(--hair) solid var(--line-strong); padding: 5px; max-width: 100%; }
+.local-recovery footer span { margin-right: auto; }
+.recovery-preview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 12px; margin: 12px 0; }
+.recovery-preview > div { border-left: 2px solid var(--line-strong); padding-left: 10px; }
+.recovery-preview > div:last-child { border-left-color: var(--primary); }
+.recovery-preview p { font-family: var(--font-serif); margin: 4px 0 0; font-size: 15px; line-height: 1.7; overflow-wrap: anywhere; }
 .manuscript { background: var(--line); }
 .manuscript[data-zen="true"] { gap: 0; }
 .manuscript[data-zen="true"] > aside { visibility: hidden; }
