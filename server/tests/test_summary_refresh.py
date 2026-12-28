@@ -76,6 +76,7 @@ async def book(
 async def preview(book):
     response = await book.client.get(URL, headers=book.headers, params={"body_rev": 1})
     assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "private, no-store"
     return response.json()
 
 
@@ -143,6 +144,7 @@ async def test_summary_duplicate_submissions_and_duplicate_delivery_only_pay_onc
     before = await preview(book)
     request = await submit(book, before)
     assert request.status_code == 202 and request.json()["queued"] is True
+    assert request.headers["cache-control"] == "private, no-store"
     assert (await submit(book, before)).json()["queued"] is False
     assert (await preview(book))["state"] == "queued"
     job = await dispatch(book)

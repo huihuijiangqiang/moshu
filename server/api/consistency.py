@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional, get_args
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -489,8 +489,14 @@ async def _summary_target(
         raise HTTPException(status_code=409, detail="正文版本已变更，或本版没有已完成的摘要。请刷新后重试。") from None
 
 
+async def _private_summary_response(response: Response) -> None:
+    # Both preview and confirmation include the active manuscript summary.
+    response.headers["Cache-Control"] = "private, no-store"
+
+
 @router.get(
     "/projects/{project_id}/chapters/{chapter_id}/summary", response_model=SummaryRefreshResponse,
+    dependencies=[Depends(_private_summary_response)],
 )
 async def get_chapter_summary(
     project_id: str, chapter_id: str, body_rev: int,
@@ -512,6 +518,7 @@ async def get_chapter_summary(
 @router.post(
     "/projects/{project_id}/chapters/{chapter_id}/summary/refresh",
     response_model=SummaryRefreshResponse, status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(_private_summary_response)],
 )
 async def refresh_chapter_summary(
     project_id: str, chapter_id: str, request: SummaryRefreshRequest,
