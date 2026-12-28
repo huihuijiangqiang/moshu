@@ -182,21 +182,32 @@ async def app_client(async_db_session) -> AsyncGenerator[object, None]:
     app.dependency_overrides.clear()
 
 
-def make_access_token(user_id: str) -> str:
-    """用生产同一套 secret/algorithm 签发真实 JWT。"""
-    from jose import jwt
+def make_access_token(user_id: str, db=None) -> str:
+    """Use the application's token format. Omit the DB to simulate an absent session."""
+    import secrets
+    from datetime import UTC, datetime, timedelta
 
-    from config import settings
+    from api.auth import _encode_token
+    from db.models_admin import AuthSession
 
-    return jwt.encode({"sub": user_id}, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    sid = "as_" + secrets.token_hex(12)
+    lifetime = timedelta(minutes=20)
+    token, _ = _encode_token(user_id, "access", lifetime, session_id=sid)
+    if db is not None:
+        now = datetime.now(UTC)
+        db.add(AuthSession(
+            id=sid, user_id=user_id, refresh_jti=secrets.token_hex(16),
+            expires_at=now + lifetime, last_used_at=now,
+        ))
+    return token
 
 
 @pytest.fixture
-def auth_headers():
+def auth_headers(async_db_session):
     """为指定用户生成 Bearer 头。"""
 
     def _headers(user_id: str, **extra):
-        headers = {"Authorization": f"Bearer {make_access_token(user_id)}"}
+        headers = {"Authorization": f"Bearer {make_access_token(user_id, async_db_session)}"}
         headers.update(extra)
         return headers
 

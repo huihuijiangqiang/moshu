@@ -209,11 +209,27 @@ async def test_get_current_user_accepts_valid_token(async_db_session, make_user)
     await async_db_session.commit()
 
     credentials = HTTPAuthorizationCredentials(
-        scheme="Bearer", credentials=make_access_token("user_real")
+        scheme="Bearer", credentials=make_access_token("user_real", async_db_session)
     )
     user = await get_current_user(credentials, async_db_session)
 
     assert user.id == "user_real"
+
+
+async def test_access_without_live_session_is_not_an_identity(async_db_session, make_user):
+    from fastapi.security import HTTPAuthorizationCredentials
+    from jose import jwt
+    from config import settings
+    from tests.conftest import make_access_token
+
+    async_db_session.add(make_user("existing"))
+    await async_db_session.commit()
+    old_access = jwt.encode({"sub": "existing"}, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    for token in [old_access, make_access_token("existing")]:
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        with pytest.raises(HTTPException) as caught:
+            await get_current_user(credentials, async_db_session)
+        assert caught.value.status_code == 401
 
 
 # ---------------------------------------------------------------------------

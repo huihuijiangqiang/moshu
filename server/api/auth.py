@@ -308,11 +308,13 @@ def _credentials_error() -> HTTPException:
 
 def _decode_token(token: str, expected_type: str) -> dict:
     try:
-        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+        payload = jwt.decode(
+            token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm],
+            options={"require_exp": True, "require_iat": True, "require_sub": True, "require_jti": True},
+        )
         user_id = payload.get("sub")
         token_type = payload.get("type")
-        legacy_access = expected_type == "access" and token_type is None
-        if not isinstance(user_id, str) or (token_type != expected_type and not legacy_access):
+        if not isinstance(user_id, str) or token_type != expected_type or not isinstance(payload.get("sid"), str):
             raise _credentials_error()
         return payload
     except JWTError as error:
@@ -696,24 +698,16 @@ async def get_current_user(
         raise _credentials_error()
     payload = _decode_token(credentials.credentials, "access")
     user_id = payload["sub"]
-    session_id = payload.get("sid")
-    if payload.get("type") == "access":
-        if not isinstance(session_id, str):
-            raise _credentials_error()
-        now = datetime.now(UTC)
-        active_session = await db.scalar(
-            select(AuthSession.id).where(
-                AuthSession.id == session_id,
-                AuthSession.user_id == user_id,
-                AuthSession.revoked_at.is_(None),
-                AuthSession.expires_at > now,
-            )
+    user = await db.scalar(
+        select(User).join(AuthSession, AuthSession.user_id == User.id).where(
+            User.id == user_id,
+            User.is_active.is_(True),
+            AuthSession.id == payload["sid"],
+            AuthSession.revoked_at.is_(None),
+            AuthSession.expires_at > datetime.now(UTC),
         )
-        if active_session is None:
-            raise _credentials_error()
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
+    )
+    if user is None:
         raise _credentials_error()
     return user
 
