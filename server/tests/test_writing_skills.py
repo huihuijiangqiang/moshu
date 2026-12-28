@@ -17,7 +17,8 @@ def test_chapter_variation_contract_rotates_story_engine_and_hook():
     assert "移动追索" in contract
     assert "未完成动作" in contract
     assert "近期已用叙事发动机：公开对峙" in contract
-    assert "最后120到250字" in contract
+    assert "若与既有情节不合，直接舍弃" in contract
+    assert "最后120到250字" not in contract
 
 
 def test_explicit_outline_hook_type_wins_over_rotating_default():
@@ -27,6 +28,8 @@ def test_explicit_outline_hook_type_wins_over_rotating_default():
     )
 
     assert "本章指定章尾钩子类型：证据缺口" in contract
+    assert "倒计时" not in contract
+    assert "可选推进方式" not in contract
 
 
 def test_custom_outline_and_history_labels_remain_reference_data():
@@ -53,8 +56,8 @@ def test_variation_contract_skips_recent_engine_and_hook_instead_of_only_warning
         ],
     )
 
-    assert "本章指定发动机：关系交换" in contract
-    assert "本章指定章尾钩子类型：关系威胁" in contract
+    assert "可选推进方式：关系交换" in contract
+    assert "可选章尾钩子类型：关系威胁" in contract
     assert "公开对峙" in contract and "移动追索" in contract
 
 
@@ -71,8 +74,8 @@ def test_variation_contract_prefers_actual_prose_hook_over_outline_label():
     )
 
     assert "近期已用章尾钩子类型：关系威胁" in contract
-    assert "本章指定发动机：移动追索" in contract
-    assert "本章指定章尾钩子类型：未完成动作" in contract
+    assert "可选推进方式：移动追索" in contract
+    assert "可选章尾钩子类型：未完成动作" in contract
 
 
 def test_variation_contract_avoids_most_frequent_profile_in_long_recent_window():
@@ -88,8 +91,46 @@ def test_variation_contract_avoids_most_frequent_profile_in_long_recent_window()
     ]
     contract = build_chapter_variation_contract(9, recent_patterns=recent)
 
-    assert "本章指定发动机：情绪决裂" in contract
-    assert "本章指定章尾钩子类型：突然揭示" in contract
+    assert "可选推进方式：情绪决裂" in contract
+    assert "可选章尾钩子类型：突然揭示" in contract
+
+
+def test_detailed_outline_does_not_receive_a_rotating_story_or_end_on_a_forced_deadline():
+    outline = ["母亲归还房契。", "女儿决定让出阁楼，给母亲留一间画室。"]
+    for chapter in range(1, 10):
+        contract = build_chapter_variation_contract(chapter, outline=outline)
+        assert "细纲已有事件安排" in contract
+        assert "可选推进方式" not in contract and "倒计时" not in contract
+        assert contract == build_chapter_variation_contract(1, outline=outline)
+    blueprint = build_chapter_dramatic_blueprint(3, outline=outline)
+    assert "若原策略成功" in blueprint
+    assert "可合并、调序或跳过" in blueprint
+    selection = select_writing_skills(genre="现实", task="chapter", outline=outline)
+    rules = blueprint + selection.prompt()
+    assert "55%" not in rules and "至少两次升级" not in rules
+    assert "亲疏" in rules
+    assert "给母亲留一间画室" not in rules
+
+
+def test_recent_body_controls_variation_and_dialogue_advice_using_only_safe_labels():
+    patterns = [
+        {"variationEngine": "公开对峙", "bodyFingerprint": {
+            "dominantMotif": "证物揭示", "hookType": "身份偏差",
+            "dialogueRepetition": True, "openingType": "动作被打断",
+            "motifEvidence": [{"markers": ["危险的自定义标记"]}],
+        }},
+        {"bodyFingerprint": {"openingType": "险情突发", "hookType": "私密提示", "dominantMotif": "秘密提纲"}},
+    ]
+    contract = build_chapter_variation_contract(6, recent_patterns=patterns)
+    assert "近期已用叙事发动机：密室调查" in contract
+    assert "可选推进方式：密室调查" not in contract
+    assert "近期已用章尾钩子类型：身份偏差" in contract
+    for clue in ("近期对白", "近期已借证物", "近期连续以动作中断"):
+        assert clue in contract
+    detailed = build_chapter_variation_contract(6, outline=["收下手稿", "撤回担保"], recent_patterns=patterns)
+    assert "近期对白" in detailed and "近期已借证物" in detailed
+    for secret in ("私密提示", "秘密提纲", "危险的自定义标记"):
+        assert secret not in contract + detailed + build_chapter_dramatic_blueprint(6, recent_patterns=patterns)
 
 
 def test_skill_selection_combines_genre_task_and_scene_in_stable_order():

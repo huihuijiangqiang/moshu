@@ -100,6 +100,11 @@ CHAPTER_VARIATION_CATALOG: tuple[dict[str, str], ...] = (
 
 _ENGINES = frozenset(item["engine"] for item in CHAPTER_VARIATION_CATALOG)
 _HOOKS = frozenset(item["hook"] for item in CHAPTER_VARIATION_CATALOG)
+_MOTIF_ENGINE = {
+    "公开对峙": "公开对峙", "追逐抓捕": "移动追索", "潜入转移": "移动追索",
+    "故障营救": "移动追索", "利益谈判": "关系交换", "关系决裂": "情绪决裂",
+    "账证核验": "密室调查", "证物揭示": "密室调查", "资源危机": "资源争夺",
+}
 
 
 def _outline_hook(outline: list[str] | None) -> str:
@@ -115,24 +120,48 @@ def _outline_hook(outline: list[str] | None) -> str:
 def _structure_labels(patterns: list[dict[str, Any]] | None) -> list[tuple[str, str]]:
     """Chapter structure can originate in author text, including edits to previous chapters."""
     result: list[tuple[str, str]] = []
-    for item in patterns or []:
-        engine = str(item.get("variationEngine") or "").strip()
-        hook = str(item.get("actualHookType") or item.get("hookType") or "").strip()
+    for item in (patterns or [])[-8:]:
+        if not isinstance(item, dict):
+            continue
+        body = item.get("bodyFingerprint")
+        body = body if isinstance(body, dict) else {}
+        engine = _MOTIF_ENGINE.get(str(body.get("dominantMotif"))) or str(item.get("variationEngine") or "").strip()
+        hook = str(item.get("actualHookType") or body.get("hookType") or item.get("hookType") or "").strip()
         result.append((engine if engine in _ENGINES else "", hook if hook in _HOOKS else ""))
     return result
+
+
+def _recent_prose_advice(patterns: list[dict[str, Any]] | None) -> str:
+    """Only fixed advice may cross the reference-data boundary into the system prompt."""
+    bodies = [
+        row["bodyFingerprint"] for row in (patterns or [])[-5:]
+        if isinstance(row, dict) and isinstance(row.get("bodyFingerprint"), dict)
+    ]
+    advice = []
+    if any(body.get("dialogueRepetition") is True for body in bodies[-2:]):
+        advice.append("近期对白称谓或起句集中。保留必要礼节，熟人之间可以省略称呼，按人物关系和说话目的区分语气。")
+    if sum(body.get("openingType") in ("动作被打断", "险情突发") for body in bodies) >= 2:
+        advice.append("近期连续以动作中断或突发险情开场。本章可直接写上次事件改变了谁的打算，避免再用意外打断动作。")
+    if any(body.get("dominantMotif") == "证物揭示" for body in bodies[-2:]):
+        advice.append("近期已借证物揭示信息。若章纲仍有线索，写谁利用或隐瞒它、因此改变哪项决定，避免再翻出同类印记。")
+    if any(body.get("dominantMotif") == "故障营救" for body in bodies[-2:]):
+        advice.append("近期写过故障和营救。沿用已有伤损与资源限制，避免换一件设备再演一次失灵、救人、逃生。")
+    return "\n".join(advice)
+
+
+def _has_detailed_outline(outline: list[str] | None) -> bool:
+    nodes = [node.strip() for node in outline or [] if isinstance(node, str) and node.strip()]
+    return len(nodes) > 1 or sum(map(len, nodes)) >= 40
 
 
 def _select_variation_profile(
     chapter_index: int,
     *,
-    explicit_hook: str = "",
     recent_patterns: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Choose a least-recently-used story engine and hook pair.
 
-    Keeping the choice in one place is important: the prompt contract and the
-    internal five-beat blueprint must describe the same chapter, otherwise a
-    model can satisfy one and accidentally ignore the other.
+    The profile supplies an optional fallback for otherwise sparse outlines.
     """
     start = max(0, chapter_index - 1) % len(CHAPTER_VARIATION_CATALOG)
     labels = _structure_labels(recent_patterns)
@@ -162,23 +191,15 @@ def _select_variation_profile(
             (
                 (
                     int(engine_key in used_engine_keys)
-                    + int(not explicit_hook and hook_key in used_hook_keys),
-                    engine_counts[engine_key]
-                    + (0 if explicit_hook else hook_counts[hook_key]),
+                    + int(hook_key in used_hook_keys),
+                    engine_counts[engine_key] + hook_counts[hook_key],
                     int(engine_key == previous_engine),
                 ),
                 candidate,
             )
         )
     ranked.sort(key=lambda item: item[0])
-    selected = dict(ranked[0][1])
-    if explicit_hook:
-        selected["hook"] = explicit_hook
-        selected["hook_shape"] = (
-            "严格兑现作者指定的钩子类型，但必须通过具体人物、对象和已启动动作落地，"
-            "不能只用旁白宣布悬念。"
-        )
-    return selected
+    return dict(ranked[0][1])
 
 
 def build_chapter_variation_contract(
@@ -187,40 +208,33 @@ def build_chapter_variation_contract(
     outline: list[str] | None = None,
     recent_patterns: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build a concrete anti-homogenization contract for chapter generation.
-
-    Older projects often contain only one-line chapter outlines.  In that case
-    a model sees the same generic task every time and defaults to exposition.
-    This contract gives it a rotating dramatic engine while preserving any
-    explicit hook type written by the author.
-    """
-    profile = _select_variation_profile(
-        chapter_index,
-        explicit_hook=_outline_hook(outline),
-        recent_patterns=recent_patterns,
-    )
-    hook = profile["hook"]
+    """Suggest alternatives only when the author has left room for them."""
     labels = _structure_labels(recent_patterns)
-    recent_engines = [engine for engine, _ in labels if engine]
-    recent_hooks = [hook for _, hook in labels if hook]
-    avoid_lines = []
-    if recent_engines:
-        avoid_lines.append("近期已用叙事发动机：" + "、".join(recent_engines))
-    if recent_hooks:
-        avoid_lines.append("近期已用章尾钩子类型：" + "、".join(recent_hooks))
-    avoid = "\n".join(avoid_lines) if avoid_lines else "近期没有可供去重的结构记录。"
-    return (
-        "本章必须使用下面指定的戏剧发动机，不能把同一套查账、核验、解释流程换名重写。\n"
-        f"本章指定发动机：{profile['engine']}；主要冲突载体：{profile['carrier']}。\n"
-        f"本章指定章尾钩子类型：{hook}。{profile['instruction']}\n"
-        f"钩子落地形状：{profile['hook_shape']}\n"
-        f"{avoid}\n"
-        "上述发动机和钩子是本章的硬约束；近期记录中的结构禁止复用，作者在本章章纲中明确写出的事实优先但不得取消章尾钩子。\n"
-        "硬验收：开头150字内发生压力；中段由可见行动使原策略失效；主角作出有代价的选择；最后120到250字只落地一个新动作或发现，"
-        "并停在下一章必须回答的具体问题之前。章尾必须写出‘谁/什么对象 + 已经发生或正在发生的动作 + 尚未解决的后果’，"
-        "例如门已被撞开、货车已经转向、证物落入对手手中、期限正在减少；‘准备、打算、想要、将要、跟上去看看’等计划式表达不能单独算钩子。"
-        "不得用‘接下来/新的篇章/埋下伏笔/局势变化’等总结代替钩子，也不得在章尾提前解决未决问题。"
-    )
+    engines = [engine for engine, _ in labels if engine]
+    hooks = [hook for _, hook in labels if hook]
+    rules = [
+        "本章章纲和已经发生的事实优先。逐条核对章纲中谁改变了什么、由谁承担后果。",
+        "近期相似情节可以承接，不能仅替换人名、地点或道具，重演同一次受阻、救援或发现。",
+    ]
+    explicit = _outline_hook(outline)
+    if explicit:
+        rules.append(f"本章指定章尾钩子类型：{explicit}。按章纲中的具体对象和后果写，不另加第二个悬念。")
+    elif _has_detailed_outline(outline):
+        rules.append("细纲已有事件安排。沿着最后一个节点写出具体后果和读者还想知道的事，不额外插入危机。")
+    else:
+        profile = _select_variation_profile(chapter_index, recent_patterns=recent_patterns)
+        rules.extend((
+            "仅在短纲未限定推进方式时可参考以下方案。若与既有情节不合，直接舍弃。",
+            f"可选推进方式：{profile['engine']}。可用冲突载体：{profile['carrier']}。",
+            f"可选章尾钩子类型：{profile['hook']}。{profile['hook_shape']}",
+        ))
+    if engines:
+        rules.append("近期已用叙事发动机：" + "、".join(engines))
+    if hooks:
+        rules.append("近期已用章尾钩子类型：" + "、".join(hooks))
+    if advice := _recent_prose_advice(recent_patterns):
+        rules.append(advice)
+    return "\n".join(rules)
 
 
 def build_chapter_dramatic_blueprint(
@@ -229,38 +243,26 @@ def build_chapter_dramatic_blueprint(
     outline: list[str] | None = None,
     recent_patterns: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Return an explicit five-beat plan for the prose model.
-
-    The old contract described good intentions but left the model to invent
-    scene order.  This blueprint makes every chapter carry a state change and
-    a concrete ending action while still allowing the author's outline to
-    decide the actual facts.
-    """
-    profile = _select_variation_profile(
-        chapter_index,
-        explicit_hook=_outline_hook(outline),
-        recent_patterns=recent_patterns,
-    )
+    """Offer planning questions, never five compulsory scenes or a new plot."""
     recent_summary = "、".join(
         engine or hook or "自定义结构"
         for engine, hook in _structure_labels(recent_patterns)[-4:]
     ) or "无"
-    # The full outline is already passed through the prompt-security boundary
-    # by the generation service. Do not echo raw author text here: a chapter
-    # outline can contain angle brackets or forged role markers.
-    outline_anchor = "以已注入的本章章纲中的具体人物、地点和目标为事实锚点"
+    guidance = (
+        "核对各节点是否真正改变人物处境，沿用细纲的顺序和结局。"
+        if _has_detailed_outline(outline) or _outline_hook(outline)
+        else "从当前人物最在意的事中选取推进方式，不引入未经铺垫的新设定。"
+    )
     return (
-        "【本章五拍戏剧蓝图｜只用于写作前内部规划，不得把拍名或自评写进正文】\n"
-        f"章节功能：{profile['engine']}；冲突载体：{profile['carrier']}。\n"
-        f"章纲锚点：{outline_anchor}\n"
+        "【本章五拍戏剧蓝图｜写前核对问题，可合并、调序或跳过不适用的项】\n"
+        f"以已注入的本章章纲为准。{guidance}\n"
         f"近期已用结构：{recent_summary}\n"
-        "1. 入场压力（前10%）：让具体人物在正在做的事上立刻遇到可见阻力，禁止先讲背景。\n"
-        "2. 对手升级（约25%-45%）：有自身利益的对手主动加码，改变条件或夺走一项资源。\n"
-        "3. 策略失效（约55%-70%）：用一个可观察事件击穿主角原计划，不能只靠‘却/突然’宣布变化。\n"
-        "4. 选择与代价（约70%-90%）：主角亲自选择较坏的两个选项之一，立即失去关系、资源、名誉、时间或安全中的至少一项。\n"
-        f"5. 章尾追读债（最后一小段）：{profile['hook_shape']} 只留下一个下一章必须回答的具体问题；不总结、不预告、不把钩子解释完。\n"
-        "去重要求：不能复用近期章节的开场压力、冲突载体、破局方式、代价来源或钩子落点；即使事实相近，也要换人物关系或行动机制。\n"
-        "落笔前默写五拍的具体人物/对象/动作，正文只呈现故事，不得输出‘开场压力、策略失效、钩子’等工程标签。"
+        "1. 入场压力：上次事件给谁留下了什么难题？允许从后果、静场或主动决定开篇。\n"
+        "2. 对手升级：如果有人阻拦，他想保住什么？没有外敌时可写人物自身的误判。\n"
+        "3. 策略失效：什么新事实改变了判断或做法？若原策略成功，写它改写了谁的预期。\n"
+        "4. 选择与代价：谁做了哪项决定，此后能做或不能做的事有何变化？代价可延后兑现。\n"
+        "5. 章尾：本章答复了什么，读者为何在意接下来的事？可以落在真相、关系、两难或正在发生的行动上。\n"
+        "正文按人物行动的因果自然展开，不得输出‘开场压力、策略失效、钩子’等工程标签。"
     )
 
 
@@ -279,27 +281,19 @@ BASE = WritingSkill(
 
 DRAMA = WritingSkill(
     id="craft.dramatic-motion",
-    version="1.1.0",
+    version="1.2.0",
     category="craft",
     priority=25,
     prompt=(
-        "小说首先写人，不写办事报告。整章围绕一个人物此刻非赢不可的具体欲望展开；让一个有自身利益的"
-        "对手主动阻拦，并至少两次升级压力。主角必须在损失、关系、名声、利益或原则之间作出选择，"
-        "选择要产生不可撤销的后果。把证据、工序、账目和规则压缩为冲突所需的关键细节，禁止连续多段只做"
-        "登记、核验、复称、解释权限或罗列数字。对白要有隐瞒、试探、威胁、误解或交换，不能人人都像在"
-        "宣读制度。先在内部为每个场景核对‘入场状态→人物目标→阻力→策略→转折触发→选择/代价→离场状态’，"
-        "其中转折必须让原策略失效，至少改变目标、风险、关系、信息、资源、身份或情绪立场之一；仅增加一条消息、"
-        "换一个说法或让旁白宣布‘局势变了’都不算转折。全章中段必须发生一次可被行动证明的策略失效，高潮要"
-        "兑现本章核心情绪，章末钩子来自人物刚刚作出的选择或对手的新行动，并明确留下一个下一章必须回答的"
-        "具体问题。钩子可用危机、未完成动作、身份偏差、两难选择、倒计时、证据缺口或关系威胁，但不能提前"
-        "解决它，也不能连续两章机械复用同一种钩子。不得用待办清单、规则复述或‘不等于’式总结收尾。"
-        "熟人突然现身后只写‘他怎么会在这里’属于识人问句，不算钩子；必须让这个人当场提出条件、实施威胁、"
-        "交出矛盾证物或打断主角正在进行的行动。威胁型钩子不必强行写问号，但威胁必须已经启动并让下一章承担后果。"
-        "同一章不得连续安排两轮‘求见或解释→被拒→换人再解释→再次被拒’；若第二轮不可删，必须改变筹码、关系或期限。"
-        "写作前在心里完成五拍节奏，不把节拍标题写进正文：开场前150字内让压力通过动作发生；前半段让对手至少"
-        "升级一次；全章约55%到75%处用可见事件击穿原策略；随后让主角在两种损失之间做出不可撤销的选择并立即付出代价；"
-        "最后120到250字只落地一个具体动作、发现或新威胁，停在一个能用一句话回答的未决问题前。若近期结构记录已占用"
-        "某种场景机制、冲突载体或钩子类型，本章必须换成不同机制，不得只替换名词。"
+        "小说首先写人。本章谁最想得到什么，谁知道真相，谁会从误判中获益？"
+        "用人物能看见的证据、做出的决定和随后的反应推动变化。允许成功、和解、隐瞒或关系变化成为转折，"
+        "不必每次都让机器出故障、陌生人闯入或主角失去一件东西。"
+        "禁止连续多段只做登记、核验、解释规则。若出现‘解释被拒、换人再解释’，"
+        "请合并重复过程，保留真正改变条件的那一轮。"
+        "对白按人物身份、职业、亲疏和当下目的区分用词、停顿与回避方式。称谓可以省略，"
+        "保留有意的口头禅，不让所有人物共用同一种敬语或开场白。"
+        "章末给本章一个具体结果，再让结果自然引出读者的疑问。熟人露面加一句识人问句、"
+        "打算明天再查、罗列待办或抽象预告，都无法替代实际变化。"
     ),
 )
 
@@ -404,17 +398,13 @@ TASK_SKILLS = {
     ),
     "chapter": WritingSkill(
         "task.chapter",
-        "1.1.0",
+        "1.2.0",
         "task",
         30,
-        "完整覆盖章纲，但不要逐条照抄节点或按清单顺序机械展开。先确定本章的情绪承诺与决定性选择，"
-        "再把必要节点编织进同一条冲突链。每个场景都要改变人物关系、风险、信息或资源中的至少一项；"
-        "章末形成阶段性结果和新的迫切问题，但不要为了钩子突然截断动作。"
-        "正文节奏必须可辨认地经过开场压力、对手升级、策略失效、代价选择和章尾未决动作五个阶段；"
-        "开场压力尽早发生，策略失效位于中段而不是结尾，钩子只在最后一小段真实落地。相邻章节如果"
-        "使用过相同的冲突载体、解决方式或钩子类型，本章要主动改换冲突机制和情绪落点。熟人露面加一句"
-        "‘怎么会在这里’、主角离场思考下一步、或正文结束前才宣布‘出事了’，都不能替代已经启动的新威胁、"
-        "带代价的选择或具体矛盾证物。",
+        "沿用章纲已有的人物目标、行动顺序和结果。区分本章应兑现的内容、已经写过的内容和以后才可揭开的真相。"
+        "先承接上章末尾的人物位置、伤势、物品去向与承诺，让前一项决定真正影响下一项行动。"
+        "保留必要的观察、情绪停顿和人物反应。场景长短随在场人物的目标和冲突变化，不按固定比例切分。"
+        "落笔后默查各条细纲，避免照抄或用旁白宣布已完成。不要为了制造钩子突然截断动作、推迟既定结果或另开一场灾难。",
     ),
     "continue": WritingSkill(
         "task.continue",
