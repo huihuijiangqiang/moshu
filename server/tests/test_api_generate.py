@@ -523,7 +523,9 @@ async def test_positioning_and_scene_coverage_share_preview_generation_and_draft
         "dominantMotif"
     ] == "求见受阻"
     assert "不作为事实依据" in preview_prompt
-    assert "不得复用相同的开场压力、冲突载体、解决手段" in preview_prompt
+    assert "保留同一事件的余波与必要承接" in preview_prompt
+    assert "避免仅换道具或人名复演相同因果" in preview_prompt
+    assert "允许合并或省略不适用的问题" in preview_payload["messages"][0]["content"]
     assert "沈禾走进粮铺谈判拿到青谷收购契约" in preview_prompt
     assert preview_payload["scene"] == "negotiation"
     assert preview_payload["coverage"]["blocking"] is False

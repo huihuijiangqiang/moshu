@@ -427,10 +427,10 @@ class GenerationService:
                 recent_patterns=recent_dramatic_patterns,
             )
             system_parts.append(
-                "本次生成的章节结构硬约束（优先级高于一般写作习惯）：\n" + variation_contract
+                "本章结构建议，服从既有章纲和实际进度：\n" + variation_contract
             )
             system_parts.append(
-                "本次生成必须先在内部完成以下五拍蓝图，再将其自然写成正文；不得输出蓝图标签：\n"
+                "写前按需核对，允许合并或省略不适用的问题，正文不输出标签：\n"
                 + dramatic_blueprint
             )
         elif segment_mode:
@@ -464,9 +464,8 @@ class GenerationService:
                 "\n\n# 近期章节结构去重\n"
                 + untrusted_json_block("recent_dramatic_patterns", recent_dramatic_patterns)
                 + "\n上述字段只用于识别近期已经使用或规划过的叙事结构，不作为事实依据；事实连续性只以其他前情层中"
-                "已成文的内容为准。本章不得复用相同的开场压力、冲突载体、解决手段、转折触发、人物代价、情绪"
-                "变化路径或章尾钩子类型。即使题材仍涉及账目、契约或核验，也要换成由人物关系、名誉、时间、身体"
-                "风险或资源损失驱动的不同场景机制；应由本章人物目标和代价产生新的状态变化。"
+                "已成文的内容为准。保留同一事件的余波与必要承接，避免仅换道具或人名复演相同因果。"
+                "对照最近的开场、阻力与结尾，让人物本次做出的选择带来新的后果。"
             )
         outline_text = untrusted_json_block(
             "chapter_outline",
