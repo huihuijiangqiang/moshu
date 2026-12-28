@@ -1006,6 +1006,8 @@ describe('writing reference side panel', () => {
     expect(panel.text()).toContain('摘要失败')
     expect(panel.text()).toContain('第 12 章 · 第 5 段 · 第 3 版')
     expect(panel.get('blockquote a').attributes('href')).toContain('chapter=ch12')
+    expect(panel.get('blockquote a').attributes('href')).toContain('sourceParagraph=5')
+    expect(panel.get('blockquote a').attributes('href')).toContain('sourceRev=3')
     expect(panel.text()).toContain('部分命中')
     expect(panel.text()).toContain('她接过信封')
     expect(panel.find('blockquote b').exists()).toBe(false)

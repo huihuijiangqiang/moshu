@@ -328,6 +328,42 @@ describe('mobile writing workspace', () => {
     wrapper.unmount()
   })
 
+  it.each(['editor', 'paged', 'stale'] as const)('opens cited paragraphs only on the matching saved version · %s', async mode => {
+    vi.mocked(streamChapter).mockClear()
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/projects/:projectId/write', component: WorkspaceView }]
+    })
+    const paragraph = mode === 'paged' ? 82 : 2
+    await router.push('/projects/p1/write?chapter=ch87&sourceParagraph=' + paragraph + '&sourceRev=5')
+    await router.isReady()
+    const store = useProjectStore()
+    await store.load('p1')
+    const intro = mode === 'paged' ? ('<p>' + '雨'.repeat(1300) + '</p>').repeat(81) : '<p>开头。</p><p></p>'
+    vi.spyOn(contentApi, 'getChapter').mockResolvedValue({
+      ...store.chapters.find(item => item.id === 'ch87')!,
+      content: intro + '<p>渡口没有那只木箱。</p>', rev: mode === 'stale' ? 6 : 5
+    })
+    store.activeId = 'ch87'
+    vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
+    const wrapper = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
+    await vi.waitFor(() => expect(router.currentRoute.value.query.sourceRev).toBeUndefined(), { timeout: 4000 })
+    await flushPromises()
+    if (mode === 'stale') {
+      expect(wrapper.text()).toContain('引用来自正文第 5 版')
+      expect(wrapper.find('.review-located-paragraph').exists()).toBe(false)
+    } else {
+      expect(wrapper.get('.review-located-paragraph').text()).toBe('渡口没有那只木箱。')
+      if (mode === 'paged') expect(wrapper.get<HTMLInputElement>('[aria-label="跳转页码"]').element.value).toBe('2')
+    }
+    expect(router.currentRoute.value.query).toEqual({})
+    expect(streamChapter).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('applies an external naturalization replacement immediately when the editor is clean', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 })
     const pinia = createPinia()

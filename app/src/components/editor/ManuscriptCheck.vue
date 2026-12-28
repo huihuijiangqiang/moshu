@@ -12,6 +12,7 @@ const props = defineProps<{
   outline: string[]
   online: boolean
 }>()
+const emit = defineEmits<{ locate: [chapterId: string, bodyRev: number, paragraph: number] }>()
 const report = ref<ManuscriptReview | null>(null)
 const busy = ref(false)
 const saving = ref<number | null>(null)
@@ -123,7 +124,8 @@ async function decide(order: number, choice: OutlineDecision) {
       <p role="status">正文第 {{ report.bodyRev }} 版 · {{ report.checks.length }} 项核对记录</p>
       <p v-if="pendingPhases" class="notice">上一章{{ pendingPhases }}，本次直接核对已保存的原文。</p>
       <EvidenceChecks :checks="report.checks" mode="saved" :decisions="report.decisions"
-        :saving="saving" :saved="saved" :disabled="busy" @decide="decide" />
+        :saving="saving" :saved="saved" :disabled="busy" @decide="decide"
+        @locate="paragraph => report && emit('locate', report.chapterId, report.bodyRev, paragraph)" />
       <p v-if="!report.checks.some(item => item.id.startsWith('continuity.'))" class="subtle">
         局部规则未发现明显的人物冲突，仍需核对人物动机和时间线。
       </p>

@@ -16,6 +16,8 @@ import CodexSuggestList from '@/components/editor/CodexSuggestList.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { canonicalBody, useNovelEditor } from '@/editor/use-novel-editor'
 import { countProseWords } from '@/editor/prose-length'
+import { editorEvidenceBlock, readerRows, type ReaderRow } from '@/editor/manuscript-lines'
+import { highlightEditorEvidence } from '@/editor/extensions/EvidenceHighlight'
 import { findParagraphTextSelection } from '@/editor/paragraph-selection'
 import { useAutosave } from '@/composables/use-autosave'
 import { useManuscriptPosition } from '@/composables/useManuscriptPosition'
@@ -53,7 +55,7 @@ const initialContent = store.active?.content ?? ''
 const html = ref(initialContent)
 const proseWords = ref(0)
 const largeChapter = ref(requiresPagedReader(initialContent))
-const readerParagraphs = shallowRef<{ id: string; text: string }[]>([])
+const readerParagraphs = shallowRef<ReaderRow[]>([])
 const readerPage = ref(1)
 const readerPageCount = computed(() => Math.max(1, Math.ceil(readerParagraphs.value.length / READER_PAGE_SIZE)))
 const visibleReaderParagraphs = computed(() => readerParagraphs.value.slice(
@@ -321,6 +323,8 @@ watch(
     // 查询参数只负责一次跨页定位，消费后移除，避免用户在章节栏切换时被拉回旧章节。
     if (requestedId === id) {
       const draftId = requestedDraftId.value
+      const sourceParagraph = typeof route.query.sourceParagraph === 'string' ? Number(route.query.sourceParagraph) : 0
+      const sourceRev = typeof route.query.sourceRev === 'string' ? Number(route.query.sourceRev) : 0
       const requestedAction = autoGenerateRequested.value || route.query.rewrite === '1'
       const confirmedAction = requestedAction && consumeWritingAction(router)
       const shouldAutoGenerate = confirmedAction && !draftId && autoGenerateRequested.value
@@ -331,6 +335,8 @@ watch(
       delete query.draft
       delete query.scene
       delete query.paragraph
+      delete query.sourceParagraph
+      delete query.sourceRev
       delete query.start
       delete query.end
       delete query.rewrite
@@ -343,7 +349,9 @@ watch(
         suppressRouteCleanupWatch = false
       }
       if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
-      if (draftId && !store.canEditChapter) {
+      if (sourceParagraph && sourceRev) {
+        await locateEvidence(id, sourceRev, sourceParagraph)
+      } else if (draftId && !store.canEditChapter) {
         chapterActionError.value = '当前没有查看本章候选的权限。'
       } else if (draftId) {
         if (/^[a-zA-Z0-9_-]{1,32}$/.test(draftId)) {
@@ -626,22 +634,9 @@ function replaceEditorContent(content: string, rev?: number) {
   if (!id || !currentEditor || currentEditor.isDestroyed) return
   if (requiresPagedReader(content)) {
     const body = new DOMParser().parseFromString(content, 'text/html').body
-    proseWords.value = countProseWords(body.children.length
-      ? Array.from(body.children, element => element.textContent).join('\n')
-      : body.textContent ?? '')
-    readerParagraphs.value = Array.from(body.children).flatMap((node) => {
-      const text = node.textContent?.trim() ?? ''
-      if (!text) return []
-      const id = node.getAttribute('data-paragraph-id') ?? ''
-      return text.length <= 8000
-        ? [{ id, text }]
-        : Array.from({ length: Math.ceil(text.length / 8000) }, (_, index) => ({
-            id: index === 0 ? id : '', text: text.slice(index * 8000, (index + 1) * 8000)
-          }))
-    })
-    if (!readerParagraphs.value.length && body.textContent?.trim()) {
-      readerParagraphs.value = [{ id: '', text: body.textContent.trim() }]
-    }
+    readerParagraphs.value = readerRows(body)
+    proseWords.value = countProseWords(readerParagraphs.value.map((row, i, rows) =>
+      (rows[i - 1]?.paragraph === row.paragraph ? '' : '\n') + row.text).join(''))
     readerPage.value = 1
     largeChapter.value = true
     currentEditor.commands.setContent('', { emitUpdate: false })
@@ -904,6 +899,44 @@ async function decideReview(round: ReviewRound, decision: 'approved' | 'changes_
   )
 }
 
+function highlightReviewedBlock(target: HTMLElement) {
+  paper.value?.querySelector('.large-reader-body .review-located-paragraph')?.classList.remove('review-located-paragraph')
+  target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  if (reviewHighlightTimer) clearTimeout(reviewHighlightTimer)
+  const current = editor.value
+  if (current && !largeChapter.value) {
+    highlightEditorEvidence(current, target)
+    reviewHighlightTimer = setTimeout(() => highlightEditorEvidence(current, null), 2400)
+  } else {
+    target.classList.add('review-located-paragraph')
+    reviewHighlightTimer = setTimeout(() => target.classList.remove('review-located-paragraph'), 2400)
+  }
+}
+
+async function locateEvidence(chapterId: string, bodyRev: number, paragraph: number) {
+  if (!Number.isSafeInteger(paragraph) || paragraph < 1 || !Number.isSafeInteger(bodyRev) || bodyRev < 1) return
+  if (store.activeId !== chapterId || !bodyReady.value) return
+  if (store.active?.rev !== bodyRev || activeRecovery.value || saveConflict.value ||
+      !['idle', 'saved'].includes(saveState.value)) {
+    chapterActionError.value = `引用来自正文第 ${bodyRev} 版，当前版本或保存状态已变化。请同步后重新核对。`
+    return
+  }
+  paneTab.value = 'body'
+  const index = largeChapter.value ? readerParagraphs.value.findIndex(row => row.paragraph === paragraph) : -1
+  if (index >= 0) setReaderPage(Math.floor(index / READER_PAGE_SIZE) + 1)
+  await nextTick()
+  if (store.activeId !== chapterId || store.active?.rev !== bodyRev || !paper.value) return
+  const root = paper.value.querySelector<HTMLElement>('.prose .ProseMirror')
+  const target = largeChapter.value
+    ? index >= 0 && paper.value.querySelectorAll<HTMLElement>('.large-reader-body p')[index % READER_PAGE_SIZE]
+    : root && editorEvidenceBlock(root, paragraph)
+  if (!target) {
+    chapterActionError.value = '当前正文中找不到引用的段落，请重新核对。'
+    return
+  }
+  highlightReviewedBlock(target)
+}
+
 async function locateReviewComment(comment: ReviewComment) {
   paneTab.value = 'body'
   if (largeChapter.value) showReaderParagraph(comment.paragraphId)
@@ -915,10 +948,7 @@ async function locateReviewComment(comment: ReviewComment) {
     reviewError.value = `这条批注基于正文第 ${comment.bodyRevision} 版，当前正文中已没有对应段落。`
     return
   }
-  target.scrollIntoView({ block: 'center', behavior: 'smooth' })
-  target.classList.add('review-located-paragraph')
-  if (reviewHighlightTimer) clearTimeout(reviewHighlightTimer)
-  reviewHighlightTimer = setTimeout(() => target.classList.remove('review-located-paragraph'), 1800)
+  highlightReviewedBlock(target)
 }
 
 function attachDraftIdentity(meta: { draftId?: string }) {
@@ -1561,6 +1591,7 @@ function openActiveSceneGuard() {
         @resolve-review-comment="resolveReviewComment"
         @decide-review="decideReview"
         @locate-review-comment="locateReviewComment"
+        @locate-evidence="locateEvidence"
       />
       <button v-else class="wk-stub" type="button" :title="readOnly ? '打开灵感速记' : '展开 AI 面板'" @click="openPanel('right')">
         {{ readOnly ? '灵感速记' : 'AI 面板' }}

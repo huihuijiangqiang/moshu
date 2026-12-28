@@ -36,6 +36,14 @@ function sourceLabel(source: ManuscriptSource) {
   return [base, anchor ? `第 ${Number(anchor[1]) + 1} 段` : '', source.bodyRev ? `第 ${source.bodyRev} 版` : '']
     .filter(Boolean).join(' · ')
 }
+
+function sourceLocation(source: ManuscriptSource) {
+  const match = /^P(\d+)$/.exec(source.sourceAnchor ?? '')
+  const position = match && source.bodyRev
+    ? { sourceParagraph: String(Number(match[1]) + 1), sourceRev: String(source.bodyRev) }
+    : {}
+  return { path: toProject('write'), query: { chapter: source.chapterId!, ...position } }
+}
 </script>
 
 <template>
@@ -48,7 +56,7 @@ function sourceLabel(source: ManuscriptSource) {
         <blockquote v-for="(source, i) in check.sourceRefs" :key="i">
           <RouterLink
             v-if="source.source === 'body' && source.chapterId"
-            :to="{ path: toProject('write'), query: { chapter: source.chapterId } }"
+            :to="sourceLocation(source)"
             target="_blank" rel="noopener" title="在新标签页核对当前正文"
           >{{ sourceLabel(source) }} ↗</RouterLink>
           <small v-else>{{ sourceLabel(source) }}</small>
@@ -73,7 +81,8 @@ function sourceLabel(source: ManuscriptSource) {
         <p>{{ item.expected.join(' · ') }}</p>
         <small v-if="item.expectedTruncated">这里只显示细纲节选</small>
         <blockquote v-for="(excerpt, j) in item.evidence" :key="j">
-          <button v-if="mode === 'candidate' && item.paragraphNumbers?.[j]" type="button"
+          <button v-if="item.paragraphNumbers?.[j]" type="button"
+            :title="mode === 'saved' ? '在已保存正文中定位' : '在候选段落中定位'"
             @click="emit('locate', item.paragraphNumbers[j])">{{ excerpt }} ↘</button>
           <p v-else>{{ excerpt }}</p>
         </blockquote>

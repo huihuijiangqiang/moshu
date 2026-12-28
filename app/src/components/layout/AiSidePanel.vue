@@ -64,6 +64,7 @@ const emit = defineEmits<{
   resolveReviewComment: [roundId: string, comment: ReviewComment]
   decideReview: [round: ReviewRound, decision: 'approved' | 'changes_requested', note: string]
   locateReviewComment: [comment: ReviewComment]
+  locateEvidence: [chapterId: string, bodyRev: number, paragraph: number]
 }>()
 
 const router = useRouter()
@@ -203,6 +204,10 @@ function moveTab(event: KeyboardEvent) {
   if (next === undefined) return
   event.preventDefault()
   openTab(tabs[next])
+}
+
+function locateEvidence(chapterId: string, bodyRev: number, paragraph: number) {
+  emit('locateEvidence', chapterId, bodyRev, paragraph)
 }
 
 const reviewingDraft = computed(() => tab.value === 'drafts' && !!(selectedDraft.value || draftDetailLoading.value))
@@ -1472,6 +1477,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           v-if="project.active && !props.chapterLocked"
           :chapter-id="project.active.id" :revision="project.active.rev"
           :outline="project.active.outline" :outline-revision="project.active.outlineRevision" :online="props.online"
+          @locate="locateEvidence"
         />
       </section>
 
@@ -1891,7 +1897,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
     <template v-else-if="tab === 'review'">
     <div v-if="project.active && !props.chapterLocked" class="assistant-section">
       <ManuscriptCheck :chapter-id="project.active.id" :revision="project.active.rev"
-        :outline="project.active.outline" :outline-revision="project.active.outlineRevision" :online="props.online" />
+        :outline="project.active.outline" :outline-revision="project.active.outlineRevision" :online="props.online"
+        @locate="locateEvidence" />
     </div>
     <ReviewPanel
       :workspace="reviewWorkspace"
