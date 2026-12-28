@@ -96,6 +96,7 @@ class ChapterGenerationRequest(BaseModel):
         "smart", alias="contextMode"
     )
     instruction: str = Field("", max_length=2000)
+    chapter_mode: Literal["serial", "aftermath", "finale"] = Field("serial", alias="chapterMode")
 
 
 class InlineGenerationRequest(ChapterGenerationRequest):
@@ -119,6 +120,7 @@ class GenerationPreviewRequest(BaseModel):
         "smart", alias="contextMode"
     )
     instruction: str = Field("", max_length=2000)
+    chapter_mode: Literal["serial", "aftermath", "finale"] = Field("serial", alias="chapterMode")
     action: Literal["续写", "扩写", "润色", "改写语气", "按我的风格"] | None = None
     selected_text: str = Field("", alias="selectedText", max_length=20000)
     nearby_text: str = Field("", alias="nearbyText", max_length=30000)
@@ -1443,6 +1445,8 @@ def _request_summary(request: ChapterGenerationRequest) -> dict:
         summary["instruction"] = request.instruction.strip()
     if isinstance(request, InlineGenerationRequest):
         summary["action"] = request.action
+    elif request.chapter_mode != "serial":
+        summary["chapterMode"] = request.chapter_mode
     return summary
 
 
@@ -1657,7 +1661,9 @@ async def continue_draft(
     # Keep the original task for coverage, review, billing and usage reports.
     options = request.model_dump()
     if draft.kind == "chapter":
-        resumed = ChapterGenerationRequest(chapter_id=draft.chapter_id, **options)
+        resumed = ChapterGenerationRequest(
+            chapter_id=draft.chapter_id, chapter_mode=metadata.get("chapterMode", "serial"), **options
+        )
     else:
         resumed = InlineGenerationRequest(chapter_id=draft.chapter_id, action="续写", **options)
     package = await _prepare(resumed, user, db, continuation_tail=tail)

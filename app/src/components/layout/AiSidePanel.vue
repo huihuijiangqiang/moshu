@@ -14,7 +14,7 @@ import AppIcon from '@/components/ui/AppIcon.vue'
 import ReviewPanel from '@/components/editor/ReviewPanel.vue'
 import ProseControls from './ProseControls.vue'
 import { chapterGuardState } from './chapter-guard-state'
-import type { GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, ReviewAnchor, ReviewComment, ReviewRound, ReviewWorkspace } from '@/types'
+import type { ChapterMode, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, ReviewAnchor, ReviewComment, ReviewRound, ReviewWorkspace } from '@/types'
 
 /**
  * AI 面板。三件事按重要性排：能不能生成（章纲 + 参数）、
@@ -90,6 +90,7 @@ const targetWords = ref(3000)
 const model = ref<'basic' | 'advanced'>('basic')
 const contextMode = ref<ContextMode>('smart')
 const chapterInstruction = ref('')
+const chapterMode = ref<ChapterMode>('serial')
 const chapterDialogue = ref<GenerationControls['dialogueDensity']>('mid')
 const chapterUseStyle = ref(true)
 const loadingContext = ref(false)
@@ -522,6 +523,7 @@ function generationOptions(): GenerationControls {
     useStyleProfile: chapterUseStyle.value,
     dialogueDensity: chapterDialogue.value,
     instruction: chapterInstruction.value.trim(),
+    chapterMode: chapterMode.value,
     contextMode: contextMode.value
   }
 }
@@ -822,6 +824,7 @@ const effectiveReferenceStates = computed(() => {
 watch(() => project.activeId, () => {
   ++referenceStateRequest
   chapterInstruction.value = ''
+  chapterMode.value = 'serial'
   continuationNote.value = ''
   generationNotice.value = ''
   ++draftRequest
@@ -1213,6 +1216,17 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
                 >{{ item.label }}</button>
               </div>
             </div>
+            <label class="chapter-mode">
+              <span>章节作用</span>
+              <select v-model="chapterMode" class="wk-input" :disabled="props.generating">
+                <option value="serial">推进剧情</option>
+                <option value="aftermath">事件余波</option>
+                <option value="finale">全书终章</option>
+              </select>
+              <small v-if="chapterMode !== 'serial'">{{ chapterMode === 'finale'
+                ? '收束全书的核心问题和人物关系，不再要求下章悬念。'
+                : '让人物消化上次选择的后果，允许放慢节奏。' }}</small>
+            </label>
             <ProseControls
               v-model:dialogue="chapterDialogue" v-model:use-style="chapterUseStyle"
               v-model:instruction="chapterInstruction" scope="chapter"
@@ -1696,6 +1710,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .generation-fields label { display: grid; gap: var(--u1); }
 .generation-fields .wk-input { min-width: 0; font-size: var(--fs-sm); }
 .generation-fields > div { grid-column: 1 / -1; }
+.generation-fields .chapter-mode { grid-column: 1 / -1; grid-template-columns: auto 1fr; align-items: center; column-gap: var(--u3); }
+.chapter-mode small { grid-column: 1 / -1; color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.6; }
 .context-budget { padding-block: var(--u1); }
 .preflight-progress { display: flex; align-items: center; justify-content: space-between; gap: var(--u2); font-size: var(--fs-sm); color: var(--ink-2); }
 .preflight-progress button { flex: none; }

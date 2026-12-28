@@ -20,6 +20,7 @@ from db.models_scene_cards import ChapterScene
 from db.models_usage import GenerationDraft, GenerationRun, StyleProfile, UsageLog
 from main import app
 from services.generation import GenerationProviderError, StreamEvent
+from services.generation_coverage import assess_draft_coverage
 from services.prompt_security import author_instruction_block
 
 
@@ -319,6 +320,25 @@ async def test_author_instruction_reaches_preview_and_generation_without_promoti
     assert generated.status_code == 200
     assert len(fake.packages) == 1
     assert fake.packages[0].messages == messages
+
+
+@pytest.mark.parametrize("mode, phrase", [("aftermath", "事件余波"), ("finale", "全书终章")])
+async def test_chapter_role_can_relax_the_serial_hook_without_changing_task(
+    app_client, seed_project, auth_headers, mode, phrase
+):
+    await seed_project(user_id="ending_writer", project_id="ending_novel", chapter_ids=("ending_ch",))
+    response = await app_client.post(
+        "/generate/preview", headers=auth_headers("ending_writer"),
+        json={"chapterId": "ending_ch", "targetWords": 1100, "chapterMode": mode},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["task"] == "chapter" and result["coverage"]["chapterMode"] == mode
+    system = result["messages"][0]["content"]
+    assert phrase in system
+    assert "本章五拍戏剧蓝图" not in system and "craft.dramatic-motion" not in system
+    draft = assess_draft_coverage(result["coverage"], "她帮他把窗关上。火车开走了。" * 30)
+    assert not any(item["id"].startswith("quality.chapter_hook") for item in draft["checks"])
 
 
 async def test_inline_reference_cannot_forge_prompt_boundaries(
@@ -1044,7 +1064,7 @@ async def test_failed_draft_can_continue_from_tail_without_replacing_body(
         status="failed",
         content_text="第一段已经完成。\n最后一段停在这里。",
         generated_words=20,
-        request_summary={"sourceBodyRev": 1},
+        request_summary={"sourceBodyRev": 1, "chapterMode": "finale"},
         error_code="stream_interrupted",
     )
     async_db_session.add(draft)
@@ -1093,6 +1113,8 @@ async def test_failed_draft_can_continue_from_tail_without_replacing_body(
     assert "本章五拍戏剧蓝图" not in system
     if kind == "chapter":
         assert "task.resume-chapter" in system
+        assert generated.request_summary["chapterMode"] == "finale"
+        assert "task.finale" in system
         assert "craft.dramatic-motion" not in system
 
 

@@ -356,6 +356,25 @@ GENRE_SKILLS = {
 }
 
 TASK_SKILLS = {
+    "aftermath": WritingSkill(
+        "task.aftermath",
+        "1.0.0",
+        "task",
+        30,
+        "本章写事件余波。给人物消化损失、庆祝或重新相处的时间，允许沉默、日常甚至幽默。"
+        "让一个做法、一件日用品的去向或一句称呼的改变，显出前事改变了谁。"
+        "用一个关系变化、决定或未尽的愿望牵引读者，不强行引入突袭、倒计时或第二场危机。",
+    ),
+    "finale": WritingSkill(
+        "task.finale",
+        "1.0.0",
+        "task",
+        30,
+        "这是全书终章。用人物的最终选择回答开篇的核心问题，写出已付代价留下的真实生活。"
+        "遵照作者的结局安排，兑现主要承诺，给关键关系一个可见的归宿。"
+        "允许留下情感余韵，收在具体动作或意象上。不得凭空制造新威胁、续集悬念、未决倒计时或下章预告，"
+        "不要用逐人交代去向的清单、创作感言或‘全书完’代替正文。",
+    ),
     "resume_chapter": WritingSkill(
         "task.resume-chapter",
         "1.0.0",
@@ -527,13 +546,22 @@ def _scene_key(text: str) -> str:
     return "general"
 
 
-def select_writing_skills(*, genre: str | None, task: str, outline: list[str], instruction: str = "") -> SkillSelection:
+def select_writing_skills(
+    *, genre: str | None, task: str, outline: list[str], instruction: str = "",
+    chapter_mode: str = "serial",
+) -> SkillSelection:
     """Select a stable ordered skill set from explicit story inputs."""
     selected = [BASE]
     selected.extend(GENRE_SKILLS[key] for key in _genre_keys(genre or ""))
-    if task == "chapter":
+    if task in {"chapter", "resume_chapter"} and chapter_mode in {"aftermath", "finale"}:
+        selected.append(TASK_SKILLS[chapter_mode])
+        if task == "resume_chapter":
+            selected.append(TASK_SKILLS[task])
+    elif task == "chapter":
         selected.append(DRAMA)
-    selected.append(TASK_SKILLS.get(task, TASK_SKILLS["chapter"]))
+        selected.append(TASK_SKILLS[task])
+    else:
+        selected.append(TASK_SKILLS.get(task, TASK_SKILLS["chapter"]))
     scene = _scene_key("\n".join(outline) + "\n" + instruction)
     selected.append(SCENE_SKILLS[scene])
     selected.sort(key=lambda skill: (skill.priority, skill.id))

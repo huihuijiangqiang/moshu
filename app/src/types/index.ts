@@ -604,6 +604,7 @@ export interface ContextLayer {
 }
 
 export type ContextMode = 'smart' | 'fast' | 'standard' | 'deep'
+export type ChapterMode = 'serial' | 'aftermath' | 'finale'
 
 export interface GenerateOptions {
   chapterId: string
@@ -613,6 +614,7 @@ export interface GenerateOptions {
   useStyleProfile: boolean
   dialogueDensity: 'low' | 'mid' | 'high'
   contextMode?: ContextMode
+  chapterMode?: ChapterMode
   instruction?: string
 }
 
@@ -702,6 +704,7 @@ export interface GenerationDraftSummary {
     targetWords?: number
     useStyleProfile?: boolean
     dialogueDensity?: GenerateOptions['dialogueDensity']
+    chapterMode?: ChapterMode
     continuationOfDraftId?: string
     continuationSourceHash?: string
     continuationTailChars?: number

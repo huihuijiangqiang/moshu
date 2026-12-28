@@ -217,6 +217,7 @@ class GenerationService:
         context_mode: ContextMode = "smart",
         generation_scope: Literal["chapter", "segment"] = "chapter",
         continuation_tail: str = "",
+        chapter_mode: Literal["serial", "aftermath", "finale"] = "serial",
     ) -> PromptPackage:
         segment_mode = generation_scope == "segment"
         task = "segment" if segment_mode else TASK_MAP.get(action or "", "chapter")
@@ -251,6 +252,7 @@ class GenerationService:
         skills = select_writing_skills(
             genre=project.genre,
             task="resume_chapter" if task == "chapter" and continuation_tail else task,
+            chapter_mode=chapter_mode,
             outline=[*(chapter.outline or []), *context.guidance.get("skillNodes", [])],
             instruction=instruction or selected_text,
         )
@@ -265,6 +267,8 @@ class GenerationService:
             outline_nodes=list(chapter.outline or []),
             outline_source_id=chapter.id,
         )
+        if task == "chapter":
+            coverage["chapterMode"] = chapter_mode
         style_prompt = await self._style_prompt(project, use_style_profile)
         density_prompt = {
             "low": "对白密度偏低，以动作和叙述为主。",
@@ -328,7 +332,7 @@ class GenerationService:
             if whole_chapter else []
         )
         coverage["activeHookDebts"] = active_hook_debts
-        if whole_chapter:
+        if whole_chapter and chapter_mode == "serial":
             variation_contract = build_chapter_variation_contract(
                 chapter_number,
                 outline=list(chapter.outline or []),
@@ -356,7 +360,12 @@ class GenerationService:
                 "这是局部编辑。章纲、场景和题材规则仅供核对，不能据此扩写整章或另起剧情。"
                 "润色及改写时只改写法，不新增转折、冲突或章尾悬念。"
             )
-        if active_hook_debts:
+        if active_hook_debts and chapter_mode == "finale":
+            system_parts.append("核对尚未兑现的悬念，结合终章章纲交代主线因果。保留作者有意留下的开放结局。")
+            context_text += "\n\n# 待核对的旧悬念\n" + untrusted_json_block(
+                "active_story_hooks", active_hook_debts
+            )
+        elif active_hook_debts:
             system_parts.append(
                 "作品存在尚未兑现的章尾悬念。已到期悬念必须在本章以人物行动和可见后果承接；"
                 "尚未到期的悬念不得被遗忘、提前用旁白解决或改写成另一件事。"
@@ -367,7 +376,7 @@ class GenerationService:
                 + "\nurgency=due 或 overdue 的项目必须进入本章因果链；若本章不能完整兑现，至少让相关人物"
                 "采取动作并留下可观察进展。不要只复述问题，也不要未经作者确认把悬念标成已解决。"
             )
-        if recent_dramatic_patterns:
+        if recent_dramatic_patterns and chapter_mode == "serial":
             context_text += (
                 "\n\n# 近期章节结构去重\n"
                 + untrusted_json_block("recent_dramatic_patterns", recent_dramatic_patterns)

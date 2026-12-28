@@ -313,11 +313,14 @@ describe('writing reference side panel', () => {
     expect(style.element.checked).toBe(true)
     expect(note.element.maxLength).toBe(2000)
     await style.setValue(false)
+    const mode = wrapper.get<HTMLSelectElement>('.chapter-mode select')
+    await mode.setValue('finale')
+    expect(wrapper.get('.chapter-mode').text()).toContain('不再要求下章悬念')
     await density.setValue('low')
     await note.setValue('  先写她放下扳手。  ')
     await wrapper.findAll('button').find(button => button.text() === '预览提示词')!.trigger('click')
     await flushPromises()
-    const settings = { dialogueDensity: 'low', useStyleProfile: false, instruction: '先写她放下扳手。' }
+    const settings = { chapterMode: 'finale', dialogueDensity: 'low', useStyleProfile: false, instruction: '先写她放下扳手。' }
     expect(preview.mock.calls[0][0]).toMatchObject(settings)
     await note.setValue('她用左手。')
     expect(wrapper.text()).toContain('生成参数已变化')
@@ -334,6 +337,7 @@ describe('writing reference side panel', () => {
     store.activeId = store.chapters.find(c => c.id !== store.activeId)!.id
     await flushPromises()
     expect(note.element.value).toBe('')
+    expect(mode.element.value).toBe('serial')
     expect(wrapper.find('.prompt-preview').exists()).toBe(false)
     wrapper.unmount()
   })

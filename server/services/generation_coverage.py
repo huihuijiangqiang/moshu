@@ -805,6 +805,12 @@ def _dramatic_contract_checks(content: str, prompt_coverage: dict[str, Any]) -> 
     text = content or ""
     if len(text) < 300:
         return []
+    if prompt_coverage.get("task") not in (None, "chapter"):
+        return []
+    if prompt_coverage.get("chapterMode") in ("aftermath", "finale"):
+        # A quiet consequence or a final resolution need not launch another crisis.
+        # Keep the author's explicit requirements and the prose checks in the report.
+        return []
     checks: list[dict[str, Any]] = []
     requirements = [
         item for item in prompt_coverage.get("checks", [])
