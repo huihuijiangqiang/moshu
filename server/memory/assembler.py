@@ -186,6 +186,7 @@ class ContextAssembler:
         *,
         policy: ContextBudgetPolicy | None = None,
         retrieval_hint: str = "",
+        handoff_tokens: int = 0,
     ) -> AssembledContext:
         """
         装配四层上下文
@@ -194,12 +195,15 @@ class ContextAssembler:
             project_id: 项目ID
             chapter_id: 当前章节ID（用于获取前文）
             outline_nodes: 章纲节点，用于实体抽取和检索
-            retrieval_hint: 本次作者备注，仅用于本地查找，不作事实或向量查询
+            retrieval_hint: 本次作者备注和交接提示，仅用于本地查找，不作事实或向量查询
+            handoff_tokens: 独立前情交接的实际令牌数，优先从同一上下文预算中扣减
 
         Returns:
             装配完成的四层上下文
         """
         policy = policy or ContextBudgetPolicy.create()
+        if handoff_tokens < 0 or handoff_tokens > policy.target_for(handoff_tokens):
+            raise ValueError("handoff_tokens exceeds the available context budget")
 
         # Layer 1: 常驻设定 + 作者明确写下的作品承诺和本章场景计划。
         # Guidance is read once here and reused by retrieval, prompt preview and
@@ -273,9 +277,10 @@ class ContextAssembler:
             "summary": layer3,
             "adjacent": layer4,
         }
-        available_total = sum(layer.tokens for layer in raw_layers.values())
+        available_total = handoff_tokens + sum(layer.tokens for layer in raw_layers.values())
         target = policy.target_for(available_total)
-        budgets = policy.layer_budgets(target)
+        layer_target = target - handoff_tokens
+        budgets = policy.layer_budgets(layer_target)
         packed = {
             key: self._trim_layer(layer, budgets[key], keep_tail=key == "adjacent")
             for key, layer in raw_layers.items()
@@ -283,7 +288,7 @@ class ContextAssembler:
 
         # Sparse layers lend unused space to the most continuity-sensitive
         # material. Long works grow naturally without padding short prompts.
-        remaining = max(0, target - sum(layer.tokens for layer in packed.values()))
+        remaining = max(0, layer_target - sum(layer.tokens for layer in packed.values()))
         for key in ("adjacent", "resident", "retrieved", "summary"):
             if remaining <= 0:
                 break
@@ -309,7 +314,7 @@ class ContextAssembler:
         layer2 = packed["retrieved"]
         layer3 = packed["summary"]
         layer4 = packed["adjacent"]
-        total = sum(layer.tokens for layer in packed.values())
+        total = handoff_tokens + sum(layer.tokens for layer in packed.values())
 
         return AssembledContext(
             layer1_resident=layer1,

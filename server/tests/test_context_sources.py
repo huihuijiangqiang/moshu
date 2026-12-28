@@ -3,12 +3,14 @@
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
+import pytest
+
 from db.models_codex import CodexAlias, CodexEntry
 from db.models_consistency_extended import DocumentSummary
 from db.models_core import ChapterBody, Volume
 from db.models_positioning import ProjectPositioning
 from db.models_scene_cards import ChapterScene
-from memory.assembler import ContextAssembler
+from memory.assembler import ContextAssembler, ContextBudgetPolicy
 from memory.tokenizer import tokenizer
 
 
@@ -122,3 +124,24 @@ async def test_local_chapter_sources_outrank_book_wide_synopsis_and_keep_author_
     assert recorded.await_args.args[2] == ["翻看船册", "寻找城楼哨兵"]
     assert recorded.await_args.kwargs["local_hint"] == "私下查小郑"
     assert "私下查" not in repr(result)
+
+
+async def test_handoff_shares_the_context_budget_and_counts_once(async_db_session, seed_project):
+    db = async_db_session
+    await seed_project(chapter_ids=("past", "here"))
+    db.add(ChapterBody(
+        chapter_id="past", rev=1, content_json={}, content_html="<p>" + "她循声望去。" * 1000 + "</p>",
+    ))
+    await db.flush()
+    policy = ContextBudgetPolicy.create(
+        model_window_tokens=4000, reserved_output_tokens=1700, safety_margin_tokens=1000,
+    )
+    assembler = ContextAssembler(db, tokenizer)
+    context = await assembler.build("proj_a", "here", [], policy=policy, handoff_tokens=700)
+    layers = (
+        context.layer1_resident, context.layer2_retrieved, context.layer3_summary, context.layer4_adjacent,
+    )
+    assert 0 < context.layer4_adjacent.tokens <= 600
+    assert 700 + sum(layer.tokens for layer in layers) == context.total_tokens <= context.target_tokens == 1300
+    with pytest.raises(ValueError, match="handoff_tokens"):
+        await assembler.build("proj_a", "here", [], policy=policy, handoff_tokens=1301)
