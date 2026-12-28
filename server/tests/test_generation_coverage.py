@@ -462,6 +462,8 @@ def test_neutral_or_inactive_clocks_do_not_dismiss_a_hook_warning():
         "墙上挂着两只钟。14:00:00，13:59:59。",
         "下一次日出倒计时。03:50，03:49。",
         "计划模拟自毁倒计时。00:08，00:07。",
+        "距离断电还有两分钟，机房的两只钟同时亮了。04:00，01:59。",
+        "她说限时三分钟，逾期作废。广播报时，一分五十九秒。",
         "距停航 03:00:00。",
         "距停航 03:00:00，03:00:01。",
         "距停航 03:00:00，03:00:00。",
@@ -474,6 +476,96 @@ def test_neutral_or_inactive_clocks_do_not_dismiss_a_hook_warning():
         check = next(item for item in report["checks"] if item["id"] == "quality.chapter_hook_presence")
         assert check["status"] == "author_review", ending
         assert extract_dramatic_fingerprint(text)["hookType"] != "倒计时", ending
+
+
+def test_countdown_handles_parallel_timers_and_an_explicitly_started_short_deadline():
+    for ending in [
+        "空袭撤离令生效。两排读数一起递减。04:19，01:23。",
+        "“给你三分钟，到点我就引爆。”他按下秒钟。两分五十九秒。",
+    ]:
+        assert extract_dramatic_fingerprint(ending)["hookType"] == "倒计时"
+
+
+def _chapter_checks(ending, **extra):
+    text = "一层细盐结在窗棂上。" * 40 + ending
+    prompt = {"task": "chapter", "checks": [], **extra}
+    return {item["id"]: item for item in assess_draft_coverage(prompt, text)["checks"]}
+
+
+def test_hook_checks_recognize_consequential_disclosures_choices_and_live_danger():
+    endings = {
+        "身份偏差": "左耳机传来一句：“我叫林南。”右边又响起另一个人的声音。\n“我叫林南。”",
+        "突然揭示": "羊皮卷上有一行密密的笔迹。落款竟是她自己写的。后面还盖着早已销毁的印章。",
+        "两难选择": "“要么交出证人，要么赔上你全家的命。”",
+        "关系威胁": "审判长将卷宗推了回去。“从现在起，我撤回对你的担保。”",
+        "证据缺口": "那是最后一张底片。最该看清的人脸已经被刮掉了。",
+        "对手新行动": "她把话筒塞给台上的人。“现在，当众念出那份名单。”",
+        "未完成动作": "她刚踩上中间的一块石板，脚下的桥面就裂开了。",
+    }
+    for kind, ending in endings.items():
+        assert extract_dramatic_fingerprint(ending)["hookType"] == kind
+        for hook in (
+            _chapter_checks(ending)["quality.chapter_hook_presence"],
+            next(c for c in _dramatic_report("雪花钻进了衣领。" * 50 + ending)["checks"] if c["id"] == "quality.chapter_hook"),
+        ):
+            assert hook["status"] == "evidence_found", ending
+            assert f"悬念类型：{kind}" in hook["evidence"]
+            assert any(line.startswith("章尾原文：") for line in hook["evidence"])
+
+
+def test_hook_checks_reject_neutral_objects_intentions_negatives_and_resolved_endings():
+    for ending in (
+        "他把旧照片装进木盒，合上了盖子。",
+        "两个同学各自回答。“我叫胡桃。”“我叫青木。”",
+        "他把旧箱子拖进仓库。",
+        "他准备当众念出名单。",
+        "她没有撤回担保。",
+        "结尾他当众念出名单。误会已经解开。",
+        "她已经打开天窗。“今天过得好吗？”",
+        "要么喝茶，要么喝咖啡。",
+        "大桥没有裂开。",
+    ):
+        hook = _chapter_checks(ending)["quality.chapter_hook_presence"]
+        assert hook["status"] == "author_review", ending
+
+
+def test_choice_and_specific_loss_can_cross_a_sentence_even_before_midpoint():
+    cases = [
+        "她签下供词。\n她的行医执照被吊销。",
+        "为了送走伤员，他割断登山绳。最后一条退路断了。",
+        "我拒绝了邻里的提议，代价是失去祖屋。",
+    ]
+    for text in cases:
+        check = _chapter_checks(text + "庭院里飘着花。" * 120)["quality.irreversible_choice"]
+        assert check["status"] == "evidence_found", text
+        assert check["evidence"][-1].startswith("相邻原文：")
+
+
+def test_choice_does_not_pair_hypothesis_or_unrelated_losses_and_respects_explicit_contract():
+    for ending in (
+        "他打算交出账本，因此失去了宅子。",
+        "他签下名字。隔壁的木匠失去了妻子。",
+        "他拒绝报名。庭院里飘着花。此后他失去名额。",
+        "他签下协议，可能失去资格。",
+        "他没有交出账本，因此失去了宅子。",
+    ):
+        check = _chapter_checks(ending)["quality.irreversible_choice"]
+        assert check["status"] == "author_review", ending
+        assert check["severity"] == "info"
+        planned = _chapter_checks(ending, checks=[{
+            "id": "scene.choice", "checkType": "requirement", "semanticType": "choice", "expected": ["选择"],
+        }])["quality.irreversible_choice"]
+        assert planned["severity"] == "warning"
+
+
+def test_quiet_chapters_and_inline_edits_do_not_force_new_crises_or_rotating_hooks():
+    ending = "他当众撤回担保。"
+    recent = [{"chapterIndex": 4, "bodyFingerprint": extract_dramatic_fingerprint(ending)}]
+    for options in ({"chapterMode": "aftermath"}, {"chapterMode": "finale"}, {"task": "rewrite"}):
+        checks = _chapter_checks(ending, recentDramaticPatterns=recent, **options)
+        assert not {
+            "quality.irreversible_choice", "quality.recent_hook_repetition", "quality.chapter_hook_presence",
+        } & checks.keys()
 
 
 def test_a_stare_without_consequence_is_not_a_hook():

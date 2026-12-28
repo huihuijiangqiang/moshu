@@ -79,13 +79,24 @@ _HOOK_PRESSURE_MARKERS = (
 )
 _HOOK_INTENT_MARKERS = ("准备", "打算", "想要", "将要", "计划", "看看", "再去")
 _DECISION_MARKERS = (
-    "决定", "答应", "拒绝", "撕掉", "烧掉", "交出", "留下", "放弃", "押上", "签下",
-    "闯入", "拔刀",
+    "决定", "答应", "拒绝", "撕掉", "烧掉", "交出", "放弃", "押上", "签下",
+    "闯入", "拔刀", "拍下", "按下", "砍断", "斩断", "切断", "割断", "剪断",
+    "撕毁", "烧毁", "让出", "转让", "撤回", "抛下", "抛掉", "舍了", "丢下",
+    "推开", "松开", "拉下", "关掉", "扳下", "拉断", "卖掉", "扔掉", "熄灭", "用掉",
 )
 _COST_MARKERS = (
-    "代价", "失去", "换来", "换回", "舍弃", "损失", "暴露", "得罪", "受伤", "欠下",
-    "没有退路", "再也不能", "断粮", "坐牢", "杀头", "被抓", "被扣",
+    "代价是", "代价就", "失去", "舍弃", "损失", "暴露", "得罪", "受伤", "欠下",
+    "没有退路", "断粮", "坐牢", "杀头", "被抓", "被扣", "被开除", "被撤职", "被除名",
+    "撤销", "吊销", "作废", "没收", "耗尽", "赔上", "葬送", "赔掉", "不复存在", "无家可归",
 )
+_CHOICE = re.compile("|".join(_DECISION_MARKERS) + r"|选择了|选定了")
+_LOSS = re.compile(
+    "|".join(_COST_MARKERS)
+    + r"|再也[^。！？]{0,6}(?:不回|不能|没有|不来|不了|不得|不成|没法)"
+    + r"|(?:最后一|唯一的)[^。！？]{0,12}(?:没了|毁了|断了|烧了|碎了|耗光|断掉|烧光|用光)"
+    + r"|(?:退路|资格|执照|身份|名额|机会|归途|去路|后路)[^。！？]{0,6}(?:断了|断绝|封死|没了|取消|丢了)"
+)
+_UNREALIZED = re.compile(r"如果|要是|一旦|假如|设想|设法避免|打算|可能|本想|准备|没有|并未|从未|不曾|没能|还没|别再|不肯|不会|不想|不必|未必|险些|差点")
 _RECOGNITION_ONLY_HOOK = re.compile(
     r"(?:认出|认出了|看清|看到了|想起|是)\s*[^。！？!?]{0,36}"
     r"(?:怎么会|为何|为什么|怎么可能|竟然在|会在|是谁)\s*[？?]\s*$"
@@ -530,7 +541,7 @@ def _narrative_vitality_checks(content: str) -> list[dict[str, Any]]:
 _COUNTDOWN_CLOCK = re.compile(r"(?<!\d)(?<!\d[:：])(?:\d{1,2}[:：])?[0-5]\d[:：][0-5]\d(?!\d|[:：]\d)")
 _COUNTDOWN_STAKES = re.compile(
     r"停航|封港|封锁|冻结|吊销|作废|驱逐|断电|断氧|耗尽|归零|坠毁|爆炸|引爆|自毁|"
-    r"处决|行刑|失效|清除|销毁|崩塌|关闭|淹没|撤离|轰炸|开火|发射|撞击|窒息|死亡|拘捕|处刑"
+    r"处决|行刑|失效|清除|销毁|崩塌|关闭|关掉|淹没|撤离|轰炸|开火|发射|撞击|窒息|死亡|拘捕|处刑"
 )
 _INACTIVE_CLOCK = re.compile(
     r"准备|计划|打算|假如|如果|模拟|演示|演练|回放|录像|录屏|未启动|暂停|取消|停止|解除|"
@@ -554,9 +565,29 @@ def _read_number(value: str) -> int:
     return digits.index(value[-1])
 
 
+_PARALLEL_CLOCKS = re.compile(
+    r"(?:两|双)[^。！？]{0,8}(?:数字|读数|计时|钟面)[^。！？]{0,8}(?:同时|一起|同步)"
+    r"[^。！？]{0,8}(?:往下跳|往下一跳|递减|减少|倒数|减了|跳小)"
+)
+_SET_DEADLINE = re.compile(rf"(?:只给|给你|给他|给她|限时|还剩|只有)(?:们)?({_DURATION_NUMBER})分钟")
+
+
 def _spoken_countdown(beat: str) -> str | None:
     """识别中文读秒。并排计时器须有明确的同步递减动作，两个读数本身不能互比。"""
     readings = list(_DURATION.finditer(beat))
+    if len(readings) == 1:
+        reading = readings[0]
+        context = beat[max(0, reading.start() - 120):reading.start()]
+        deadline = _SET_DEADLINE.search(context)
+        stakes = _COUNTDOWN_STAKES.search(context)
+        if (
+            deadline and stakes and not _INACTIVE_CLOCK.search(context)
+            and re.search(r"倒数|倒计时|计时|按下.{0,8}钟|数字.{0,6}跳", context)
+            and not re.search(r"\w", beat[reading.end():])
+        ):
+            elapsed = 60 * (_read_number(deadline[1]) - _read_number(reading["minutes"] or "0"))
+            if elapsed == 60 and 55 <= _read_number(reading["seconds"]) <= 59:
+                return f"{stakes.group()}倒计时 {deadline[1]}分钟 → {reading.group()}"
     if len(readings) < 2:
         return None
     left, right = readings[-2:]
@@ -574,10 +605,7 @@ def _spoken_countdown(beat: str) -> str | None:
         values.append(seconds + 60 * _read_number(match["minutes"] or "0"))
     if min(values) <= 0:
         return None
-    parallel = re.search(r"(?:两|双)[^。！？]{0,8}(?:数字|读数|计时)[^。！？]{0,8}(?:同时|一起|同步)", context)
-    if parallel:
-        if not re.search(r"(?:往下跳|往下一跳|递减|减少|倒数|减了)", context[parallel.end():]):
-            return None
+    if _PARALLEL_CLOCKS.search(context):
         return f"{stakes[-1]}双倒计时 {left.group()} / {right.group()}"
     if not re.search(r"倒计时|倒数|距(?:离)?|还剩|只剩|剩余|限时|剩下", context):
         return None
@@ -598,10 +626,8 @@ def _running_countdown(ending: str) -> str | None:
     if re.search(r"\w", beat[after.end():]):
         return None
     context = beat[max(0, before.start() - 76):before.start()]
-    if not re.search(r"倒计时|倒数|距(?:离)?|还剩|只剩|剩余|限时|剩下", context):
-        return None
     consequences = _COUNTDOWN_STAKES.findall(context)
-    if not consequences or _INACTIVE_CLOCK.search(beat[max(0, before.start() - 48):after.start()]):
+    if not consequences or _INACTIVE_CLOCK.search(beat[-150:]):
         return None
 
     def seconds(value: str) -> int:
@@ -610,9 +636,62 @@ def _running_countdown(ending: str) -> str | None:
 
     first, second = before.group(), after.group()
     remaining = seconds(second)
+    if _PARALLEL_CLOCKS.search(context) and min(seconds(first), remaining) > 0:
+        return f"{consequences[-1]}双倒计时 {first} / {second}"
+    if not re.search(r"倒计时|倒数|距(?:离)?|还剩|只剩|剩余|限时|剩下", context):
+        return None
     if len(first) != len(second) or not (0 < remaining < seconds(first) <= remaining + 60):
         return None
     return f"{consequences[-1]}倒计时 {first} → {second}"
+
+
+_DANGER_IN_MOTION = re.compile(
+    r"(?:水|浪|潮|沙|雪|泥|火)[^。！？]{0,12}(?:没过|漫过|吞没|淹没)[^。！？]{0,8}(?:头顶|口鼻|脖子|胸口|头脸)"
+    r"|(?:桥|墙|地面|走廊|脚下|楼板|甲板|头顶|山体)[^。！？]{0,20}(?:裂开|崩塌|垮塌|塌陷|砸下|坍塌|断开)"
+    r"|(?:连人带|猛地|忽然|突然|失控|悬崖|窗口|桥下|急流)[^。！？]{0,28}(?:拽|甩|拖|卷|抛|扯)了?(?:出去|下去|入|进|下了)"
+    r"|(?:越滑越快|失控|刹不住|来不及刹|再也收不回|收不住)[^。！？]{0,32}(?:冲|撞|栽|钻|扎|滑)进"
+)
+_DOCUMENT = re.compile(r"印章|私章|印记|钢印|笔迹|签字|签名|署名|落款|照片|底片|相片|合影|记录|名册|字迹|铅笔字|证词|证物|密信|档案")
+_RESOLVED = re.compile(r"虚惊一场|有惊无险|解除(?:了)?警报|危险(?:已|已经)?解除|平安无事|安然无恙|误会(?:已|已经)?解开|原来只是|一切恢复正常")
+
+
+def _ending_development(context: str, beat: str, last: str) -> tuple[str, str]:
+    """Look for a change of information, allegiance or options in the final beat.
+
+    A clue in an earlier scene is not enough. For each type pair an object or
+    constraint with what changes now. Return only fixed labels for reuse.
+    """
+    if re.search(r"(?:另一个|第二个|两道|两个|两处|两边|另一头|另一端)", context) and (
+        re.search(r"(?:同一个|相同的|同样的)(?:名字|姓名|身份|代号|编号)", beat)
+        or re.search(r"另一个([\u3400-\u9fff]{2,5})也(?:答|回|应|开口).{0,35}\1", beat)
+        or re.search(r"(?:我是|我叫)([\u3400-\u9fff]{2,5})[。！”，].{0,64}(?:我是|我叫)\1", context)
+    ):
+        return "身份偏差", "不同来源指向同一身份"
+    if re.search(
+        r"(?:死去|去世|已故|阵亡|下葬|注销)[^。！？]{0,24}(?:本人|亲自|回话|接起|接通|答应|活生生|发来|开口)"
+        r"|(?:电话|耳机|电台|门外|听筒|对讲机)[^。！？]{0,24}(?:死去|去世|已故|阵亡|下葬)[^。！？]{0,12}(?:嗓音|声音)", beat,
+    ):
+        return "身份偏差", "既有身份记录与眼前回应冲突"
+    if _DOCUMENT.search(context):
+        if re.search(r"(?:被|叫|让|已经|只剩|只留|空出).{0,28}(?:夺走|撕走|刮掉|抹去|剪去|销毁|拿走|缺口|空白|白槽|空洞|收进)", beat):
+            return "证据缺口", "证物被移走或留下缺口"
+        owner = re.search(r"亲笔|自己写的|本人签|同一枚|同一只|原主|竟是|竟然是|居然是|分明是", beat)
+        link = re.search(r"当年|年前|多年前|过去|早已|今早|刚才|分钟前|背面|露出|重叠|失踪|假印|亲手销毁", context)
+        if owner and link:
+            return "突然揭示", "证物的来历或时间出现新线索"
+    if re.search(r"要么.{1,42}要么|往上.{1,42}往下|往下.{1,42}往上|只能(?:选|救|保)一", beat) and re.search(
+        r"失去|放弃|得罪|只好|就得|也得|断|死|被抓|舍弃|毁|赔|牺牲|丢掉", beat,
+    ):
+        return "两难选择", "两种选项均牵涉损失"
+    if re.search(r"(?:撤回|撤掉|撕毁|取消|断绝|解除|断了|作废).{0,8}(?:援助|担保|保护|婚约|盟约|关系|契约|合作|同盟|支援)", last):
+        return "关系威胁", "担保、同盟或亲密关系被撤销"
+    if re.search(r"调令|密令|军令|口供|遗嘱|名单|密电|坐标|暗号|密码|证词", last) and re.search(
+        r"(?:当众|原样|一字不漏|一字不落|从头到尾|照着原文|不许漏).{0,18}(?:念|读|交出|公布|说出)", beat,
+    ):
+        return "对手新行动", "对方要求完整披露敏感信息"
+    if _DANGER_IN_MOTION.search(last):
+        return "未完成动作", "未解除的现场险情"
+    return "", ""
 
 
 def _ending_hook_evidence(text: str) -> dict[str, Any]:
@@ -624,11 +703,14 @@ def _ending_hook_evidence(text: str) -> dict[str, Any]:
     pressure/decision or a concrete contradiction before calling it strong.
     """
     tail = text[-1200:]
-    ending = tail[-420:].strip()
-    ending_sentences = [item for item in re.findall(r"[^。！？!?]+[。！？!?]?", ending) if item.strip()]
+    # Closing quotation marks are not a new sentence. Use the same boundaries
+    # for a multiline draft and the compact form used for fingerprints.
+    ending = re.sub(r"\s+", "", tail)[-420:].rstrip("”’」』\"")
+    ending_sentences = [item for item in re.findall(r"[^。！？!?]+[。！？!?]?", ending) if item.strip("”’」』\"")]
     final_sentence = ending_sentences[-1] if ending_sentences else ending
     final_beat = "".join(ending_sentences[-2:])[-240:] if ending_sentences else ending[-240:]
-    unresolved = [marker for marker in _HOOK_MARKERS if marker in tail]
+    context = "".join(ending_sentences[-5:])[-180:]
+    unresolved = [marker for marker in _HOOK_MARKERS if marker in final_beat]
     actions = [marker for marker in _HOOK_ACTION_MARKERS if marker in final_beat]
     pressure = [marker for marker in _HOOK_PRESSURE_MARKERS if marker in final_sentence]
     weak_recognition = bool(_RECOGNITION_ONLY_HOOK.search(ending)) or bool(
@@ -642,12 +724,12 @@ def _ending_hook_evidence(text: str) -> dict[str, Any]:
     abstract_ending = bool(_ABSTRACT_ENDING.search(final_beat))
     concrete_contradiction = bool(
         re.search(
-            r"(?:已故|死去|十年前|多年以前|陌生(?:私)?印|假印|缺页|空白|血迹|密信|名单|尸体)",
-            ending,
+            r"(?:陌生(?:私)?印|假印|缺页|血迹|尸体|被篡改|名字被抹|内容被撕)",
+            final_beat,
         )
     )
-    question = bool(re.search(r"[？?]", ending)) or bool(
-        re.search(r"(?:谁会|为何|为什么|怎么(?:办|做)|是否|还没|尚未|来不及|必须在|哪里|哪儿|何处|去哪)", ending)
+    question = bool(re.search(r"[？?]", final_sentence)) or bool(
+        re.search(r"(?:谁会|为何|为什么|怎么(?:办|做)|是否|还没|尚未|来不及|必须在|哪里|哪儿|何处|去哪)", final_sentence)
     )
     # Distinguish an action already in motion from a plan.  This is the key
     # failure mode in otherwise polished chapters: "跟上去看看" describes an
@@ -681,16 +763,32 @@ def _ending_hook_evidence(text: str) -> dict[str, Any]:
     if intent_before_action and not any(marker in final_sentence for marker in _HOOK_PRESSURE_MARKERS):
         started_action = False
     countdown = _running_countdown(ending)
+    kind, detail = _ending_development(context, final_beat, final_sentence)
+    inactive = bool(_RESOLVED.search(final_sentence) or re.search(
+        r"(?:准备|打算|假如|假设|想象|如果|并未|没有|未曾|尚未|并不|未能)[^，。！？]{0,32}"
+        r"(?:撤回|撤掉|取消|断绝|撕毁|当众|公开|接通|答应|裂开|拖进|拽出|坍塌|没过|销毁|拿走|刮掉|冲进|扣下|围住|拔刀)",
+        final_sentence,
+    ))
     if countdown:
         started_action = concrete_event = True
         plan_only = False
         actions.insert(0, "倒计时递减")
         pressure.insert(0, countdown)
         unresolved.insert(0, "时限逼近")
+    elif kind:
+        unresolved.insert(0, detail)
+        if kind in {"未完成动作", "关系威胁", "对手新行动"}:
+            started_action = concrete_event = True
+            actions.insert(0, detail)
+        if kind in {"身份偏差", "证据缺口", "突然揭示"}:
+            concrete_contradiction = True
+    actionable_question = question and bool(re.search(
+        r"谁|何处|哪里|哪儿|去哪|为什么|为何|能否|来不及|怎么办|怎么做|必须在|去向|谁的", final_sentence,
+    ))
     strong = (
-        started_action
-        and (bool(pressure) or concrete_contradiction or question)
+        (bool(kind) or (started_action and (bool(pressure) or concrete_contradiction or actionable_question)))
         and not plan_only
+        and not inactive
         and not weak_recognition
         and not abstract_ending
     )
@@ -705,6 +803,8 @@ def _ending_hook_evidence(text: str) -> dict[str, Any]:
         "startedAction": started_action,
         "concreteEvent": concrete_event,
         "runningCountdown": countdown,
+        "development": kind if strong else "",
+        "excerpt": final_beat[-120:],
         "planOnly": plan_only,
         "strong": strong,
     }
@@ -730,7 +830,7 @@ def extract_dramatic_fingerprint(text: str) -> dict[str, Any]:
         hook_type = "抽象总结"
     elif hook["weakRecognition"]:
         hook_type = "识人问句"
-    elif any(
+    elif hook["strong"] and any(
         marker in visible[-240:]
         for marker in ("追骑", "追兵", "截住", "交出保村", "保护公函")
     ):
@@ -739,7 +839,9 @@ def extract_dramatic_fingerprint(text: str) -> dict[str, Any]:
         marker in visible[-240:] for marker in ("倒计时", "期限", "一刻钟", "香灭", "之前", "之内")
     )):
         hook_type = "倒计时"
-    elif hook["concreteContradiction"]:
+    elif hook["development"]:
+        hook_type = hook["development"]
+    elif hook["strong"] and hook["concreteContradiction"]:
         hook_type = "证据或身份矛盾"
     elif hook["strong"]:
         hook_type = "已启动威胁"
@@ -763,7 +865,7 @@ def _recent_chapter_similarity_checks(
     prompt_coverage: dict[str, Any],
 ) -> list[dict[str, Any]]:
     recent = prompt_coverage.get("recentDramaticPatterns")
-    if not isinstance(recent, list) or not recent:
+    if prompt_coverage.get("task") != "chapter" or not isinstance(recent, list) or not recent:
         return []
     current = extract_dramatic_fingerprint(text)
     comparable = [
@@ -815,7 +917,7 @@ def _recent_chapter_similarity_checks(
     # scene motif changed.
     weak_hook_types = {"", "无有效钩子", "单独问句", "识人问句", "抽象总结"}
     current_hook = str(current.get("hookType") or "")
-    if current_hook not in weak_hook_types:
+    if current_hook not in weak_hook_types and prompt_coverage.get("chapterMode") not in ("aftermath", "finale"):
         same_hook = [
             item
             for item in comparable
@@ -847,7 +949,36 @@ def _recent_chapter_similarity_checks(
     return checks
 
 
-def _structural_quality_checks(text: str, *, is_chapter: bool) -> list[dict[str, Any]]:
+def _choice_with_consequence(visible: str) -> tuple[str, str, str]:
+    """Find one bounded action/consequence pair. Do not combine distant hits."""
+    sentences = [part.strip("“”’‘「」") for part in re.split(r"[。！？!?；]", visible) if part.strip("“”’‘「」")]
+    fallback = ""
+    for i, sentence in enumerate(sentences):
+        for action in _CHOICE.finditer(sentence):
+            before = sentence[max(0, action.start() - 12):action.start()].rsplit("，", 1)[-1]
+            if _UNREALIZED.search(before):
+                continue
+            fallback = action.group()
+            rest = sentence[action.end():action.end() + 100]
+            next_part = sentences[i + 1][:80] if i + 1 < len(sentences) else ""
+            if next_part and len(sentence) - action.end() < 80:
+                rest += "。" + next_part
+            match = _LOSS.search(rest[:120])
+            if not match or _UNREALIZED.search(rest[max(0, match.start() - 16):match.start()]):
+                continue
+            prefix = rest[:match.start()]
+            if "。" in prefix:
+                following = prefix.split("。", 1)[1]
+                connected = re.search(r"因此|就此|从此|随之|同时|当场|这下|这让|这一|为此|作为交换", following)
+                same_actor = before[:1] in {"她", "他", "我"} and following.startswith(before[0])
+                if not connected and not same_actor and not match.group().startswith(("代价", "再也", "最后一", "唯一的")):
+                    continue
+            excerpt = sentence[max(0, action.start() - 14):action.end()] + rest[:match.end() + 16]
+            return action.group(), match.group(), excerpt
+    return fallback, "", ""
+
+
+def _structural_quality_checks(text: str, *, is_chapter: bool, choice_planned: bool) -> list[dict[str, Any]]:
     """Check the minimum dramatic beats that lexical coverage cannot prove."""
     if not is_chapter or len(text) < 300:
         return []
@@ -858,26 +989,7 @@ def _structural_quality_checks(text: str, *, is_chapter: bool) -> list[dict[str,
         r"中了一枪|倒在血泊|被[^。！？]{0,12}(?:压住|扼住|击中|拖走|卷走))", opening
     )
     opening_pressure = bool(danger) or any(marker in opening for marker in (*_HOOK_PRESSURE_MARKERS, *_TURN_MARKERS))
-    midpoint = visible[len(visible) // 2 :]
-    sentences = [item for item in re.split(r"[。！？!?；]", midpoint) if item.strip()]
-    decision_sentences = [
-        sentence
-        for sentence in sentences
-        if any(marker in sentence for marker in _DECISION_MARKERS)
-        or ("选择" in sentence and any(marker in sentence for marker in ("要么", "还是", "或", "换")))
-    ]
-    decision = bool(decision_sentences)
-    cost = any(any(marker in sentence for marker in _COST_MARKERS) for sentence in decision_sentences)
-    decision_evidence = [
-        marker
-        for marker in _DECISION_MARKERS
-        if any(marker in sentence for sentence in decision_sentences)
-    ]
-    cost_evidence = [
-        marker
-        for marker in _COST_MARKERS
-        if any(marker in sentence for sentence in decision_sentences)
-    ]
+    decision, cost, excerpt = _choice_with_consequence(visible)
     loop_hits = [marker for marker in _EXPOSITION_LOOP_MARKERS if visible.count(marker) >= 2]
     checks = [
         {
@@ -904,16 +1016,17 @@ def _structural_quality_checks(text: str, *, is_chapter: bool) -> list[dict[str,
             "sourceId": None,
             "label": "不可逆选择",
             "status": "evidence_found" if decision and cost else "author_review",
-            "severity": "info" if decision and cost else "warning",
+            "severity": "warning" if choice_planned and not cost else "info",
             "message": (
-                "后半段同时出现了行动选择和可见代价。"
+                "相邻语句中找到行动和可能的代价，请核对因果。"
                 if decision and cost
-                else "请核对人物做了什么决定，又实际失去了什么。若代价写在另一段，可直接审阅保留。"
+                else "请核对人物做了什么决定，又实际失去了什么。若本章重在关系或信息变化，无需硬加损失。"
             ),
             "expected": [],
             "evidence": [
-                "选择信号：" + ("、".join(decision_evidence) if decision_evidence else "未找到"),
-                "代价信号：" + ("、".join(cost_evidence) if cost_evidence else "未找到"),
+                "选择信号：" + (decision or "未找到"),
+                "代价信号：" + (cost or "未找到"),
+                *([f"相邻原文：{excerpt}"] if excerpt else []),
             ],
         },
     ]
@@ -988,85 +1101,48 @@ def _dramatic_contract_checks(content: str, prompt_coverage: dict[str, Any]) -> 
             }
         )
 
-    if hook_requirements:
-        evidence = _ending_hook_evidence(text)
-        unresolved = evidence["unresolved"]
-        actions = evidence["actions"]
-        strong = evidence["strong"]
-        checks.append(
-            {
-                "id": "quality.chapter_hook",
-                "checkType": "quality",
-                "sourceType": "scene",
-                "sourceId": hook_requirements[-1].get("sourceId"),
-                "label": "章尾具体追读问题",
-                "status": "evidence_found" if strong else "author_review",
-                "severity": "info" if strong else "warning",
-                "message": (
-                    "章尾附近同时出现了未决压力和具体行动；请确认下一章问题尚未被提前解决。"
-                    if strong
-                    else "章尾未形成可执行的追读债；仅有熟人现身或问句不算有效钩子。"
-                ),
-                "expected": [],
-                "evidence": [
-                    "未决信号：" + "、".join(unresolved[:8]) if unresolved else "未找到未决信号",
-                    "动作信号：" + "、".join(actions[:8]) if actions else "未找到章尾动作信号",
-                    "外部压力：" + "、".join(evidence["pressure"][:8]) if evidence["pressure"] else "未找到",
-                    "识人问句：" + ("是" if evidence["weakRecognition"] else "否"),
-                    "总结式收尾：" + ("是" if evidence["abstractEnding"] else "否"),
-                    "具体矛盾证据：" + ("是" if evidence["concreteContradiction"] else "否"),
-                    "动作已启动：" + ("是" if evidence["startedAction"] else "否"),
-                    "仅计划表达：" + ("是" if evidence["planOnly"] else "否"),
-                ],
-            }
-        )
-    elif prompt_coverage.get("task") == "chapter" or (
+    if hook_requirements or prompt_coverage.get("task") == "chapter" or (
         "task" not in prompt_coverage
-        and any(
-            item.get("checkType") == "requirement"
-            and item.get("applicability") in {None, "chapter"}
-            for item in prompt_coverage.get("checks", [])
-            if isinstance(item, dict)
-        )
+        and any(item.get("applicability") in {None, "chapter"} for item in requirements)
     ):
-        # Legacy chapters frequently have no scene-card hook at all.  They
-        # still need a visible ending contract; otherwise the model tends to
-        # close with a summary or another round of routine exposition.
         evidence = _ending_hook_evidence(text)
-        question = evidence["question"]
-        actions = evidence["actions"]
         strong = evidence["strong"]
-        checks.append(
-            {
-                "id": "quality.chapter_hook_presence",
-                "checkType": "quality",
-                "sourceType": "quality",
-                "sourceId": None,
-                "label": "章尾钩子存在性",
-                "status": "evidence_found" if strong else "author_review",
-                "severity": "info" if strong else "warning",
-                "message": (
-                    "章尾有具体动作和未决问题；请确认问题尚未被正文提前回答。"
-                    if strong
-                    else "本章没有有效的可执行钩子；章尾需要具体动作+未决问题，熟人现身、离场或单独问句不足以推动下一章。"
-                ),
-                "expected": [],
-                "evidence": [
-                    "未决问题：" + ("是" if question else "否"),
-                    "动作信号：" + "、".join(actions[:8]) if actions else "未找到章尾动作信号",
-                    "外部压力：" + "、".join(evidence["pressure"][:8]) if evidence["pressure"] else "未找到",
-                    "识人问句：" + ("是" if evidence["weakRecognition"] else "否"),
-                    "总结式收尾：" + ("是" if evidence["abstractEnding"] else "否"),
-                    "具体矛盾证据：" + ("是" if evidence["concreteContradiction"] else "否"),
-                    "动作已启动：" + ("是" if evidence["startedAction"] else "否"),
-                    "仅计划表达：" + ("是" if evidence["planOnly"] else "否"),
-                ],
-            }
-        )
+        detail = evidence["development"]
+        actions = evidence["actions"]
+        unresolved = evidence["unresolved"]
+        checks.append({
+            "id": "quality.chapter_hook" if hook_requirements else "quality.chapter_hook_presence",
+            "checkType": "quality",
+            "sourceType": "scene" if hook_requirements else "quality",
+            "sourceId": hook_requirements[-1].get("sourceId") if hook_requirements else None,
+            "label": "章尾具体追读问题" if hook_requirements else "章尾钩子存在性",
+            "status": "evidence_found" if strong else "author_review",
+            "severity": "info" if strong else "warning",
+            "message": (
+                "章尾有具体悬念信号，请确认它改变了谁的处境，结果是否仍然未决。"
+                if strong else
+                "未识别出明确的章尾悬念，请核对具体动作、新发现、关系变化或尚未化解的两难。"
+            ),
+            "expected": [],
+            "evidence": [
+                *([f"悬念类型：{detail}"] if detail else []),
+                "章尾原文：" + evidence["excerpt"],
+                "未决问题：" + ("是" if evidence["question"] else "否"),
+                "未决信号：" + "、".join(unresolved[:8]) if unresolved else "未找到未决信号",
+                "动作信号：" + "、".join(actions[:8]) if actions else "未找到章尾动作信号",
+                "外部压力：" + "、".join(evidence["pressure"][:8]) if evidence["pressure"] else "未找到",
+                "识人问句：" + ("是" if evidence["weakRecognition"] else "否"),
+                "总结式收尾：" + ("是" if evidence["abstractEnding"] else "否"),
+                "具体矛盾证据：" + ("是" if evidence["concreteContradiction"] else "否"),
+                "动作已启动：" + ("是" if evidence["startedAction"] else "否"),
+                "仅计划表达：" + ("是" if evidence["planOnly"] else "否"),
+            ],
+        })
     checks.extend(
         _structural_quality_checks(
             text,
             is_chapter=prompt_coverage.get("task") == "chapter",
+            choice_planned=any(item.get("semanticType") in {"choice", "cost"} for item in requirements),
         )
     )
     return checks
