@@ -57,6 +57,7 @@ const dirty = computed(() => {
 })
 const routeState = computed(() => {
   const active = config.value
+  if (!active?.enabled && active?.platformAvailable === false) return '未连接模型，仍可手动写作'
   if (!active?.configured) return '平台模型'
   if (!active.enabled) return '已停用，使用平台模型'
   return active.providerName + ' / ' + active.model
@@ -255,7 +256,7 @@ onMounted(() => {
         <div>
           <span class="model-kicker">GENERATION ROUTE</span>
           <h1>我的模型服务</h1>
-          <p>自定义服务用于正文生成与润色。开书规划、设定抽取和一致性检查使用平台配置。</p>
+          <p>启用后，开书规划、正文生成与润色会使用你的服务。后台设定抽取和一致性检查仍需平台配置。</p>
         </div>
         <label class="model-switch">
           <input v-model="form.enabled" type="checkbox" :disabled="!configured || busy">
@@ -346,7 +347,7 @@ onMounted(() => {
         <aside class="model-audit">
           <div class="section-title"><h2>当前状态</h2><span>只显示密钥掩码</span></div>
           <dl>
-            <div><dt>生成来源</dt><dd>{{ configured && config.enabled ? '自定义服务' : '平台服务' }}</dd></div>
+            <div><dt>生成来源</dt><dd>{{ configured && config.enabled ? '自定义服务' : config.platformAvailable === false ? '未配置' : '平台服务' }}</dd></div>
             <div><dt>连接检查</dt><dd :data-status="config.lastTestStatus">{{ testLabel }}</dd></div>
             <div><dt>密钥</dt><dd class="mono">{{ config.keyHint ?? '未保存' }}</dd></div>
             <div><dt>上下文窗口</dt><dd class="mono">{{ config.contextWindowTokens.toLocaleString() }}</dd></div>

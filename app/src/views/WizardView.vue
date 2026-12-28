@@ -7,6 +7,7 @@ import { openWritingAction } from '@/router/writing-intent'
 import { getSessionUser } from '@/api/session'
 import { shelfApi } from '@/api/shelf'
 import { planWizard, type WizardPlan } from '@/api/wizard'
+import { modelConfigApi } from '@/api/model-config'
 import type { TargetPlatform } from '@/api/positioning'
 
 type Audience = 'male' | 'female' | 'general'
@@ -71,6 +72,37 @@ const expandedOutline = ref(false)
 const creating = ref(false)
 const createError = ref('')
 const planning = ref(false)
+const plannerState = ref<'loading' | 'ready' | 'unavailable' | 'failed'>('loading')
+const plannerName = ref('')
+const personalModel = ref<Parameters<typeof planWizard>[0]['personal_model']>()
+const plannerHint = computed(() => {
+  if (plannerState.value === 'loading') return '正在读取模型配置…'
+  if (plannerState.value === 'failed') return '无法确认模型配置，暂不发送灵感。'
+  if (plannerState.value === 'unavailable') return '尚未连接模型。可以自己填写设定，或先配置模型。'
+  return personalModel.value ? '将使用个人模型 ' + plannerName.value + '，由服务商计费。' : '生成设定与总纲会调用平台模型，可能产生费用。'
+})
+
+async function readPlanner() {
+  plannerState.value = 'loading'
+  personalModel.value = undefined
+  try {
+    const config = await modelConfigApi.get()
+    if (config.configured && config.enabled) {
+      if (!config.configId) {
+        plannerState.value = 'failed'
+        return
+      }
+      personalModel.value = { config_id: config.configId, revision: config.revision }
+      plannerName.value = config.model
+    } else if (config.platformAvailable === false) {
+      plannerState.value = 'unavailable'
+      return
+    }
+    plannerState.value = 'ready'
+  } catch {
+    plannerState.value = 'failed'
+  }
+}
 const planningError = ref('')
 const planningNotice = ref('')
 const chapters = ref<ChapterDraft[]>([])
@@ -296,6 +328,11 @@ function planInput(): Parameters<typeof planWizard>[0] {
 async function buildSkeleton(force = false) {
   if (!force && currentPlan.value) return
   if (planning.value || !selectedGenre.value || !selectedTemplate.value) return
+  if (plannerState.value !== 'ready') {
+    if (!force && plannerState.value === 'unavailable') writeManually()
+    else planningError.value = plannerHint.value
+    return
+  }
   const signature = planSignature.value
   planning.value = true
   planningError.value = ''
@@ -306,15 +343,26 @@ async function buildSkeleton(force = false) {
   const controller = new AbortController()
   planController = controller
   try {
-    let plan = force ? undefined : planCache.get(signature)
-    if (!plan) plan = await planWizard(planInput(), controller.signal)
+    const input = planInput()
+    if (personalModel.value) input.personal_model = { ...personalModel.value }
+    const cacheKey = JSON.stringify(input)
+    let plan = force ? undefined : planCache.get(cacheKey)
+    if (!plan) plan = await planWizard(input, controller.signal)
     if (controller.signal.aborted || signature !== planSignature.value) return
-    planCache.set(signature, plan)
+    planCache.set(cacheKey, plan)
     applyPlan(plan, true)
     manual.value = false
     lastPlanSignature.value = signature
-  } catch {
-    if (!controller.signal.aborted) planningError.value = '故事骨架生成失败。可重试，也可保留灵感，自己填写设定。'
+  } catch (reason) {
+    if (controller.signal.aborted) return
+    let code = ''
+    try { if (reason instanceof Error) code = JSON.parse(reason.message)?.detail?.code } catch { /* plain failure */ }
+    if (code === 'WIZARD_MODEL_CHANGED' || code === 'WIZARD_MODEL_UNAVAILABLE') {
+      planningError.value = code === 'WIZARD_MODEL_CHANGED'
+        ? '模型配置已变化，本次没有发送灵感。重新确认服务后再生成。'
+        : '模型服务未就绪，请检查模型配置或自己填写设定。'
+      await readPlanner()
+    } else planningError.value = '故事骨架生成失败。可重试，也可保留灵感，自己填写设定。'
   } finally {
     if (planController === controller) {
       clearInterval(elapsedTimer)
@@ -494,6 +542,7 @@ async function createProject(autoGenerate: boolean) {
 onBeforeUnmount(stopPlanning)
 
 onMounted(() => {
+  void readPlanner()
   let saved: string | null
   try { saved = localStorage.getItem(DRAFT_KEY) } catch { draftStorageError.value = true; return }
   if (!saved) return
@@ -748,7 +797,7 @@ watch(
           <div v-else-if="planningError" class="wizard-plan-status" data-error role="alert">
             {{ planningError }}
             <button type="button" @click="writeManually">自己填写设定</button>
-            <button type="button" @click="void buildSkeleton(true)">重试生成</button>
+            <button v-if="plannerState === 'ready'" type="button" @click="void buildSkeleton(true)">重试生成</button>
           </div>
           <div v-else-if="planningNotice" class="wizard-plan-status" role="status">{{ planningNotice }}</div>
 
@@ -841,17 +890,21 @@ watch(
           <small v-if="step === 1" id="inspiration-length" :data-alert="inspiration.length > 0 && !inspirationValid">
             {{ inspiration.length }} / 180 字{{ inspirationValid ? '' : ' · 至少写 8 个字' }}
           </small>
-          <small v-if="step === 2 && !currentPlan" class="wizard-cost">生成设定与总纲会调用模型，可能产生费用。</small>
+          <small v-if="(step === 2 && !currentPlan) || (step === 3 && !planning)" class="wizard-cost" aria-live="polite">
+            {{ plannerHint }}
+            <button v-if="plannerState === 'failed'" type="button" @click="readPlanner">重新读取</button>
+            <RouterLink v-if="plannerState === 'unavailable' || plannerState === 'failed'" to="/model-settings">配置模型</RouterLink>
+          </small>
           <button v-if="step > 1" class="btn btn-secondary" type="button" :disabled="planning || creating" @click="previous">上一步</button>
-          <button v-if="step === 2 && !currentPlan" class="btn btn-secondary" type="button" :disabled="!choicesValid" @click="writeManually">自己填写设定</button>
-          <button v-if="step === 3 && !planningError" class="btn btn-secondary" type="button" :disabled="planning" @click="buildSkeleton(true)">{{ manual && !chapters.length ? '用 AI 补全骨架' : '重新生成骨架' }}</button>
+          <button v-if="step === 2 && !currentPlan && plannerState !== 'unavailable'" class="btn btn-secondary" type="button" :disabled="!choicesValid" @click="writeManually">自己填写设定</button>
+          <button v-if="step === 3 && !planningError && plannerState === 'ready'" class="btn btn-secondary" type="button" :disabled="planning" @click="buildSkeleton(true)">{{ manual && !chapters.length ? '用 AI 补全骨架' : '重新生成骨架' }}</button>
           <button
             v-if="step < 4"
             class="btn btn-primary"
             type="button"
-            :disabled="!canGoToStep(step + 1)"
+            :disabled="!canGoToStep(step + 1) || (step === 2 && !currentPlan && (plannerState === 'loading' || plannerState === 'failed'))"
             @click="next"
-          >{{ planning ? '正在生成…' : step === 3 ? '确认故事骨架' : step === 2 && !currentPlan ? '生成设定与总纲' : '继续' }}<AppIcon v-if="step === 1" name="chevron" :size="16" /></button>
+          >{{ planning ? '正在生成…' : step === 3 ? '确认故事骨架' : step === 2 && !currentPlan ? (plannerState === 'unavailable' ? '自己填写设定' : '生成设定与总纲') : '继续' }}<AppIcon v-if="step === 1" name="chevron" :size="16" /></button>
         </footer>
 
         <section v-if="step === 1" class="wizard-examples" aria-labelledby="examples-title">
@@ -1045,7 +1098,8 @@ watch(
 .wizard-chapter-plan select { grid-column: 2; width: min(100%, 300px); padding: 8px; background: var(--paper); color: var(--ink-2); border: 1px solid var(--line-strong); border-radius: 5px; }
 .wizard-plan-status, .wizard-create-options { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; line-height: 1.65; }
 .wizard-plan-status button:first-of-type { margin-left: auto; }
-.wizard-cost { margin-right: auto; color: var(--ink-3); font-size: 13px; line-height: 1.65; }
+.wizard-cost { margin-right: auto; color: var(--ink-3); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.wizard-cost :is(a, button) { color: var(--primary); margin-left: 5px; background: none; border: 0; cursor: pointer; text-decoration: underline; }
 .wizard-actions { align-items: center; flex-wrap: wrap; }
 @media (max-width: 760px) {
   .wizard-actions .wizard-cost { flex-basis: 100%; }

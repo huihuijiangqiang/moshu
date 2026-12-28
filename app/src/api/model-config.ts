@@ -23,6 +23,8 @@ type DirectoryRequest = Pick<UserModelConfigWrite, 'baseUrl' | 'revision' | 'api
 
 export interface UserModelConfig {
   configured: boolean
+  configId?: string
+  platformAvailable?: boolean
   providerName: string
   baseUrl: string
   model: string
@@ -85,7 +87,7 @@ const realApi = {
 
 let mockConfig = emptyConfig()
 const mockApi = {
-  async get() { await delay(80); return { ...mockConfig } },
+  async get() { return { ...mockConfig } },
   async listModels(_value: DirectoryRequest): Promise<ModelDirectory> {
     return { code: 'preview_only', models: [] }
   },

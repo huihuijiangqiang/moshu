@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { nextTick } from 'vue'
 import WizardView from './WizardView.vue'
 import * as wizardApi from '@/api/wizard'
+import { modelConfigApi } from '@/api/model-config'
 import { shelfApi } from '@/api/shelf'
 
 const selectedDraft = {
@@ -35,7 +36,7 @@ async function mountWizard(draft: Record<string, unknown> = selectedDraft) {
   await router.push('/projects/new')
   await router.isReady()
   const wrapper = mount(WizardView, { global: { plugins: [router] } })
-  await nextTick()
+  await flushPromises()
   return wrapper
 }
 
@@ -55,6 +56,49 @@ describe('new project wizard', () => {
   beforeEach(() => storage.clear())
   afterEach(() => vi.restoreAllMocks())
   afterAll(() => vi.unstubAllGlobals())
+
+  it('shows the personal route and binds planning to the selected revision without saving it in the draft', async () => {
+    const empty = await modelConfigApi.get()
+    vi.spyOn(modelConfigApi, 'get').mockResolvedValue({
+      ...empty, configured: true, enabled: true, configId: 'selected-config', revision: 7,
+      model: 'writer-model', platformAvailable: false
+    })
+    const plan = vi.spyOn(wizardApi, 'planWizard').mockResolvedValue(storyPlan())
+    const wrapper = await mountWizard()
+    await flushPromises()
+    expect(wrapper.text()).toContain('个人模型 writer-model')
+    await buttonByText(wrapper, '生成设定与总纲')!.trigger('click')
+    await flushPromises()
+    expect(plan.mock.calls[0]?.[0].personal_model).toEqual({ config_id: 'selected-config', revision: 7 })
+    expect(storage.get('moshu:new-project-draft')).not.toContain('selected-config')
+    wrapper.unmount()
+  })
+
+  it('offers a direct manual path when the installed workspace has no configured service', async () => {
+    const empty = await modelConfigApi.get()
+    vi.spyOn(modelConfigApi, 'get').mockResolvedValue({ ...empty, platformAvailable: false })
+    const plan = vi.spyOn(wizardApi, 'planWizard')
+    const wrapper = await mountWizard()
+    await flushPromises()
+    expect(wrapper.text()).toContain('尚未连接模型')
+    expect(buttonByText(wrapper, '生成设定与总纲')).toBeUndefined()
+    await buttonByText(wrapper, '自己填写设定')!.trigger('click')
+    expect(wrapper.get('#skeleton-title').text()).toContain('自己填写设定')
+    expect(plan).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not send the inspiration to a different service on a stale selection', async () => {
+    const plan = vi.spyOn(wizardApi, 'planWizard')
+      .mockRejectedValueOnce(new Error(JSON.stringify({ detail: { code: 'WIZARD_MODEL_CHANGED' } })))
+    const wrapper = await mountWizard()
+    await flushPromises()
+    await buttonByText(wrapper, '生成设定与总纲')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('模型配置已变化')
+    expect(plan).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
 
   it('returns directly to the shelf with the current idea retained in the draft', async () => {
     const wrapper = await mountWizard({ step: 1 })
@@ -169,7 +213,7 @@ describe('new project wizard', () => {
     await router.isReady()
 
     const wrapper = mount(WizardView, { global: { plugins: [router] } })
-    await nextTick()
+    await flushPromises()
 
     expect(wrapper.get('input[placeholder="例如：民国工业探险"]').element).toHaveProperty('value', '近未来职业寓言')
     expect(wrapper.get('input[value="ensemble"]').element).toHaveProperty('checked', true)

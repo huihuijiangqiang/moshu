@@ -13,6 +13,7 @@ export interface WizardPlan {
 }
 
 export interface WizardPlanInput {
+  personal_model?: { config_id: string; revision: number }
   inspiration: string
   audience: string
   genre: string
