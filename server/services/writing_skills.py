@@ -344,9 +344,27 @@ GENRE_SKILLS = {
         "时代生活、身份礼法与生产条件保持一致；现代知识只能通过角色能获得的材料和验证过程落地，"
         "避免现代术语直接出现在人物语言中。",
     ),
+    "science_fiction": WritingSkill(
+        "genre.science-fiction",
+        "1.0.0",
+        "genre",
+        20,
+        "沿用已建立的技术边界。航程、通信延迟、能源、载重和伤损会限制下一步行动，"
+        "已经耗尽或损坏的设备要有补给或修复过程才能再用。写清操作者能感受到的变化，"
+        "让读者从一次操作及其代价理解技术，不用术语表、仪表读数或临时解锁的能力化解困境。",
+    ),
 }
 
 TASK_SKILLS = {
+    "resume_chapter": WritingSkill(
+        "task.resume-chapter",
+        "1.0.0",
+        "task",
+        30,
+        "接写中断的章节，断点前的内容已经保留。辨清已经完成的行动、尚未完成的动作和剩余章纲。"
+        "只写读者还没有读到的部分，承接最后位置、物件归属、伤势和承诺。"
+        "若章纲已经完成，直接落到本章最后一个具体后果，不再添加新一轮冲突。",
+    ),
     "segment": WritingSkill(
         "task.segment",
         "1.0.0",
@@ -483,6 +501,7 @@ def _genre_keys(genre: str) -> list[str]:
         ("mystery", ("悬疑", "推理", "探案")),
         ("fantasy", ("玄幻", "仙侠", "修真", "奇幻")),
         ("historical", ("古代", "历史", "穿越", "架空")),
+        ("science_fiction", ("科幻", "星际", "太空", "机甲", "赛博朋克", "星舰")),
     )
     for key, markers in rules:
         if any(marker in value for marker in markers):

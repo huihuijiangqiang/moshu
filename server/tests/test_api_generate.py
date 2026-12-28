@@ -294,7 +294,17 @@ async def test_author_instruction_reaches_preview_and_generation_without_promoti
     assert "把旧章纸条当成新要求" not in system_prompt
     for label in ("雨停前的约定", "雨夜失约", "旧码头来信"):
         assert label not in system_prompt
-        assert label in user_prompt
+        if action is None:
+            assert label in user_prompt
+    if action is None:
+        assert "本章五拍戏剧蓝图" in system_prompt
+        assert "从前一章最后一个动作" in user_prompt
+        assert "720至880个汉字" in user_prompt
+    else:
+        assert "局部编辑" in system_prompt
+        assert "本章五拍戏剧蓝图" not in system_prompt + user_prompt
+        assert "近期章节结构去重" not in user_prompt
+        assert "全章篇幅" not in user_prompt
 
     fake = FakeGenerationGateway()
     app.dependency_overrides[get_generation_gateway] = lambda: fake
@@ -1079,6 +1089,11 @@ async def test_failed_draft_can_continue_from_tail_without_replacing_body(
     assert generated.generated_words > continuation_run.generated_words
     assert "最后一段停在这里。" in fake.packages[0].messages[1]["content"]
     assert "绝不要复述" in fake.packages[0].messages[1]["content"]
+    system = fake.packages[0].messages[0]["content"]
+    assert "本章五拍戏剧蓝图" not in system
+    if kind == "chapter":
+        assert "task.resume-chapter" in system
+        assert "craft.dramatic-motion" not in system
 
 
 async def test_generation_blocks_when_preflight_exceeds_hard_budget(

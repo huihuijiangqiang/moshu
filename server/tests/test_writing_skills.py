@@ -128,6 +128,17 @@ def test_inline_author_style_skill_is_selected():
     assert selection.ids[-1] == "scene.general"
 
 
+def test_science_fiction_preserves_runtime_constraints_on_resumption():
+    selection = select_writing_skills(
+        genre="星际机甲", task="resume_chapter", outline=["她从失压的驾驶舱逃生"]
+    )
+    assert selection.ids.count("genre.science-fiction") == 1
+    assert "耗尽或损坏" in selection.prompt()
+    assert "task.resume-chapter" in selection.ids
+    assert "task.chapter" not in selection.ids
+    assert "craft.dramatic-motion" not in selection.ids
+
+
 def test_political_intrigue_is_not_flattened_into_a_generic_investigation():
     selection = select_writing_skills(
         genre="女频 · 穿越种田",

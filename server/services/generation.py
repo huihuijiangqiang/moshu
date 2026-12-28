@@ -247,9 +247,10 @@ class GenerationService:
             chapter.outline or [],
             policy=policy,
         )
+        whole_chapter = task == "chapter" and not continuation_tail
         skills = select_writing_skills(
             genre=project.genre,
-            task=task,
+            task="resume_chapter" if task == "chapter" and continuation_tail else task,
             outline=[*(chapter.outline or []), *context.guidance.get("skillNodes", [])],
             instruction=instruction or selected_text,
         )
@@ -316,32 +317,28 @@ class GenerationService:
                 + "\n不得让本章时间早于上一章已确认的结束时间；无法确定时不要擅自编造日期。"
             )
         chapter_number = await self._chapter_number(project.id, chapter)
-        recent_dramatic_patterns = await self._recent_dramatic_patterns(
-            project,
-            chapter,
-            chapter_number=chapter_number,
+        # Local edits must not turn into a second chapter or resolve an unrelated hook.
+        recent_dramatic_patterns = (
+            await self._recent_dramatic_patterns(project, chapter, chapter_number=chapter_number)
+            if whole_chapter else []
         )
         coverage["recentDramaticPatterns"] = recent_dramatic_patterns
-        active_hook_debts = await self._active_hook_debts(
-            project.id,
-            chapter_number=chapter_number,
+        active_hook_debts = (
+            await self._active_hook_debts(project.id, chapter_number=chapter_number)
+            if whole_chapter else []
         )
         coverage["activeHookDebts"] = active_hook_debts
-        variation_contract = build_chapter_variation_contract(
-            chapter_number,
-            outline=list(chapter.outline or []),
-            recent_patterns=recent_dramatic_patterns,
-        )
-        dramatic_blueprint = build_chapter_dramatic_blueprint(
-            chapter_number,
-            outline=list(chapter.outline or []),
-            recent_patterns=recent_dramatic_patterns,
-        )
-        # Keep the chapter-specific contract in the high-priority system
-        # message as well as the auditable context block.  Putting it only in
-        # the reference context allowed some providers to follow the setting
-        # while dropping the anti-repetition and ending requirements.
-        if not segment_mode:
+        if whole_chapter:
+            variation_contract = build_chapter_variation_contract(
+                chapter_number,
+                outline=list(chapter.outline or []),
+                recent_patterns=recent_dramatic_patterns,
+            )
+            dramatic_blueprint = build_chapter_dramatic_blueprint(
+                chapter_number,
+                outline=list(chapter.outline or []),
+                recent_patterns=recent_dramatic_patterns,
+            )
             system_parts.append(
                 "本次生成的章节结构硬约束（优先级高于一般写作习惯）：\n" + variation_contract
             )
@@ -349,10 +346,15 @@ class GenerationService:
                 "本次生成必须先在内部完成以下五拍蓝图，再将其自然写成正文；不得输出蓝图标签：\n"
                 + dramatic_blueprint
             )
-        else:
+        elif segment_mode:
             system_parts.append(
                 "本次是长篇正文的单一分段生成。只完成当前分段契约，不能完整覆盖本章章纲，"
                 "不能预演后续节点，不能重复已写正文；当前分段结束时只留下一个由人物行动造成的局面变化。"
+            )
+        elif task != "chapter":
+            system_parts.append(
+                "这是局部编辑。章纲、场景和题材规则仅供核对，不能据此扩写整章或另起剧情。"
+                "润色及改写时只改写法，不新增转折、冲突或章尾悬念。"
             )
         if active_hook_debts:
             system_parts.append(
@@ -365,9 +367,6 @@ class GenerationService:
                 + "\nurgency=due 或 overdue 的项目必须进入本章因果链；若本章不能完整兑现，至少让相关人物"
                 "采取动作并留下可观察进展。不要只复述问题，也不要未经作者确认把悬念标成已解决。"
             )
-        if not segment_mode:
-            context_text += "\n\n# 本章差异化戏剧契约\n" + variation_contract
-            context_text += "\n\n# 本章五拍戏剧蓝图\n" + dramatic_blueprint
         if recent_dramatic_patterns:
             context_text += (
                 "\n\n# 近期章节结构去重\n"
@@ -404,6 +403,19 @@ class GenerationService:
             current_instruction = (
                 f"为当前作品的本章生成约{target_words}字正文。"
                 "完整覆盖章纲，正文从场景本身开始。"
+                "仅把已成文的经历当成往事，尚未发生的章纲节点要在本章实际写出。"
+                "核对每个人亲见、听说和仍不知道的事。人物的称谓、语气和句长随关系而异，"
+                "避免让所有人用相同的敬语或轮流解释读者已经知道的事。"
+            )
+            if previous and context.layer4_adjacent.content:
+                current_instruction += (
+                    "从前一章最后一个动作造成的局面接起，先处理尚未落定的动作或交代转场，"
+                    "保留人物所在位置、损伤、资源消耗和物品归属。不要回到事发前再演一遍。"
+                )
+            current_instruction += (
+                f"全章篇幅控制在{round(target_words * 0.9)}至{round(target_words * 1.1)}个汉字，"
+                "给最后一个节点预留篇幅。每个情节只展开一次，完成本章最后节点即停，"
+                "不写下一章，不输出字数统计。"
             )
         else:
             operation = action or "续写"
