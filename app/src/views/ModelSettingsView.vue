@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { modelConfigApi, type ModelCapabilities, type UserModelConfig } from '@/api/model-config'
 import { useShellStore } from '@/stores/shell'
 
@@ -10,6 +10,10 @@ const busy = ref(false)
 const message = ref('')
 const error = ref('')
 const deleteArmed = ref(false)
+const models = ref<string[]>([])
+const fetching = ref(false)
+const testing = ref(false)
+const directoryNotice = ref('')
 const form = reactive({
   providerName: '',
   baseUrl: '',
@@ -22,7 +26,26 @@ const form = reactive({
 })
 
 const configured = computed(() => config.value?.configured === true)
-const addressChanged = computed(() => configured.value && form.baseUrl.trim().replace(/\/+$/, '') !== config.value?.baseUrl)
+const address = computed(() => form.baseUrl.trim().replace(/\/+$/, ''))
+const addressChanged = computed(() => configured.value && address.value !== config.value?.baseUrl)
+const protocol = computed({
+  get: () => address.value.endsWith('/responses') ? 'responses' : 'chat',
+  set: (value: string) => {
+    if (!address.value) return
+    const root = address.value.replace(/\/(?:chat\/completions|responses)$/, '')
+    form.baseUrl = value === 'responses' ? root + '/responses' : root
+  }
+})
+const keyRequired = computed(() => !configured.value || addressChanged.value)
+const canList = computed(() => !!address.value && (
+  form.apiKey.trim() ? form.apiKey.trim().length >= 8 : !keyRequired.value
+))
+const available = computed(() => form.contextWindowTokens - form.maxOutputTokens - form.contextSafetyMarginTokens)
+watch(address, () => { form.apiKey = '' }, { flush: 'sync' })
+watch([address, () => form.apiKey], () => {
+  models.value = []
+  directoryNotice.value = ''
+}, { flush: 'sync' })
 const dirty = computed(() => {
   const active = config.value
   return !!active?.configured && (
@@ -43,12 +66,10 @@ const testLabel = computed(() => {
   return config.value?.lastTestStatus === 'ok' ? '连接正常' : '连接失败'
 })
 const capabilityLabels: Record<string, string> = {
-  modelsEndpoint: '模型列表',
-  chatCompletions: '对话接口',
-  systemMessage: 'System 消息',
+  chatCompletions: 'Chat Completions',
+  responses: 'Responses',
   streaming: '流式输出',
-  jsonMode: 'JSON 输出',
-  toolCalling: '工具调用'
+  usage: '用量回传'
 }
 const capabilityState = (value: string | undefined) => {
   if (value === 'supported') return '支持'
@@ -89,6 +110,52 @@ function readableError(value: unknown, fallback: string) {
   return fallback
 }
 
+function serviceError(code: string | null, fallback: string) {
+  const messages: Record<string, string> = {
+    authentication_failed: '服务拒绝了密钥，请核对密钥及访问权限。',
+    endpoint_not_found: '接口不可用，请检查地址和协议。',
+    chat_endpoint_not_found: '对话接口不可用，请检查地址和协议。',
+    rate_limited: '服务请求过多或额度不足，请检查上游账户后再试。',
+    redirect_blocked: '已阻止重定向，请填写服务的最终地址。',
+    endpoint_not_allowed: '请使用可公开访问的 HTTPS 地址。',
+    connection_failed: '连接超时或服务不可达，请稍后再试。',
+    credential_unavailable: '已保存的密钥不可用，请重新输入并保存。',
+    not_streaming: '服务未返回流式响应，请选择支持流式输出的接口。',
+    rejected: '模型拒绝了请求，请确认所选服务支持该模型。',
+    interrupted: '流式回复中途断开，请检查网关是否支持持续连接。',
+    denied: '请检查密钥权限和剩余额度。',
+    length: '短回复已达输出上限，暂时无法确认连通性。',
+    invalid_catalog: '服务返回的列表格式不兼容。',
+    empty_catalog: '没有返回可用的模型。',
+    catalog_too_large: '模型列表过大。',
+    preview_only: '预览环境无法连接外部模型，请勿输入真实密钥。'
+  }
+  return code && Object.hasOwn(messages, code) ? messages[code]! : fallback
+}
+
+async function listModels() {
+  if (!config.value || busy.value || !canList.value) return
+  busy.value = fetching.value = true
+  models.value = []
+  directoryNotice.value = message.value = error.value = ''
+  try {
+    const result = await modelConfigApi.listModels({
+      baseUrl: address.value,
+      revision: config.value.revision,
+      ...(form.apiKey.trim() ? { apiKey: form.apiKey.trim() } : {})
+    })
+    if (result.code === 'ok' && result.models.length) {
+      models.value = result.models
+    } else {
+      directoryNotice.value = serviceError(result.code, '服务未提供模型列表。') + '也可手动填写模型名。'
+    }
+  } catch (reason) {
+    directoryNotice.value = readableError(reason, '读取模型列表失败，可手动填写模型名。')
+  } finally {
+    busy.value = fetching.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -103,6 +170,10 @@ async function load() {
 
 async function save() {
   if (!config.value || busy.value) return
+  if (available.value < 1024) {
+    error.value = '请为输入保留至少 1,024 个 token。'
+    return
+  }
   if (addressChanged.value && !form.apiKey.trim()) {
     error.value = '服务地址已变更，请为新地址重新填写 API Key。'
     return
@@ -132,18 +203,17 @@ async function save() {
 
 async function testConnection() {
   if (!config.value?.configured || busy.value || dirty.value) return
-  busy.value = true
+  busy.value = testing.value = true
   message.value = ''
   error.value = ''
   try {
     apply(await modelConfigApi.test(config.value.revision))
-    message.value = config.value.lastTestStatus === 'ok'
-      ? '连接测试通过，已记录模型能力'
-      : '连接测试未通过，请查看错误提示和能力状态'
+    if (config.value.lastTestStatus === 'ok') message.value = '已收到完整的流式回复。'
+    else error.value = serviceError(config.value.lastErrorCode, '连接测试未通过，请核对模型名和服务地址。')
   } catch (reason) {
     error.value = readableError(reason, '连接测试失败，请检查服务是否可访问。')
   } finally {
-    busy.value = false
+    busy.value = testing.value = false
   }
 }
 
@@ -185,7 +255,7 @@ onMounted(() => {
         <div>
           <span class="model-kicker">GENERATION ROUTE</span>
           <h1>我的模型服务</h1>
-          <p>用于一键成章和行内写作。后台抽取与一致性检查仍由平台承担。</p>
+          <p>自定义服务用于正文生成与润色。开书规划、设定抽取和一致性检查使用平台配置。</p>
         </div>
         <label class="model-switch">
           <input v-model="form.enabled" type="checkbox" :disabled="!configured || busy">
@@ -209,9 +279,38 @@ onMounted(() => {
             <input v-model="form.baseUrl" required maxlength="1000" inputmode="url" placeholder="https://api.example.com/v1">
           </label>
           <label>
-            <span>模型名</span>
-            <input v-model="form.model" required maxlength="200" placeholder="服务端实际支持的模型 ID">
+            <span>接口协议</span>
+            <select v-model="protocol" :disabled="!address" name="protocol">
+              <option value="chat">Chat Completions</option>
+              <option value="responses">Responses</option>
+            </select>
           </label>
+          <label>
+            <span>API Key</span>
+            <input
+              v-model="form.apiKey"
+              :required="keyRequired"
+              type="password"
+              minlength="8"
+              maxlength="512"
+              autocomplete="new-password"
+              :placeholder="addressChanged ? '请为新地址重新输入 API Key' : configured ? '留空保留原密钥' : '输入 API Key'"
+            >
+          </label>
+          <div class="model-picker">
+            <label for="text-model"><span>模型名</span></label>
+            <div class="model-fields">
+              <input id="text-model" v-model="form.model" required maxlength="200" placeholder="输入模型 ID 或从列表选择">
+              <button class="wk-btn" type="button" :disabled="!canList || busy" data-catalog @click="listModels">
+                {{ fetching ? '读取中…' : '获取模型列表' }}
+              </button>
+              <select v-if="models.length" v-model="form.model" name="catalog" aria-label="从服务商列表选取模型">
+                <option disabled :value="models.includes(form.model) ? '' : form.model">从 {{ models.length }} 个模型中选择</option>
+                <option v-for="model in models" :key="model" :value="model">{{ model }}</option>
+              </select>
+              <p v-if="directoryNotice" role="status">{{ directoryNotice }}</p>
+            </div>
+          </div>
           <div class="section-title model-capacity-title"><h2>模型容量</h2><span>按服务商公开参数填写</span></div>
           <label>
             <span>上下文窗口</span>
@@ -225,30 +324,23 @@ onMounted(() => {
             <span>安全余量</span>
             <input v-model.number="form.contextSafetyMarginTokens" required type="number" min="256" max="262144">
           </label>
-          <label>
-            <span>API Key</span>
-            <input
-              v-model="form.apiKey"
-              :required="!configured || addressChanged"
-              type="password"
-              minlength="8"
-              maxlength="512"
-              autocomplete="new-password"
-              :placeholder="addressChanged ? '请为新地址重新输入 API Key' : configured ? '留空保留原密钥' : '输入 API Key'"
-            >
-          </label>
 
+
+          <p class="form-message" :data-error="available < 1024 || undefined" role="status">
+            {{ available < 1024 ? '上下文不足，请缩小最大输出或安全余量，至少保留 1,024 个输入 token。' : '可用于输入约 ' + available.toLocaleString() + ' 个 token。' }}
+          </p>
           <p v-if="dirty" class="form-message" role="status">
             {{ addressChanged ? '地址已变更，请重新填写密钥。原密钥不会发给新地址。' : '更改尚未生效，保存后可测试新配置。' }}
           </p>
           <div class="model-actions">
-            <button class="wk-btn" data-primary="true" type="submit" :disabled="busy">
-              {{ busy ? '处理中…' : configured ? '保存更改' : '保存服务' }}
+            <button class="wk-btn" data-primary="true" type="submit" :disabled="busy || available < 1024">
+              {{ busy && !testing && !fetching ? '处理中…' : configured ? '保存更改' : '保存服务' }}
             </button>
-            <button class="wk-btn" type="button" :disabled="!configured || busy || dirty" @click="testConnection">测试连接</button>
+            <button class="wk-btn" type="button" :disabled="!configured || busy || dirty" @click="testConnection">{{ testing ? '测试中…' : '测试连接' }}</button>
           </div>
+          <p class="form-message">测试只发送一句问候，不包含书稿。服务商可能按用量收费。</p>
           <p v-if="message" class="form-message" data-success>{{ message }}</p>
-          <p v-if="error" class="form-message" data-error>{{ error }}</p>
+          <p v-if="error" class="form-message" data-error role="alert">{{ error }}</p>
         </form>
 
         <aside class="model-audit">
@@ -260,6 +352,9 @@ onMounted(() => {
             <div><dt>上下文窗口</dt><dd class="mono">{{ config.contextWindowTokens.toLocaleString() }}</dd></div>
             <div><dt>配置版本</dt><dd class="mono">{{ config.revision || '—' }}</dd></div>
           </dl>
+          <p v-if="config.lastTestStatus === 'failed' && !error" class="security-note">
+            {{ serviceError(config.lastErrorCode, '上次测试未通过，请核对配置。') }}
+          </p>
           <div v-if="configured" class="capability-list">
             <div class="section-title"><h2>能力探测</h2><span>最近一次测试</span></div>
             <dl>
@@ -308,10 +403,15 @@ onMounted(() => {
 .section-title { min-height: 34px; display: flex; align-items: baseline; justify-content: space-between; gap: 16px; border-bottom: 2px solid var(--ink); }
 .section-title h2 { margin: 0; font-size: 15px; }
 .section-title span { color: var(--ink-4); font-size: var(--fs-xs); }
-.model-form label { display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: center; gap: 16px; }
+.model-form label, .model-picker { display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: center; gap: 16px; }
 .model-form label > span { color: var(--ink-2); font-size: var(--fs-sm); }
-.model-form input { box-sizing: border-box; width: 100%; min-width: 0; height: 36px; padding: 0 10px; color: var(--ink); background: var(--panel); border: var(--hair) solid var(--line-strong); border-radius: 2px; }
-.model-form input:focus { outline: 2px solid var(--primary-line); outline-offset: 1px; border-color: var(--primary); }
+.model-picker { min-width: 0; align-items: start; }
+.model-picker > label { display: block; padding-top: 8px; }
+.model-fields { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.model-fields :is(select, p) { grid-column: 1 / -1; }
+.model-fields p { color: var(--ink-3); margin: 0; font-size: var(--fs-xs); }
+.model-form input, .model-form select { box-sizing: border-box; width: 100%; min-width: 0; height: 36px; padding: 0 10px; color: var(--ink); background: var(--panel); border: var(--hair) solid var(--line-strong); border-radius: 2px; }
+.model-form :is(input, select):focus { outline: 2px solid var(--primary-line); outline-offset: 1px; border-color: var(--primary); }
 .model-actions { display: flex; flex-wrap: wrap; gap: var(--u2); padding-top: var(--u2); }
 .form-message { margin: -6px 0 0; font-size: var(--fs-sm); line-height: 1.6; }
 .form-message[data-success] { color: var(--primary); }
@@ -345,7 +445,8 @@ button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
   .route-strip { grid-template-columns: auto minmax(20px, 1fr); padding-top: 10px; padding-bottom: 10px; }
   .route-strip strong { grid-column: 1 / -1; text-align: left; }
   .section-title span { min-width: 0; text-align: right; overflow-wrap: anywhere; }
-  .model-form label { grid-template-columns: 1fr; gap: 6px; }
+  .model-form label, .model-picker { grid-template-columns: 1fr; gap: 6px; }
+  .model-picker > label { padding-top: 0; }
   .model-header h1 { font-size: 28px; }
 }
 </style>

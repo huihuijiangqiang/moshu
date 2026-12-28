@@ -6,11 +6,20 @@ export type ModelCapabilityStatus = 'supported' | 'unsupported' | 'unknown'
 export interface ModelCapabilities {
   modelsEndpoint?: ModelCapabilityStatus
   chatCompletions?: ModelCapabilityStatus
+  responses?: ModelCapabilityStatus
+  usage?: ModelCapabilityStatus
   systemMessage?: ModelCapabilityStatus
   streaming?: ModelCapabilityStatus
   jsonMode?: ModelCapabilityStatus
   toolCalling?: ModelCapabilityStatus
 }
+
+export interface ModelDirectory {
+  code: string
+  models: string[]
+}
+
+type DirectoryRequest = Pick<UserModelConfigWrite, 'baseUrl' | 'revision' | 'apiKey'>
 
 export interface UserModelConfig {
   configured: boolean
@@ -60,6 +69,9 @@ const emptyConfig = (): UserModelConfig => ({
 
 const realApi = {
   get: () => request<UserModelConfig>('/account/model-config'),
+  listModels: (value: DirectoryRequest) => request<ModelDirectory>('/account/model-config/models', {
+    method: 'POST', body: JSON.stringify(value)
+  }),
   save: (value: UserModelConfigWrite) => request<UserModelConfig>('/account/model-config', {
     method: 'PUT', body: JSON.stringify(value)
   }),
@@ -74,6 +86,9 @@ const realApi = {
 let mockConfig = emptyConfig()
 const mockApi = {
   async get() { await delay(80); return { ...mockConfig } },
+  async listModels(_value: DirectoryRequest): Promise<ModelDirectory> {
+    return { code: 'preview_only', models: [] }
+  },
   async save(value: UserModelConfigWrite) {
     await delay(100)
     mockConfig = {
