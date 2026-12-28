@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import select
 
@@ -66,3 +68,78 @@ async def test_lightweight_quote_and_charge_match_the_actual_task(
         assert log.credits == new["billing"]["estimatedReservedCredits"] and log.detail["quoted"]
     finally:
         app.dependency_overrides.pop(get_generation_gateway, None)
+
+
+@pytest.mark.parametrize("kind", ["normal", "growth", "config", "revised", "validation"])
+async def test_segment_quote_is_fenced_in_queue_and_worker(
+    kind, async_db_session, app_client, auth_headers, seed_project, monkeypatch,
+):
+    from db.models_long_generation import GenerationSegment
+    from services.long_generation_runner import LongSegmentOptions, execute_long_segment
+
+    await seed_project()
+    db = async_db_session
+    headers = auth_headers("user_a")
+    plan = await app_client.post("/generate/long-plan", headers=headers, json={
+        "chapterId": "ch_a", "targetWords": 800, "segmentWords": 800,
+    })
+    identifier = plan.json()["segments"][0]["id"]
+    path = f"/generate/long-segments/{identifier}"
+    row = await db.get(GenerationSegment, identifier)
+    if kind == "validation":
+        row.status = "failed"
+        row.content_text = "门开了。" * 210
+    await db.commit()
+    calls, starts = [], []
+
+    def enqueue(_name, *, args, retry):
+        calls.append(args)
+        return SimpleNamespace(id="one")
+
+    async def stream(_gateway, package):
+        starts.append(package.prompt_tokens)
+        yield StreamEvent("chunk", text="远处传来汽笛声。" * 100)
+        yield StreamEvent("usage", usage={"prompt_tokens": 500000, "completion_tokens": 5000})
+
+    monkeypatch.setattr("api.generate.celery_app.send_task", enqueue)
+    monkeypatch.setattr("services.long_generation_runner.retryable_stream", stream)
+    params = {"instruction": "为出海作准备。"}
+    result = await app_client.post(path + "/estimate", headers=headers, json=params)
+    assert result.status_code == 200
+    quote = result.json()
+    assert not starts and not calls and await db.scalar(select(UsageLog)) is None
+    assert "为出海" not in result.text
+    assert quote["validateOnly"] == (kind == "validation")
+    params.update(expectedBilling=quote["billing"], expectedProvider=quote["provider"], expectedRevision=quote["revision"])
+    if kind == "config":
+        db.add(SystemSetting(key="credit_rates", value={"cached_percent": 91}))
+        await db.commit()
+    elif kind == "revised":
+        row.revision += 1
+        await db.commit()
+    queued = await app_client.post(path + "/generate", json=params, headers=headers)
+    if kind in {"config", "revised"}:
+        assert queued.status_code == 409 and not calls
+        assert not starts and await db.scalar(select(UsageLog)) is None
+        return
+    assert queued.status_code == 200
+    (_, user_id, revision, owner), = calls
+    if kind == "growth":
+        from db.models_core import Chapter
+        chapter = await db.get(Chapter, "ch_a")
+        chapter.outline = ["新补充的场景。" * 1300]
+        await db.commit()
+    completed = await execute_long_segment(
+        db, segment_id=identifier, user_id=user_id, lease_revision=revision, lease_owner=owner,
+        options=LongSegmentOptions(instruction=params["instruction"]),
+    )
+    if kind == "growth":
+        assert completed["errorCode"] == "generation_quote_changed"
+    if kind == "validation":
+        assert quote["billing"]["estimatedReservedCredits"] == 0 and completed["resumedWithoutGeneration"]
+    if kind in {"growth", "validation"}:
+        assert not starts and await db.scalar(select(UsageLog)) is None
+        return
+    assert starts == [quote["promptTokens"]]
+    log, = (await db.scalars(select(UsageLog))).all()
+    assert log.detail["quoted"] and log.credits == quote["billing"]["estimatedReservedCredits"]

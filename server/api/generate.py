@@ -71,7 +71,12 @@ from services.long_generation_executor import (
     reset_failed_segment,
     validate_claimed_segment,
 )
-from services.long_generation_runner import LONG_SEGMENT_LEASE_SECONDS
+from services.long_generation_runner import (
+    LONG_SEGMENT_LEASE_SECONDS,
+    LongSegmentOptions,
+    prepare_segment_prompt,
+    segment_goal,
+)
 from services.model_catalog import CODING_PLAN_MODELS
 from services.model_configs import ModelBinding, active_user_generation_route, current_model_binding
 from services.prose_length import ParagraphStop, chapter_length_report
@@ -239,6 +244,8 @@ class LongSegmentGenerateRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     model: Literal["basic", "advanced"] = "basic"
+    expected_billing: PlatformQuote | None = Field(None, alias="expectedBilling")
+    expected_revision: int | None = Field(None, alias="expectedRevision", ge=0)
     expected_rate_id: str | None = Field(None, alias="expectedRateId", pattern="^[0-9a-f]{64}$")
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
     expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
@@ -961,6 +968,64 @@ async def get_long_chapter_plan(
     }
 
 
+async def _segment_pricing(
+    db: AsyncSession, user: User, payload: LongSegmentGenerateRequest,
+) -> tuple[ModelBinding, str | None]:
+    binding = await current_model_binding(db, user_id=user.id, provider_model=payload.provider_model)
+    _check_expected_provider(payload.expected_provider, binding)
+    if binding.source == "user" and payload.provider_model:
+        raise HTTPException(status_code=422, detail={
+            "code": "CUSTOM_MODEL_ROUTE_LOCKED", "message": "已启用个人模型，请先确认本次使用的模型。",
+        })
+    if payload.provider_model and payload.provider_model not in {str(item["id"]) for item in CODING_PLAN_MODELS}:
+        raise HTTPException(status_code=422, detail={"code": "MODEL_NOT_ALLOWED", "message": "模型不在已验证的模型目录中。"})
+    rate_id = None
+    if binding.source == "platform":
+        price_class = generation_price_class(platform_generation_tier(payload.model))
+        rate_id = generation_rate_id(await get_credit_rates(db), price_class)
+    if (payload.expected_rate_id is not None and payload.expected_rate_id != rate_id) or (
+        payload.expected_billing and payload.expected_billing.rate_id != rate_id
+    ):
+        raise HTTPException(status_code=409, detail={
+            "code": "GENERATION_QUOTE_CHANGED",
+            "message": "费率已变化，已暂停连写。本段尚未排队，请核对费用后继续。",
+        })
+    return binding, rate_id
+
+
+@router.post("/long-segments/{segment_id}/estimate")
+async def estimate_segment(
+    segment_id: str, request: LongSegmentGenerateRequest, user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Read-only price for one checkpoint. No claim, hold or dispatch occurs here."""
+    segment = await _load_segment_scope(segment_id, user, db)
+    if segment.status not in {"pending", "failed"}:
+        raise HTTPException(409, detail={"code": "SEGMENT_STATE_INVALID"})
+    chapter, project = await _load_scope(segment.chapter_id, user, db, ProjectPermission.GENERATE)
+    binding, rate_id = await _segment_pricing(db, user, request)
+    _, remaining, validate_only = segment_goal(segment)
+    common = {"segmentId": segment.id, "revision": segment.revision, "validateOnly": validate_only}
+    if validate_only:
+        return {
+            **common, "chapterId": chapter.id, "provider": binding.model_dump(by_alias=True),
+            "modelId": binding.model_id, "promptTokens": 0, "reservedOutput": 0, "targetWords": 0,
+            "billing": PlatformQuote(rate_id=rate_id, estimated_reserved_credits=0).model_dump(by_alias=True)
+            if rate_id else {"mode": "user_key", "estimatedReservedCredits": 0},
+        }
+    personal = await active_user_generation_route(db, user_id=user.id)
+    _check_expected_provider(binding, ModelBinding.for_route(personal, request.provider_model))
+    package = await prepare_segment_prompt(
+        db, segment=segment, chapter=chapter, project=project,
+        options=LongSegmentOptions(**request.model_dump(exclude={
+            "expected_billing", "expected_provider", "expected_rate_id", "expected_revision",
+        })),
+        user_route=personal, remaining_target_words=remaining,
+    )
+    _check_expected_provider(binding, await current_model_binding(db, user_id=user.id, provider_model=request.provider_model))
+    return {**common, **await _cost_preview(db, package)}
+
+
 @router.post("/long-segments/{segment_id}/generate")
 async def queue_long_generation_segment(
     segment_id: str,
@@ -990,23 +1055,13 @@ async def queue_long_generation_segment(
             detail={"code": "SEGMENT_STATE_INVALID", "message": f"该段当前状态为 {segment.status}"},
         )
     payload = request or LongSegmentGenerateRequest()
-    binding = await current_model_binding(db, user_id=user.id, provider_model=payload.provider_model)
-    _check_expected_provider(payload.expected_provider, binding)
-    if binding.source == "user" and payload.provider_model:
-        raise HTTPException(status_code=422, detail={
-            "code": "CUSTOM_MODEL_ROUTE_LOCKED", "message": "已启用个人模型，请先确认本次使用的模型。",
-        })
-    if payload.provider_model and payload.provider_model not in {str(item["id"]) for item in CODING_PLAN_MODELS}:
-        raise HTTPException(status_code=422, detail={"code": "MODEL_NOT_ALLOWED", "message": "模型不在已验证的模型目录中。"})
-    rate_id = None
-    if binding.source == "platform":
-        price_class = generation_price_class(platform_generation_tier(payload.model))
-        rate_id = generation_rate_id(await get_credit_rates(db), price_class)
-    if payload.expected_rate_id is not None and payload.expected_rate_id != rate_id:
-        raise HTTPException(status_code=409, detail={
-            "code": "GENERATION_QUOTE_CHANGED",
-            "message": "费率已变化，已暂停连写。本段尚未排队，请核对费用后继续。",
-        })
+    binding, rate_id = await _segment_pricing(db, user, payload)
+    if payload.expected_revision is not None:
+        await db.refresh(segment, with_for_update=True)
+        if segment.revision != payload.expected_revision or segment.status not in {"pending", "failed"}:
+            raise HTTPException(status_code=409, detail={
+                "code": "SEGMENT_CHECKPOINT_CONFLICT", "message": "分段进度已变化，请刷新后核对。",
+            })
     owner = f"long:{user.id}:{uuid.uuid4().hex[:16]}"
     try:
         claim = await claim_segment(
@@ -1019,6 +1074,7 @@ async def queue_long_generation_segment(
         manifest["generationRequest"] = {
             "expectedProvider": binding.model_dump(by_alias=True),
             **({"expectedRateId": rate_id} if rate_id else {}),
+            **({"expectedBilling": payload.expected_billing.model_dump(by_alias=True)} if payload.expected_billing else {}),
             "model": payload.model,
             "providerModel": payload.provider_model,
             "useStyleProfile": payload.use_style_profile,
