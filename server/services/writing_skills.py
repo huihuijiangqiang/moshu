@@ -537,22 +537,56 @@ def _genre_keys(genre: str) -> list[str]:
     return matches
 
 
+# An action beats a setting. For instance a pursuit outside a court is not
+# automatically political, and "受天气条件限制" does not imply a negotiation.
+_SCENE_SIGNALS = {
+    "political": (
+        r"权谋|派系|朝争|夺权|政变|罢免|拉拢|离间|结盟|倒戈|争权|弹劾",
+        r"朝堂|京中|官府|县衙|保护伞|官场|控制权",
+    ),
+    "combat": (
+        r"战斗|对战|开战|近战|作战|机战|交火|打斗|追杀|刺杀|交锋|近搏|搏杀|肉搏|厮杀|"
+        r"格斗|开火|开炮|开枪|中枪|迎击|反击|伏击|突围|击落|还击|(?:争夺|攻防|阻击|巷|遭遇|信息)战|"
+        r"刀(?:刃|尖|锋)?[^。！？\n]{0,4}(?:刺入|扎进|递进|劈向|砍向|捅进|抵住)",
+        r"机甲|驾驶舱|武器|枪手|子弹|枪线|弹孔|火力|瞄准|掩体|近身|敌军|追兵",
+    ),
+    "investigation": (
+        r"调查|查案|追查|排查|搜证|取证|验尸|审讯|推理|盘问|追凶|核实|辨认",
+        r"线索|真相|嫌疑|证人|证物|凶器",
+    ),
+    "negotiation": (
+        r"谈判|议价|讨价|还价|竞价|开价|报价|谈条件|(?:提出|交换|开出|附加|商量)(?:了)?(?:一个|几个)?条件|"
+        r"(?:达成|商谈|拒绝|取消|终止)合作|(?:谈|协商)(?:停火|交易|赔偿|合同)",
+        r"筹码|让步|合约|买方|卖方|底价",
+    ),
+    "business": (
+        r"经营|种田|收购|开张|进货|卖货|播种|收割|开店|做生意|做买卖",
+        r"生意|买卖|作坊|铺子|收成|商铺|农田|成本",
+    ),
+    "relationship": (
+        r"误会|成亲|告白|决裂|表白|求婚|分手|和好|和解|道歉|原谅|断绝关系|重归于好",
+        r"感情|心意|亲情|友情|爱意|恋人|婚约",
+    ),
+}
+_NEGATED_SCENE = re.compile(r"(?:避免|不要|不必|并非|停止|取消|放弃|没有|拒绝|禁止|不再|别)(?:写|发生|描写|进行|一场){0,2}$")
+
+
 def _scene_key(text: str) -> str:
-    rules = (
-        (
-            "political",
-            ("权谋", "派系", "朝堂", "京中", "官府", "县衙", "保护伞", "官场", "夺权"),
-        ),
-        ("combat", ("战斗", "对战", "开战", "近战", "作战", "机战", "交火", "打斗", "追杀", "刺杀", "交锋")),
-        ("investigation", ("调查", "查案", "线索", "真相", "追查")),
-        ("negotiation", ("谈判", "议价", "条件", "合作", "讨价")),
-        ("business", ("经营", "生意", "买卖", "作坊", "铺子", "种田", "收成")),
-        ("relationship", ("感情", "心意", "误会", "成亲", "关系", "告白")),
-    )
-    for key, markers in rules:
-        if any(marker in text for marker in markers):
-            return key
-    return "general"
+    """Rank distinct actions across the entire outline; ties keep stable order."""
+    selected, best = "general", 0
+    for key, (actions, context) in _SCENE_SIGNALS.items():
+        hits = {
+            match.group()
+            for match in re.finditer(actions, text)
+            if not _NEGATED_SCENE.search(text[max(0, match.start() - 12):match.start()])
+            and not text.startswith(("结束后", "之后", "过后", "遗址"), match.end())
+        }
+        if not hits:
+            continue
+        score = 3 * len(hits) + min(2, len(set(re.findall(context, text))))
+        if score > best:
+            selected, best = key, score
+    return selected
 
 
 def select_writing_skills(

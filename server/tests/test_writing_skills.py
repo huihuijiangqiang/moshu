@@ -174,3 +174,33 @@ def test_dramatic_blueprint_requires_distinct_beats_and_concrete_hook():
     assert "4. 选择与代价" in blueprint
     assert "已注入的本章章纲" in blueprint
     assert "不得输出‘开场压力、策略失效、钩子’等工程标签" in blueprint
+
+
+def test_scene_selection_uses_actions_instead_of_incidental_words():
+    examples = [
+        ("驾驶舱条件限制了视野，她只好扶着舷梯下船。", "general"),
+        ("官府隔壁的铺子关门了，他来问租房条件。", "general"),
+        ("合作社的田地受气象条件限制，她先行播种。", "business"),
+        ("双方以交出手稿为由，开出一个条件。", "negotiation"),
+        ("她在县衙门口迎击追兵，和对方贴身近搏。", "combat"),
+        ("两具铠甲锁在一起，刺客把刀尖递进盔甲的缝隙。", "combat"),
+        ("战斗结束后她回营道歉，终于与姐姐和好。", "relationship"),
+        ("侍卫避开县衙，逐户追查失踪的首饰。", "investigation"),
+    ]
+    for node, kind in examples:
+        selected = select_writing_skills(genre="长篇", task="chapter", outline=[node])
+        assert selected.scene == kind, node
+
+
+def test_scene_matches_multiple_distinct_actions_and_ignores_negated_requests():
+    selected = select_writing_skills(
+        genre="星际",
+        task="chapter",
+        outline=["两方派系的旧事被重提。", "战机交火后，飞行员跳进水里突围。"],
+        instruction="不要写谈判。注意水下环境条件。",
+    )
+    assert selected.scene == "combat"
+    assert select_writing_skills(
+        genre="武侠", task="chapter", outline=["两人在山下重逢。"],
+        instruction="避免打斗，不要写一场战斗。",
+    ).scene == "general"
