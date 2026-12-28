@@ -156,6 +156,7 @@ describe('AiDraft', () => {
 
     expect(canonicalBody(editor).html).toBe('<p>原有正文。</p>')
     expect(canonicalBody(editor).characters).toBe(5)
+    expect(canonicalBody(editor).words).toBe(4)
 
     editor.commands.acceptDraftById('draft-1')
     expect(canonicalBody(editor).html).toContain('候选内容')

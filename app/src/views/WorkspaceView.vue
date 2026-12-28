@@ -14,6 +14,7 @@ import TextReplacementDrawer from '@/components/editor/TextReplacementDrawer.vue
 import CodexSuggestList from '@/components/editor/CodexSuggestList.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { canonicalBody, useNovelEditor } from '@/editor/use-novel-editor'
+import { countProseWords } from '@/editor/prose-length'
 import { findParagraphTextSelection } from '@/editor/paragraph-selection'
 import { useAutosave } from '@/composables/use-autosave'
 import { useManuscriptPosition } from '@/composables/useManuscriptPosition'
@@ -49,6 +50,7 @@ function requiresPagedReader(content: string): boolean {
 const READER_PAGE_SIZE = 80
 const initialContent = store.active?.content ?? ''
 const html = ref(initialContent)
+const proseWords = ref(0)
 const largeChapter = ref(requiresPagedReader(initialContent))
 const readerParagraphs = shallowRef<{ id: string; text: string }[]>([])
 const readerPage = ref(1)
@@ -111,10 +113,11 @@ async function retryBody() {
   }
 }
 
-const editor = useNovelEditor(largeChapter.value ? '' : html.value, (next, chars) => {
+const editor = useNovelEditor(largeChapter.value ? '' : html.value, (next, chars, words) => {
   const editorChapterId = loadedChapter.value
   if (!bodyReady.value || largeChapter.value || !editorChapterId) return
   html.value = next
+  proseWords.value = words
   store.setWords(editorChapterId, chars)
   store.setContent(editorChapterId, next)
 })
@@ -621,6 +624,9 @@ function replaceEditorContent(content: string, rev?: number) {
   if (!id || !currentEditor || currentEditor.isDestroyed) return
   if (requiresPagedReader(content)) {
     const body = new DOMParser().parseFromString(content, 'text/html').body
+    proseWords.value = countProseWords(body.children.length
+      ? Array.from(body.children, element => element.textContent).join('\n')
+      : body.textContent ?? '')
     readerParagraphs.value = Array.from(body.children).flatMap((node) => {
       const text = node.textContent?.trim() ?? ''
       if (!text) return []
@@ -644,6 +650,7 @@ function replaceEditorContent(content: string, rev?: number) {
     largeChapter.value = false
     currentEditor.setEditable(!readOnly.value && !activeRecovery.value, false)
     currentEditor.commands.setContent(content, { emitUpdate: false })
+    proseWords.value = countProseWords(currentEditor.state.doc.textBetween(0, currentEditor.state.doc.content.size, '\n', '\n'))
   }
   loadedChapter.value = id
   html.value = content
@@ -757,7 +764,7 @@ function openConflictChapter() {
   if (saveConflict.value) store.activeId = saveConflict.value.chapterId
 }
 
-const readMinutes = computed(() => Math.max(1, Math.round((store.active?.words ?? 0) / 350)))
+const readMinutes = computed(() => Math.max(1, Math.round(proseWords.value / 350)))
 
 async function loadGenerationDrafts() {
   const id = store.activeId
@@ -1299,8 +1306,10 @@ function openActiveSceneGuard() {
           @click="showTab('outline')"
         >章纲 {{ store.active?.outline.length ?? 0 }}</button>
 
-        <span class="paper-stats" :style="{ marginLeft: 'auto', fontFamily: 'var(--font-mono)' }">
-          {{ (store.active?.words ?? 0).toLocaleString() }} 字
+        <span class="paper-stats" :style="{ marginLeft: 'auto', fontFamily: 'var(--font-mono)' }"
+          title="与生成目标一致。汉字逐字计，英数按词计，不计标点和未采纳候选">
+          {{ proseWords.toLocaleString() }} 字
+          <span class="paper-characters"> · {{ (store.active?.words ?? 0).toLocaleString() }} 字符</span>
         </span>
         <span class="paper-read-time">约 {{ readMinutes }} 分钟</span>
         <span class="paper-divider" :style="{ width: 'var(--hair)', height: '12px', background: 'var(--line-strong)' }" />
@@ -1588,6 +1597,10 @@ function openActiveSceneGuard() {
 .wk-pane-paper { --gutter: clamp(20px, 3vw, 36px); container-type: inline-size; }
 .paper-bar { background: var(--paper); gap: 12px; white-space: nowrap; }
 .paper-bar .paper-stats { font-variant-numeric: tabular-nums; }
+.paper-characters { color: var(--ink-3); }
+@container (max-width: 680px) {
+  .paper-bar .paper-characters { display: none; }
+}
 .paper-bar-tab { padding-inline: 4px; }
 .paper-bar-tab[aria-selected="true"] { color: var(--primary); }
 @media (max-width: 840px) {

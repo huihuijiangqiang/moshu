@@ -10,8 +10,9 @@ import { Provenance } from './extensions/Provenance'
 import { ensureParagraphIds, ParagraphIdentity } from './extensions/ParagraphIdentity'
 import { createCodexSuggestion } from './extensions/codex-suggestion'
 import { useCodexStore } from '@/stores/codex'
+import { countProseWords } from './prose-length'
 
-export function useNovelEditor(content: string, onUpdate: (html: string, chars: number) => void) {
+export function useNovelEditor(content: string, onUpdate: (html: string, chars: number, words: number) => void) {
   const codex = useCodexStore()
 
   return useEditor({
@@ -32,13 +33,13 @@ export function useNovelEditor(content: string, onUpdate: (html: string, chars: 
     onCreate: ({ editor }) => ensureParagraphIds(editor),
     onUpdate: ({ editor }) => {
       const canonical = canonicalBody(editor)
-      onUpdate(canonical.html, canonical.characters)
+      onUpdate(canonical.html, canonical.characters, canonical.words)
     }
   })
 }
 
 /** AI candidates remain visible in the editor but are not canonical body content until accepted. */
-export function canonicalBody(editor: Editor): { html: string; characters: number } {
+export function canonicalBody(editor: Editor): { html: string; characters: number; words: number } {
   const nodes: ProseMirrorNode[] = []
   editor.state.doc.content.forEach((node) => {
     if (node.type.name !== 'aiDraft') nodes.push(node)
@@ -46,6 +47,7 @@ export function canonicalBody(editor: Editor): { html: string; characters: numbe
   const fragment = Fragment.fromArray(nodes)
   return {
     html: getHTMLFromFragment(fragment, editor.schema),
-    characters: nodes.reduce((total, node) => total + node.textContent.length, 0)
+    characters: nodes.reduce((total, node) => total + node.textContent.length, 0),
+    words: countProseWords(fragment.textBetween(0, fragment.size, '\n', '\n'))
   }
 }
