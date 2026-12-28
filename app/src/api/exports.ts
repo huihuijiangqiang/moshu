@@ -1,4 +1,4 @@
-import { request, requestResponse } from './http'
+import { request, requestBlob } from './http'
 
 export const MAX_BACKUP_BYTES = 100 * 1024 * 1024
 
@@ -60,8 +60,8 @@ function responseFilename(response: Response, fallback: string) {
 }
 
 async function download(path: string, fallback: string) {
-  const response = await requestResponse(path)
-  return { blob: await response.blob(), filename: responseFilename(response, fallback) }
+  const { response, blob } = await requestBlob(path)
+  return { blob, filename: responseFilename(response, fallback) }
 }
 
 export const exportApi = {

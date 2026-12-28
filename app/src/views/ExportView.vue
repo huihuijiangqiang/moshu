@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { BackupFileError, exportApi, readBackupPayload, saveFile, type ExportFormat, type ExportSplit } from '@/api/exports'
 import { ApiError } from '@/api/http'
+import { assertCurrentLogin, getLoginId } from '@/api/session'
 import { routeProjectId } from '@/router/project-route'
 import { useProjectStore } from '@/stores/project'
 import { useCodexStore } from '@/stores/codex'
@@ -124,13 +125,15 @@ async function restoreBackup(event: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+  const login = getLoginId()
   busy.value = 'restore'
   error.value = ''
   message.value = ''
   try {
-    const restored = /\.zip$/i.test(file.name)
-      ? await exportApi.restoreBundle(file)
-      : await exportApi.restore(await readBackupPayload(file))
+    const payload = /\.zip$/i.test(file.name) ? null : await readBackupPayload(file)
+    assertCurrentLogin(login)
+    const restored = payload ? await exportApi.restore(payload) : await exportApi.restoreBundle(file)
+    assertCurrentLogin(login)
     await router.push(`/projects/${encodeURIComponent(restored.id)}/write`)
   } catch (caught) {
     if (caught instanceof BackupFileError && caught.kind === 'too_large') {

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { request, requestResponse } from './http'
 import { clearSession, getAccessToken, getBrowserSessionId, getLoginId, rotateSession, setSession, watchSessionBoundary } from './session'
 import { authApi } from './auth'
+import { exportApi } from './exports'
 
 const user = { id: 'u1', name: '作者', email: 'writer@example.com', plan: 'free' }
 const storage = new Map<string, string>()
@@ -157,6 +158,39 @@ describe('authenticated API requests', () => {
     expect(unauthorized).toHaveBeenCalledOnce()
     expect(storage.get('moshu:access-token')).toBeUndefined()
     expect(storage.get('moshu:refresh-token')).toBeUndefined()
+  })
+
+  it.each(['logout', 'switch', 'other-tab'])('读取备份时登录状态变化会中止下载并丢弃旧文件 %s', async change => {
+    setSession({ access_token: 'old', session_id: 'first', user })
+    const file = new Response()
+    let finish!: (value: Blob) => void
+    const read = vi.spyOn(file, 'blob').mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(file)
+    const pending = exportApi.backup('book')
+    await vi.waitFor(() => expect(read).toHaveBeenCalled())
+    const signal = send.mock.calls[0][1]?.signal
+    expect(signal?.aborted).toBe(false)
+    if (change === 'logout') clearSession()
+    else if (change === 'other-tab') {
+      storage.clear()
+      window.dispatchEvent(new StorageEvent('storage', { key: null }))
+    } else setSession({ access_token: 'new', session_id: 'second', user: { ...user, id: 'u2' } })
+    expect(signal?.aborted).toBe(true)
+    finish(new Blob(['private']))
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
+  it('正常续期不影响正文下载，完成后移除本次下载监听', async () => {
+    setSession({ access_token: 'before', session_id: 'same', user })
+    const file = new Response('正文')
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(file)
+    const pending = exportApi.manuscript('book', {
+      format: 'txt', split: 'single', includeOutline: false, includeCodex: false, includeEmpty: false
+    })
+    rotateSession({ access_token: 'after', session_id: 'same', user }, getLoginId())
+    expect((await pending).filename).toBe('novel.txt')
+    clearSession()
+    expect(send.mock.calls[0][1]?.signal?.aborted).toBe(false)
   })
 
   it('never replays a previous login’s write under a new session', async () => {

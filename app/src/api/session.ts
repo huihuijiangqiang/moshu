@@ -66,6 +66,21 @@ export function assertCurrentLogin(login: string | null) {
   }
 }
 
+/** Cancel a single pending transfer without replacing the page-wide session watcher. */
+export function watchTransferLogin(login: string | null, controller: AbortController) {
+  const check = () => {
+    if (getLoginId() !== login) controller.abort()
+  }
+  window.addEventListener('storage', check)
+  window.addEventListener(CHANGE_EVENT, check)
+  window.addEventListener('pageshow', check)
+  return () => {
+    window.removeEventListener('storage', check)
+    window.removeEventListener(CHANGE_EVENT, check)
+    window.removeEventListener('pageshow', check)
+  }
+}
+
 export function watchSessionBoundary(onEnd: (reason: SessionChange) => void) {
   pageLogin = getLoginId()
   let ended = false

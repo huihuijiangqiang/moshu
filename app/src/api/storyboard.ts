@@ -1,5 +1,4 @@
-import { request } from './http'
-import { requestResponse } from './http'
+import { request, requestBlob } from './http'
 import type {
   StoryboardAdaptation,
   StoryboardEpisode,
@@ -295,8 +294,8 @@ export const storyboardApi = {
   },
 
   async getStoryboardAssetPreview(_projectId: string, asset: StoryboardAsset): Promise<string> {
-    const response = await requestResponse(asset.contentUrl)
-    return URL.createObjectURL(await response.blob())
+    const { blob } = await requestBlob(asset.contentUrl)
+    return URL.createObjectURL(blob)
   },
 
   async getProductionPackage(_projectId: string, episodeId: string): Promise<ProductionPackage> {

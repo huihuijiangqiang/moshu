@@ -1,4 +1,4 @@
-import { assertCurrentLogin, clearSession, getAccessToken, getLoginId, getBrowserSessionId, legacyRefreshToken, rotateSession, type SessionTokens } from './session'
+import { assertCurrentLogin, clearSession, getAccessToken, getLoginId, getBrowserSessionId, legacyRefreshToken, rotateSession, watchTransferLogin, type SessionTokens } from './session'
 
 const BASE = import.meta.env.VITE_API_BASE ?? '/api'
 // Real HTTP is the safe default. Demo data remains available only when the
@@ -119,6 +119,20 @@ export async function requestResponse(path: string, init?: RequestInit, retryAut
   const res = await fetchWithSession(path, init, retryAuth)
   if (!res.ok) throw new ApiError(res.status, await res.text())
   return res
+}
+
+export async function requestBlob(path: string) {
+  const login = getLoginId()
+  const controller = new AbortController()
+  const stop = watchTransferLogin(login, controller)
+  try {
+    const response = await requestResponse(path, { signal: controller.signal })
+    const blob = await response.blob()
+    assertCurrentLogin(login)
+    return { blob, response }
+  } finally {
+    stop()
+  }
 }
 
 export async function request<T>(path: string, init?: RequestInit, retryAuth = true): Promise<T> {

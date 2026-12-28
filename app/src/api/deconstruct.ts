@@ -1,4 +1,4 @@
-import { USE_MOCK, requestResponse } from './http'
+import { USE_MOCK, request } from './http'
 
 export interface DeconstructionBeat {
   position: number
@@ -80,9 +80,8 @@ export const deconstructionApi = {
   async analyze(file: File): Promise<DeconstructionResult> {
     if (USE_MOCK) return mockDeconstruction(await file.text())
     const query = new URLSearchParams({ filename: file.name })
-    const response = await requestResponse(`/analysis/deconstruct?${query}`, {
+    return request<DeconstructionResult>(`/analysis/deconstruct?${query}`, {
       method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' }
     })
-    return response.json() as Promise<DeconstructionResult>
   }
 }
