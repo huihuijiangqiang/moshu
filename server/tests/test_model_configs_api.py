@@ -60,6 +60,24 @@ async def _users(async_db_session):
     await async_db_session.commit()
 
 
+async def test_validation_responses_omit_secrets_even_for_whole_form_errors(
+    app_client, async_db_session, auth_headers
+):
+    await _users(async_db_session)
+    for extra in [
+        {"apiKey": "secret!"},
+        {"apiKey": "a-private-test-marker", "maxOutputTokens": 32768, "contextWindowTokens": 32768},
+    ]:
+        response = await app_client.put(
+            "/account/model-config",
+            headers=auth_headers("model_owner"),
+            json={"providerName": "test", "baseUrl": "https://example.org/v1", "model": "demo", **extra},
+        )
+        assert response.status_code == 422
+        assert extra["apiKey"] not in response.text
+        assert all(set(item) == {"type", "loc", "msg"} for item in response.json()["detail"])
+
+
 async def test_model_config_is_encrypted_masked_isolated_and_versioned(
     app_client, async_db_session, auth_headers
 ):

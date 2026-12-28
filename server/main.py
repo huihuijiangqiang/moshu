@@ -8,7 +8,8 @@ from pathlib import Path
 
 from alembic.config import Config as AlembicConfig
 from alembic.script import ScriptDirectory
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -82,6 +83,18 @@ app = FastAPI(
     redoc_url="/redoc" if settings.debug else None,
     openapi_url="/openapi.json" if settings.debug else None,
 )
+
+@app.exception_handler(RequestValidationError)
+async def safe_validation_errors(_request: Request, exc: RequestValidationError):
+    """Do not echo a form, secret, or manuscript when request validation fails."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": [
+            {key: item[key] for key in ("type", "loc", "msg") if key in item}
+            for item in exc.errors()
+        ]},
+    )
+
 
 # CORS
 app.add_middleware(
