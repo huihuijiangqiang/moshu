@@ -9,17 +9,17 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Literal, Optional
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
+from config import settings
 from db.models_codex import CodexEntry, CodexRelation
 from db.models_consistency import ChapterOutlineState
 from db.models_consistency_extended import ConsistencyClaim, DocumentSummary
 from db.models_core import Chapter, ChapterBody, Volume
 from db.models_positioning import ProjectPositioning
 from db.models_scene_cards import ChapterScene
-from config import settings
 from services.codex_states import latest_author_states
 from services.retrieval import ConsistencyRetrieval, PromptQueryVectors, normalize_query_term
 from services.timeline import author_override_offset
@@ -746,7 +746,7 @@ class ContextAssembler:
             lines.append(f"# 作者记录的当前状态\n{author_states.content}")
             items.extend(author_states.items)
 
-        timeline = await self._build_confirmed_temporal_facts(project_id)
+        timeline = await self._build_confirmed_temporal_facts(project_id, chapter_id)
         if timeline.content:
             lines.append(f"# 作者确认的时间事实\n{timeline.content}")
             items.extend(timeline.items)
@@ -786,15 +786,32 @@ class ContextAssembler:
         content = "\n".join(lines)
         return ContextLayer("author_states", content, self.tokenizer.count(content), items)
 
-    async def _build_confirmed_temporal_facts(self, project_id: str) -> ContextLayer:
+    async def _build_confirmed_temporal_facts(self, project_id: str, chapter_id: str) -> ContextLayer:
         """Expose author-confirmed fuzzy-time decisions to generation, not only rules."""
+        target = aliased(Chapter)
+        current_idx = select(target.idx).where(
+            target.project_id == project_id, target.id == chapter_id, target.deleted_at.is_(None)
+        ).scalar_subquery()
         result = await self.db.execute(
             select(ConsistencyClaim, Chapter)
             .outerjoin(Chapter, Chapter.id == ConsistencyClaim.chapter_id)
+            .outerjoin(ChapterBody, ChapterBody.chapter_id == Chapter.id)
             .where(
                 ConsistencyClaim.project_id == project_id,
                 ConsistencyClaim.status == "accepted",
                 ConsistencyClaim.order_basis == "relative_to_anchor",
+                or_(
+                    ConsistencyClaim.chapter_id.is_(None),
+                    and_(
+                        Chapter.project_id == project_id,
+                        Chapter.deleted_at.is_(None),
+                        Chapter.idx < current_idx,
+                        or_(
+                            ConsistencyClaim.body_rev.is_(None),
+                            ConsistencyClaim.body_rev == ChapterBody.rev,
+                        ),
+                    ),
+                ),
             )
             .order_by(ConsistencyClaim.id)
         )
@@ -955,9 +972,8 @@ class ContextAssembler:
         structured_results: list[dict] | None = None,
     ) -> ContextLayer:
         """
-        Layer 3: 前情摘要
-        - 当前卷的已有章节摘要（200字/章）
-        - 更早的卷摘要（每10章压缩一次）
+        Layer 3: 已有正文的证据和版本化摘要。
+        开书向导在 Volume.summary 写的是卷纲，不能将计划当成已经发生的事。
         """
         current_result = await self.db.execute(
             select(Chapter).where(Chapter.id == chapter_id, Chapter.deleted_at.is_(None))
@@ -969,25 +985,8 @@ class ContextAssembler:
         lines: list[str] = []
         items: list[dict] = []
 
-        # Earlier volume summaries are more compact than replaying every old chapter.
-        if current.volume_id:
-            volume_result = await self.db.execute(
-                select(Volume)
-                .where(Volume.project_id == project_id, Volume.deleted_at.is_(None))
-                .order_by(Volume.idx)
-            )
-            volumes = list(volume_result.scalars().all())
-            current_volume = next((volume for volume in volumes if volume.id == current.volume_id), None)
-            for volume in volumes:
-                if current_volume is None or volume.idx >= current_volume.idx:
-                    break
-                summary = await self._latest_summary("volume", volume.id) or volume.summary
-                if summary:
-                    lines.append(f"## 卷摘要：{volume.title}\n{summary}")
-                    items.append({"id": volume.id, "name": volume.title, "kind": "volume"})
-
         chapters_result = await self.db.execute(
-            select(Chapter)
+            select(Chapter.id, Chapter.idx, Chapter.title, Chapter.volume_id)
             .where(
                 Chapter.project_id == project_id,
                 Chapter.deleted_at.is_(None),
@@ -995,16 +994,16 @@ class ContextAssembler:
             )
             .order_by(Chapter.idx)
         )
-        previous = list(chapters_result.scalars().all())
+        previous = chapters_result.all()
+        previous_by_id = {chapter.id: chapter for chapter in previous}
         if structured_results is not None:
             for row in structured_results:
                 if not row.get("chunk_id") or not row.get("content_text"):
                     continue
-                label = (
-                    f"第{row['chapter_index']}章"
-                    if row.get("chapter_index") is not None
-                    else "前文"
-                )
+                chapter = previous_by_id.get(row.get("chapter_id"))
+                if chapter is None:
+                    continue
+                label = f"第{chapter.idx}章"
                 lines.append(f"## 正文远距证据 · {label}\n{row['content_text']}")
                 items.append(
                     {
@@ -1051,32 +1050,77 @@ class ContextAssembler:
                         # Index failures must never block generation; summaries and
                         # adjacent text remain the safe fallback.
                         pass
-        # Current-volume chapter summaries carry recent causal state.  Without a volume,
-        # retain the latest 20 to keep the layer bounded before exact token trimming.
-        same_volume = [chapter for chapter in previous if chapter.volume_id == current.volume_id]
-        summary_result = await self.db.execute(
-            select(DocumentSummary.owner_id, DocumentSummary.content)
+        # Batch all prior volumes in one query. Authorization and temporal bounds
+        # come from the chapters, never from the model's description of coverage.
+        covered_volumes: set[str] = set()
+        if current.volume_id and previous:
+            target_volume = aliased(Volume)
+            current_volume_idx = select(target_volume.idx).where(
+                target_volume.project_id == project_id,
+                target_volume.id == current.volume_id,
+                target_volume.deleted_at.is_(None),
+            ).scalar_subquery()
+            volume_rows = await self.db.execute(
+                select(Volume.id, Volume.title, DocumentSummary.content, DocumentSummary.source_rev)
+                .join(DocumentSummary, DocumentSummary.owner_id == Volume.id)
+                .where(
+                    Volume.project_id == project_id,
+                    Volume.deleted_at.is_(None),
+                    Volume.idx < current_volume_idx,
+                    Volume.id.in_({chapter.volume_id for chapter in previous if chapter.volume_id}),
+                    ~select(Chapter.id).where(
+                        Chapter.volume_id == Volume.id,
+                        Chapter.deleted_at.is_(None),
+                        Chapter.idx >= current.idx,
+                    ).exists(),
+                    DocumentSummary.owner_type == "volume",
+                    DocumentSummary.status == "active",
+                    or_(DocumentSummary.covered_chapter_to.is_(None), DocumentSummary.covered_chapter_to < current.idx),
+                )
+                .order_by(Volume.idx, Volume.id, DocumentSummary.source_rev.desc(), DocumentSummary.id.desc())
+            )
+            for volume in volume_rows:
+                if volume.id in covered_volumes or not volume.content.strip():
+                    continue
+                lines.append(f"## 卷摘要：{volume.title}\n{volume.content}")
+                items.append({
+                    "id": volume.id, "name": volume.title, "kind": "volume",
+                    "source": "document_summary", "sourceRev": volume.source_rev,
+                })
+                covered_volumes.add(volume.id)
+
+        # Bridge a volume boundary with verified chapter summaries when the
+        # preceding volume lacks its own summary. Never fall back to unversioned
+        # notes, which may predate rewrites or contain planned later events.
+        latest_summaries = (
+            select(func.max(DocumentSummary.id).label("latest"))
             .join(ChapterBody, ChapterBody.chapter_id == DocumentSummary.owner_id)
             .where(
                 DocumentSummary.owner_type == "chapter",
-                DocumentSummary.owner_id.in_([chapter.id for chapter in same_volume]),
+                DocumentSummary.owner_id.in_([
+                    chapter.id for chapter in previous if chapter.volume_id not in covered_volumes
+                ]),
                 DocumentSummary.status == "active",
                 DocumentSummary.source_rev == ChapterBody.rev,
+                func.trim(DocumentSummary.content) != "",
             )
-            .order_by(DocumentSummary.owner_id, DocumentSummary.source_rev.desc())
+            .group_by(DocumentSummary.owner_id)
+            .subquery()
         )
-        summary_by_chapter: dict[str, str] = {}
-        for owner_id, content in summary_result.all():
-            summary_by_chapter.setdefault(owner_id, content)
-        summarized_chapters = [
-            (chapter, summary_by_chapter.get(chapter.id) or chapter.summary)
-            for chapter in same_volume
-            if summary_by_chapter.get(chapter.id) or chapter.summary
-        ]
-        for chapter, summary in summarized_chapters[-20:]:
-            if summary:
-                lines.append(f"## 第{chapter.idx}章 {chapter.title}\n{summary}")
-                items.append({"id": chapter.id, "name": chapter.title, "kind": "chapter"})
+        summary_result = await self.db.execute(
+            select(DocumentSummary.owner_id, DocumentSummary.content, DocumentSummary.source_rev)
+            .join(latest_summaries, latest_summaries.c.latest == DocumentSummary.id)
+            .join(Chapter, Chapter.id == DocumentSummary.owner_id)
+            .order_by(Chapter.idx.desc(), Chapter.id.desc())
+            .limit(20)
+        )
+        for owner_id, summary, rev in reversed(summary_result.all()):
+            chapter = previous_by_id[owner_id]
+            lines.append(f"## 第{chapter.idx}章 {chapter.title}\n{summary}")
+            items.append({
+                "id": chapter.id, "name": chapter.title, "kind": "chapter",
+                "source": "document_summary", "bodyRev": rev,
+            })
 
         content = "\n\n".join(lines)
         return ContextLayer("summary", content, self.tokenizer.count(content), items)
@@ -1195,19 +1239,6 @@ class ContextAssembler:
             items.append({"id": chapter.id, "name": chapter.title, "kind": "chapter"})
         content = "\n\n".join(lines)
         return ContextLayer("adjacent", content, self.tokenizer.count(content), items)
-
-    async def _latest_summary(self, owner_type: str, owner_id: str) -> Optional[str]:
-        result = await self.db.execute(
-            select(DocumentSummary.content)
-            .where(
-                DocumentSummary.owner_type == owner_type,
-                DocumentSummary.owner_id == owner_id,
-                DocumentSummary.status == "active",
-            )
-            .order_by(DocumentSummary.source_rev.desc())
-            .limit(1)
-        )
-        return result.scalar_one_or_none()
 
     def _trim_layer(self, layer: ContextLayer, target_tokens: int, *, keep_tail: bool = False) -> ContextLayer:
         """Pack complete lines/sentences into a token budget without token slicing."""
