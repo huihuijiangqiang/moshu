@@ -1208,6 +1208,12 @@ def assess_draft_coverage(prompt_coverage: dict[str, Any] | None, content: str) 
     checks.extend(_narrative_vitality_checks(content))
     checks.extend(_dramatic_contract_checks(content, prompt_coverage))
     checks.extend(_recent_chapter_similarity_checks(content, prompt_coverage))
+    if prompt_coverage.get("continuityReference"):
+        # Legacy/offline reports need no ORM imports. New candidates are
+        # checked against the exact handoff snapshot used for this prompt.
+        from services.continuity_handoff import continuity_checks
+
+        checks.extend(continuity_checks(prompt_coverage.get("continuityReference"), content or ""))
     return {
         "stage": "draft",
         "blocking": False,

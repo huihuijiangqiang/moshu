@@ -14,6 +14,20 @@ def _report(text: str) -> dict:
     return result
 
 
+def test_draft_summary_includes_character_handoff_conflict_without_returning_the_snapshot():
+    from services.continuity_evidence import Passage, build_reference
+
+    previous = Passage(("船员名册上写着，江岚。二十三岁。",), "body", "chapter-3", 3, 7)
+    reference = build_reference([previous], [{"name": "江岚", "id": "sailor", "attrs": {}}])
+    prompt = {"task": "chapter", "checks": [], "continuityReference": reference}
+    report = assess_draft_coverage(prompt, "江岚还没满十六岁。")
+    assert report["summary"]["attention"] == 1
+    assert report["checks"][0]["id"].startswith("continuity.age.")
+    assert [row["source"] for row in report["checks"][0]["sourceRefs"]] == ["body", "candidate"]
+    assert "continuityReference" not in report
+    assert assess_draft_coverage(prompt, "江岚今年二十三岁。")["summary"]["attention"] == 0
+
+
 def test_draft_flags_chapter_numbers_leaking_into_character_memory():
     text = "她看着信号，想起第四章里伪装救援艇的姿态喷口。"
     report = _report(text)
