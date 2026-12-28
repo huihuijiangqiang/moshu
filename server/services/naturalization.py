@@ -26,8 +26,9 @@ from db.models_core import Chapter, ChapterBody, Project
 from db.models_naturalization import NaturalizationFinding, NaturalizationRun
 from db.models_usage import GenerationRun, StyleProfile
 from memory.tokenizer import tokenizer
+from providers.text_stream import StreamFailure, structured_text
 from services.body import BodyRevisionConflictError, compute_content_hash, save_chapter_body
-from services.generation import GenerationRoute, count_generated_words, provider_error_detail
+from services.generation import GenerationRoute, count_generated_words
 from services.model_configs import InvalidModelEndpointError, assert_public_endpoint_resolution
 from services.outbox import OutboxService
 from services.prompt_security import security_policy, untrusted_json_block
@@ -679,7 +680,7 @@ async def prepare_assisted_naturalization(
 
 
 class AssistedNaturalizationGateway:
-    """Non-streaming OpenAI-compatible client for structured review candidates."""
+    """Accept only complete structured review candidates."""
 
     def __init__(self, client: httpx.AsyncClient | None = None):
         self._client = client
@@ -692,16 +693,14 @@ class AssistedNaturalizationGateway:
                 raise NaturalizationProviderError("自定义模型地址不是可访问的公网服务") from exc
         client = self._client or httpx.AsyncClient(
             timeout=httpx.Timeout(settings.generation_request_timeout, connect=15.0),
-            follow_redirects=False,
+            follow_redirects=False, trust_env=package.route.source != "user",
         )
         try:
-            response = await client.post(
+            content, usage = await structured_text(
+                client,
                 package.route.endpoint,
-                headers={
-                    "Authorization": f"Bearer {package.route.api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
+                headers={"Authorization": f"Bearer {package.route.api_key}"},
+                payload={
                     "model": package.route.model_id,
                     "messages": package.messages,
                     "temperature": 0.25,
@@ -709,17 +708,7 @@ class AssistedNaturalizationGateway:
                     "response_format": {"type": "json_object"},
                 },
             )
-            if response.is_error:
-                detail = provider_error_detail(response, response.content)
-                raise NaturalizationProviderError(
-                    f"模型网关返回 HTTP {response.status_code}: {detail}"
-                )
-            payload = response.json()
-            content = payload["choices"][0]["message"]["content"]
-            if not isinstance(content, str):
-                raise NaturalizationResponseError("模型没有返回文本候选")
             candidates = _parse_assisted_response(content, package.expected_finding_ids)
-            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
             details = usage.get("prompt_tokens_details")
             return AssistedNaturalizationResult(
                 candidates=candidates,
@@ -741,8 +730,8 @@ class AssistedNaturalizationGateway:
             )
         except (NaturalizationProviderError, NaturalizationResponseError):
             raise
-        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-            raise NaturalizationProviderError(f"自然化模型网关失败：{exc}") from exc
+        except (StreamFailure, httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+            raise NaturalizationProviderError("自然化模型服务未返回完整有效的结果，请稍后重试") from exc
         finally:
             if self._client is None:
                 await client.aclose()

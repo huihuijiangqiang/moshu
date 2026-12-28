@@ -234,3 +234,33 @@ async def read_text_stream(
         raise StreamFailure("interrupted", temporary=True)
     if not visible:
         raise StreamFailure("empty")
+
+
+async def structured_text(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Buffer a complete, bounded structured reply before parsing its domain schema."""
+    async with client.stream(
+        "POST", endpoint, json=wire_request(endpoint, payload),
+        headers=headers, follow_redirects=False,
+    ) as response:
+        if not response.is_success:
+            raise httpx.HTTPStatusError(
+                f"Model service returned HTTP {response.status_code}",
+                request=response.request, response=response,
+            )
+        chunks: list[str] = []
+        usage: dict[str, Any] = {}
+        size = 0
+        async for event in read_text_stream(response, responses=uses_responses(endpoint), allow_json=True):
+            if event.type == "chunk":
+                size += len(event.text)
+                if size > 2_000_000:
+                    raise StreamFailure("length")
+                chunks.append(event.text)
+            elif event.usage:
+                usage.update(event.usage)
+        return "".join(chunks), usage

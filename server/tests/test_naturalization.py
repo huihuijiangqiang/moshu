@@ -25,6 +25,42 @@ from services.naturalization import (
 )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_assisted_responses_complete_or_safely_reject(failure):
+    def serve(request):
+        data = json.loads(request.content)
+        assert "input" in data and "messages" not in data and data["store"] is False
+        assert data["text"]["format"] == {"type": "json_object"}
+        if failure:
+            return httpx.Response(502, text="private provider error")
+        text = json.dumps({"candidates": [{"finding_id": "a", "candidate_text": "她推门。", "reason": "删减"}]})
+        frames = [
+            {"type": "response.output_text.delta", "delta": text},
+            {"type": "response.completed", "response": {"status": "completed", "usage": {
+                "input_tokens": 49, "output_tokens": 32, "input_tokens_details": {"cached_tokens": 9},
+            }}},
+        ]
+        return httpx.Response(200, text="".join("data: " + json.dumps(item) + "\n\n" for item in frames))
+
+    package = AssistedNaturalizationPackage(
+        run_id="run", messages=[{"role": "user", "content": "json"}],
+        route=GenerationRoute(source="platform", endpoint="https://test.example/v1/responses",
+                              api_key="unused", model_id="model", model_tier="main"),
+        expected_finding_ids=("a",), target_words=200,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        gateway = AssistedNaturalizationGateway(client)
+        if failure:
+            with pytest.raises(NaturalizationProviderError) as exc:
+                await gateway.suggest(package)
+            assert "test.example" not in str(exc.value) and "private provider error" not in str(exc.value)
+        else:
+            result = await gateway.suggest(package)
+            assert result.candidates == {"a": ("她推门。", "删减")}
+            assert (result.prompt_tokens, result.cached_tokens, result.completion_tokens) == (49, 9, 32)
+
+
 def _body_json(text: str) -> dict:
     return {
         "type": "doc",

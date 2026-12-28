@@ -11,6 +11,7 @@ import httpx
 
 from config import settings
 from memory.tokenizer import tokenizer
+from providers.text_stream import StreamFailure, structured_text
 from services.prompt_security import security_policy, untrusted_text_block
 
 STYLE_DIMENSIONS = {
@@ -139,13 +140,11 @@ class StyleExtractionGateway:
         messages = self.build_messages(sample_text)
         client = self._client or httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0))
         try:
-            response = await client.post(
+            content, usage = await structured_text(
+                client,
                 settings.gateway_url(settings.generation_gateway_tier),
-                headers={
-                    "Authorization": f"Bearer {settings.gateway_key(settings.generation_gateway_tier)}",
-                    "Content-Type": "application/json",
-                },
-                json={
+                headers={"Authorization": f"Bearer {settings.gateway_key(settings.generation_gateway_tier)}"},
+                payload={
                     "model": settings.resolved_generation_model,
                     "messages": messages,
                     "temperature": 0.1,
@@ -153,13 +152,7 @@ class StyleExtractionGateway:
                     "response_format": {"type": "json_object"},
                 },
             )
-            response.raise_for_status()
-            payload = response.json()
-            content = payload["choices"][0]["message"]["content"]
-            if not isinstance(content, str):
-                raise StyleExtractionError("模型没有返回文本结果")
             data = _json_content(content)
-            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
             prompt_tokens = usage.get("prompt_tokens")
             completion_tokens = usage.get("completion_tokens")
             details = usage.get("prompt_tokens_details")
@@ -172,8 +165,8 @@ class StyleExtractionGateway:
             )
         except StyleExtractionError:
             raise
-        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-            raise StyleExtractionError(f"风格抽取网关失败：{exc}") from exc
+        except (StreamFailure, httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+            raise StyleExtractionError("风格抽取服务未返回完整有效的结果，请稍后重试") from exc
         finally:
             if not self._client:
                 await client.aclose()

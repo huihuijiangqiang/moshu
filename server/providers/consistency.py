@@ -28,7 +28,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from config import settings
-from providers.text_stream import StreamFailure, read_text_stream, retry_after_seconds, uses_responses, wire_request
+from providers.text_stream import StreamFailure, retry_after_seconds, structured_text, uses_responses
 from services.chunking import TextChunk, chunk_html
 from services.claim_identity import claim_fingerprint
 from services.prompt_security import security_policy, untrusted_json_block, untrusted_text_block
@@ -513,25 +513,8 @@ class ConsistencyProvider:
         """Accept only complete text from the configured platform protocol."""
         endpoint = self.gateway_url
         try:
-            async with client.stream(
-                "POST", endpoint, json=wire_request(endpoint, payload),
-                headers=self.gateway_headers, follow_redirects=False,
-            ) as response:
-                if not response.is_success:
-                    raise httpx.HTTPStatusError(
-                        f"{context}: HTTP {response.status_code}",
-                        request=response.request, response=response,
-                    )
-                chunks: list[str] = []
-                usage = None
-                async for event in read_text_stream(
-                    response, responses=uses_responses(endpoint), allow_json=True,
-                ):
-                    if event.type == "chunk":
-                        chunks.append(event.text)
-                    elif event.usage:
-                        usage = event.usage
-                return "".join(chunks), usage
+            text, usage = await structured_text(client, endpoint, self.gateway_headers, payload)
+            return text, usage or None
         except StreamFailure as exc:
             error = StreamingError if exc.temporary else ProviderResponseError
             message = {

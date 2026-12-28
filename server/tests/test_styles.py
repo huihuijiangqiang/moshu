@@ -1,17 +1,41 @@
+import json
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 from sqlalchemy import select
 
+from config import Settings
 from db.models_usage import StyleProfile, UsageLog
 from services.generation import GenerationService
 from services.style_profiles import (
+    STYLE_DIMENSIONS,
     StyleAnalysis,
     StyleExtractionError,
     StyleExtractionGateway,
     count_sample_words,
     sample_for_analysis,
 )
+
+
+@pytest.mark.asyncio
+async def test_style_supports_complete_responses_json(monkeypatch):
+    monkeypatch.setattr(Settings, "gateway_url", lambda *_: "https://test.example/v1/responses")
+
+    def serve(request):
+        data = json.loads(request.content)
+        assert data["max_output_tokens"] == 2500 and data["store"] is False
+        text = json.dumps({"dimensions": {key: {"summary": "短句"} for key in STYLE_DIMENSIONS}})
+        return httpx.Response(200, json={
+            "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}],
+            "usage": {"input_tokens": 20, "input_tokens_details": {"cached_tokens": 3}, "output_tokens": 14},
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        result = await StyleExtractionGateway(client).analyze(_sample())
+        assert set(result.dimensions) == set(STYLE_DIMENSIONS)
+        assert (result.prompt_tokens, result.cached_tokens, result.completion_tokens) == (20, 3, 14)
 
 
 def _sample(words: int = 5_100) -> str:
