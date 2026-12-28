@@ -120,6 +120,62 @@ async def test_bundle_validates_manifest_and_rolls_back_incomplete_contents(
         assert (await async_db_session.scalar(select(func.count(Project.id)))) == 1
 
 
+async def test_large_revisions_share_blocks_and_verify_every_restored_byte(
+    app_client, async_db_session, make_user, make_project, make_chapter, auth_headers, monkeypatch,
+):
+    from services import backup_bundle
+
+    await _seed_export_project(async_db_session, make_user, make_project, make_chapter)
+    common = "旧稿。\n" * 70000
+    for rev in (1, 2):
+        async_db_session.add(ChapterVersion(
+            chapter_id="export_ch1", rev=rev, trigger="manual", content_html=f"<p>{common}{rev}</p>",
+            content_json={"type": "doc", "content": [{"text": common + str(rev)}]},
+        ))
+    await async_db_session.commit()
+    headers = auth_headers("export_owner")
+    response = await app_client.get("/projects/export_project/backup?format=zip", headers=headers)
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as z:
+        parts = {name: z.read(name) for name in z.namelist()}
+    manifest = json.loads(parts["manifest.json"])
+    assert manifest["archive_format"] == backup_bundle.BLOCK_FORMAT
+    a, b = manifest["chapters"][0]["versions"]
+    assert a["blocks"] != b["blocks"] and len(set(a["blocks"]) & set(b["blocks"])) > 1
+    assert "chapters/1/body.json" in parts
+
+    async def upload(data):
+        return await app_client.post("/projects/restore-bundle", content=data,
+            headers={**auth_headers("export_owner"), "Content-Type": "application/zip"})
+
+    # Physical data fits this cap, but expanding the shared blocks twice does not.
+    with monkeypatch.context() as limit:
+        limit.setattr(backup_bundle, "MAX_EXPANDED_BYTES", sum(map(len, parts.values())) + 1)
+        assert (await upload(response.content)).status_code == 413
+    block = "blocks/" + a["blocks"][0]
+    for damaged in (None, b"damaged"):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name, data in parts.items():
+                if name != block:
+                    z.writestr(name, data)
+                elif damaged:
+                    z.writestr(name, damaged)
+        assert (await upload(buf.getvalue())).status_code == 422
+        assert (await async_db_session.scalar(select(func.count(Project.id)))) == 1
+
+    restored = await upload(response.content)
+    assert restored.status_code == 201
+    versions = (await async_db_session.scalars(
+        select(ChapterVersion).join(Chapter).where(Chapter.project_id == restored.json()["id"])
+        .order_by(ChapterVersion.rev)
+    )).all()
+    assert len(versions) == 2
+    for version in versions:
+        assert version.content_html == f"<p>{common}{version.rev}</p>"
+        assert version.content_json["content"][0]["text"] == common + str(version.rev)
+
+
 async def test_txt_export_reads_every_body_from_database(
     app_client, async_db_session, make_user, make_project, make_chapter, auth_headers
 ):
