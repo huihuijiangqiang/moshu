@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
@@ -13,12 +14,14 @@ from html import escape
 from html.parser import HTMLParser
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models_codex import CodexAlias, CodexEntry, CodexRelation
 from db.models_consistency import ChapterOutlineRevision, ChapterOutlineState
 from db.models_core import Chapter, ChapterBody, ChapterVersion, Project, ProjectNote, Volume
+
+from services.backup_bundle import MAX_JSON_BYTES, BackupLimit, BundleReader, BundleWriter, collect_snapshots
 
 BACKUP_SCHEMA_VERSION = 1
 
@@ -115,7 +118,7 @@ async def collect_manuscript(
 
 
 async def collect_project_archive(
-    db: AsyncSession, project: Project, *, note_owner_id: str | None = None
+    db: AsyncSession, project: Project, *, note_owner_id: str | None = None, writer: BundleWriter | None = None
 ) -> dict[str, Any]:
     volumes = (
         await db.execute(
@@ -135,12 +138,11 @@ async def collect_project_archive(
     bodies = {}
     states = {}
     revisions: dict[str, list[ChapterOutlineRevision]] = {}
-    versions: dict[str, list[ChapterVersion]] = {}
+    versions: dict[str, list[Any]] = {}
     if chapter_ids:
-        bodies = {
-            body.chapter_id: body
-            for body in (await db.execute(select(ChapterBody).where(ChapterBody.chapter_id.in_(chapter_ids)))).scalars()
-        }
+        bodies = dict((await db.execute(
+            select(ChapterBody.chapter_id, ChapterBody.rev).where(ChapterBody.chapter_id.in_(chapter_ids))
+        )).all())
         states = {
             state.chapter_id: state
             for state in (
@@ -155,13 +157,18 @@ async def collect_project_archive(
             )
         ).scalars():
             revisions.setdefault(row.chapter_id, []).append(row)
-        for row in (
-            await db.execute(
-                select(ChapterVersion)
-                .where(ChapterVersion.chapter_id.in_(chapter_ids))
-                .order_by(ChapterVersion.chapter_id, ChapterVersion.rev, ChapterVersion.id)
-            )
-        ).scalars():
+        ranked = select(
+            ChapterVersion.id, ChapterVersion.chapter_id, ChapterVersion.rev,
+            ChapterVersion.trigger, ChapterVersion.content_hash,
+            func.row_number().over(
+                partition_by=ChapterVersion.chapter_id,
+                order_by=(ChapterVersion.rev.desc(), ChapterVersion.id.desc()),
+            ).label("position"),
+        ).where(ChapterVersion.chapter_id.in_(chapter_ids)).subquery()
+        for row in await db.execute(
+            select(ranked).where(ranked.c.position <= 50)
+            .order_by(ranked.c.chapter_id, ranked.c.position.desc())
+        ):
             versions.setdefault(row.chapter_id, []).append(row)
 
     entries = (
@@ -191,7 +198,7 @@ async def collect_project_archive(
             )
         ).scalars().all()
 
-    return {
+    manifest = {
         "schema_version": BACKUP_SCHEMA_VERSION,
         "exported_at": datetime.now(UTC).isoformat(),
         "project": {
@@ -217,15 +224,7 @@ async def collect_project_archive(
                 "words": chapter.words,
                 "outline": chapter.outline or [],
                 "summary": chapter.summary,
-                "body": (
-                    {
-                        "content_html": bodies[chapter.id].content_html,
-                        "content_json": bodies[chapter.id].content_json,
-                        "rev": bodies[chapter.id].rev,
-                    }
-                    if chapter.id in bodies
-                    else None
-                ),
+                "body": {"rev": bodies[chapter.id]} if chapter.id in bodies else None,
                 "outline_state": (
                     {
                         "revision": states[chapter.id].revision,
@@ -250,13 +249,12 @@ async def collect_project_archive(
                 ],
                 "versions": [
                     {
-                        "content_html": row.content_html,
-                        "content_json": row.content_json,
+                        "_version_id": row.id,
                         "rev": row.rev,
                         "trigger": row.trigger,
                         "content_hash": row.content_hash,
                     }
-                    for row in versions.get(chapter.id, [])[-50:]
+                    for row in versions.get(chapter.id, [])
                 ],
             }
             for chapter in chapters
@@ -295,6 +293,8 @@ async def collect_project_archive(
             for note in notes
         ],
     }
+    await collect_snapshots(db, manifest["chapters"], writer)
+    return manifest
 
 
 def _outline_markdown(archive: dict[str, Any]) -> str:
@@ -436,7 +436,10 @@ def render_epub(archive: dict[str, Any], *, include_outline: bool = False, inclu
 
 
 def backup_json(archive: dict[str, Any]) -> bytes:
-    return json.dumps(archive, ensure_ascii=False, indent=2).encode("utf-8")
+    data = json.dumps(archive, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(data) > MAX_JSON_BYTES:
+        raise BackupLimit()
+    return data
 
 
 def validate_backup(payload: dict[str, Any]) -> None:
@@ -460,8 +463,12 @@ def validate_backup(payload: dict[str, Any]) -> None:
         raise ValueError("backup_too_large")
 
 
-async def restore_project_backup(db: AsyncSession, payload: dict[str, Any], owner_id: str) -> Project:
+async def restore_project_backup(
+    db: AsyncSession, payload: dict[str, Any], owner_id: str, *, bundle: BundleReader | None = None,
+) -> Project:
     validate_backup(payload)
+    if bundle:
+        bundle.verify()
     source_project = payload["project"]
     project = Project(
         id=f"p_{secrets.token_hex(12)}",
@@ -498,14 +505,22 @@ async def restore_project_backup(db: AsyncSession, payload: dict[str, Any], owne
         await db.flush()
         body = source.get("body")
         if isinstance(body, dict):
+            if bundle:
+                body = {**body, **await asyncio.to_thread(bundle.snapshot, index)}
             db.add(ChapterBody(chapter_id=new_id, content_html=str(body.get("content_html") or ""), content_json=body.get("content_json") or {"type": "doc", "content": []}, rev=max(1, int(body.get("rev") or 1))))
         state = source.get("outline_state")
         if isinstance(state, dict):
             db.add(ChapterOutlineState(chapter_id=new_id, revision=max(0, int(state.get("revision") or 0)), note=str(state.get("note") or ""), body_needs_revision=bool(state.get("body_needs_revision")), marked_outline_rev=state.get("marked_outline_rev"), marked_body_rev=state.get("marked_body_rev")))
         for revision in source.get("outline_revisions") or []:
             db.add(ChapterOutlineRevision(chapter_id=new_id, revision=max(1, int(revision.get("revision") or 1)), title=str(revision.get("title") or chapter.title)[:200], nodes=revision.get("nodes") or [], note=str(revision.get("note") or ""), body_policy=revision.get("body_policy") if revision.get("body_policy") in {"plan_only", "mark_body_for_revision"} else "plan_only", body_rev_at_change=revision.get("body_rev_at_change"), created_by=owner_id))
-        for version in (source.get("versions") or [])[-50:]:
+        for position, version in enumerate((source.get("versions") or [])[-50:]):
+            if not isinstance(version, dict):
+                raise ValueError("invalid_version")
+            if bundle:
+                version = {**version, **await asyncio.to_thread(bundle.snapshot, index, position)}
             db.add(ChapterVersion(chapter_id=new_id, content_html=str(version.get("content_html") or ""), content_json=version.get("content_json") or {"type": "doc", "content": []}, rev=max(1, int(version.get("rev") or 1)), trigger=str(version.get("trigger") or "manual")[:50], content_hash=version.get("content_hash")))
+            if bundle:
+                await db.flush()  # release this historical document before loading the next one
 
     entry_ids: dict[str, str] = {}
     for index, source in enumerate(payload["codex_entries"], start=1):

@@ -1,15 +1,20 @@
 """Manuscript downloads and non-destructive project backup restoration."""
 
+import asyncio
+import zipfile
+import zlib
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from fastapi.responses import Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import ProjectPermission, get_current_user, verify_project_permission
 from api.projects import ProjectOut, _project_out
 from db.models_core import User
 from db.session import get_db
+from services.backup_bundle import MAX_BACKUP_BYTES, BackupChanged, BackupLimit, BundleReader, BundleWriter, spool
 from services.exporting import (
     MissingChapterBody,
     backup_json,
@@ -81,12 +86,75 @@ async def export_project(
 @router.get("/{project_id}/backup")
 async def backup_project(
     project_id: str,
+    format: str = Query(default="json", pattern="^(json|zip)$"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     project = await verify_project_permission(project_id, ProjectPermission.EXPORT, user, db)
-    archive = await collect_project_archive(db, project, note_owner_id=user.id)
-    return _download(backup_json(archive), "application/json; charset=utf-8", f"{project.title}-墨枢备份.json")
+    file = spool() if format == "zip" else None
+    try:
+        writer = BundleWriter(file) if file else None
+        try:
+            archive = await collect_project_archive(db, project, note_owner_id=user.id, writer=writer)
+            if not writer:
+                return _download(await asyncio.to_thread(backup_json, archive),
+                                 "application/json; charset=utf-8", f"{project.title}-墨枢备份.json")
+            length = await asyncio.to_thread(writer.finish, archive)
+        finally:
+            if writer:
+                writer.archive.close()
+    except (BackupLimit, BackupChanged) as exc:
+        if file:
+            file.close()
+        if isinstance(exc, BackupChanged):
+            raise HTTPException(409, detail={"code": "BACKUP_CHANGED"}) from exc
+        raise HTTPException(413, detail={"code": "BACKUP_TOO_LARGE"}) from exc
+    except BaseException:
+        if file:
+            file.close()
+        raise
+
+    def chunks():
+        with file:
+            while part := file.read(256 * 1024):
+                yield part
+
+    name = quote(f"{project.title}-墨枢备份.zip", safe="")
+    return StreamingResponse(chunks(), media_type="application/zip", headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+        "Content-Length": str(length),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.post("/restore-bundle", response_model=ProjectOut, status_code=201)
+async def restore_bundle(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectOut:
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/zip":
+        raise HTTPException(415, detail={"code": "EXPECTED_BACKUP_BUNDLE"})
+    with spool() as file:
+        size = 0
+        async for block in request.stream():
+            size += len(block)
+            if size > MAX_BACKUP_BYTES:
+                raise HTTPException(413, detail={"code": "BACKUP_TOO_LARGE"})
+            await asyncio.to_thread(file.write, block)
+        try:
+            with zipfile.ZipFile(file, "r") as archive:
+                bundle = await asyncio.to_thread(BundleReader, archive)
+                project = await restore_project_backup(db, bundle.manifest, user.id, bundle=bundle)
+        except BackupLimit as exc:
+            await db.rollback()
+            raise HTTPException(413, detail={"code": "BACKUP_TOO_LARGE"}) from exc
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, KeyError,
+                AttributeError, RecursionError, OverflowError, TypeError, ValueError, DataError, IntegrityError) as exc:
+            await db.rollback()
+            raise HTTPException(422, detail={"code": "INVALID_BACKUP"}) from exc
+    return await _project_out(db, project, frozenset(ProjectPermission))
 
 
 @router.post("/restore-backup", response_model=ProjectOut, status_code=201)
@@ -97,7 +165,7 @@ async def restore_backup(
 ) -> ProjectOut:
     try:
         project = await restore_project_backup(db, payload, user.id)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, KeyError, OverflowError, AttributeError, DataError, IntegrityError) as error:
         await db.rollback()
-        raise HTTPException(status_code=422, detail={"code": "INVALID_BACKUP", "reason": str(error)}) from error
+        raise HTTPException(status_code=422, detail={"code": "INVALID_BACKUP"}) from error
     return await _project_out(db, project, frozenset(ProjectPermission))

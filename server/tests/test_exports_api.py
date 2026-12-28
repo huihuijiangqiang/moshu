@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import func, select
 
 from db.models_codex import CodexAlias, CodexEntry
-from db.models_core import Chapter, ChapterBody, Project, ProjectNote, Volume
+from db.models_core import Chapter, ChapterBody, ChapterVersion, Project, ProjectNote, Volume
 
 
 async def _seed_export_project(db, make_user, make_project, make_chapter):
@@ -52,6 +52,72 @@ async def _seed_export_project(db, make_user, make_project, make_chapter):
         ]
     )
     await db.commit()
+
+
+async def test_bundle_roundtrip_limits_history_before_loading_and_preserves_current_body(
+    app_client, async_db_session, make_user, make_project, make_chapter, auth_headers, monkeypatch,
+):
+    await _seed_export_project(async_db_session, make_user, make_project, make_chapter)
+    for rev in range(1, 53):
+        async_db_session.add(ChapterVersion(
+            chapter_id="export_ch1", rev=rev, trigger="manual", content_html=f"<p>第{rev}版</p>",
+            content_json={"type": "doc", "content": [{"text": "旧稿" + str(rev)}]},
+        ))
+    await async_db_session.commit()
+    headers = auth_headers("export_owner")
+    path = "/projects/export_project/backup"
+    monkeypatch.setattr("services.backup_bundle.MAX_JSON_BYTES", 16)
+    rejected = await app_client.get(path, headers=headers)
+    assert rejected.status_code == 413
+    reply = await app_client.get(path + "?format=zip", headers=headers)
+    assert reply.status_code == 200 and reply.headers["cache-control"] == "private, no-store"
+    assert int(reply.headers["content-length"]) == len(reply.content)
+    with zipfile.ZipFile(io.BytesIO(reply.content)) as z:
+        assert z.testzip() is None
+        manifest = json.loads(z.read("manifest.json"))
+        assert len(manifest["project_notes"]) == 1
+        assert "不应进入" not in str(manifest)
+        assert "_version_id" not in str(manifest)
+        assert "content_json" not in str(manifest)
+        assert [v["rev"] for v in manifest["chapters"][0]["versions"]] == list(range(3, 53))
+        assert json.loads(z.read("chapters/1/versions/0.json"))["content_html"] == "<p>第3版</p>"
+        assert json.loads(z.read("chapters/2/body.json"))["content_json"] == {"type": "doc"}
+    restored = await app_client.post("/projects/restore-bundle", content=reply.content,
+                                     headers={**headers, "Content-Type": "application/zip"})
+    assert restored.status_code == 201
+    chapter = await async_db_session.scalar(
+        select(Chapter).where(Chapter.project_id == restored.json()["id"]).order_by(Chapter.idx)
+    )
+    body = await async_db_session.get(ChapterBody, chapter.id)
+    assert body.rev == 3 and "契书" in body.content_html
+    versions = (await async_db_session.scalars(
+        select(ChapterVersion).where(ChapterVersion.chapter_id == chapter.id).order_by(ChapterVersion.rev)
+    )).all()
+    assert len(versions) == 50 and versions[-1].content_json["content"][0]["text"] == "旧稿52"
+    assert chapter.id != "export_ch1"
+
+
+async def test_bundle_validates_manifest_and_rolls_back_incomplete_contents(
+    app_client, async_db_session, make_user, make_project, make_chapter, auth_headers,
+):
+    await _seed_export_project(async_db_session, make_user, make_project, make_chapter)
+    headers = auth_headers("export_owner")
+    path = "/projects/export_project/backup?format=zip"
+    denied = await app_client.get(path, headers=auth_headers("export_outsider"))
+    assert denied.status_code == 403
+    reply = await app_client.get(path, headers=headers)
+    with zipfile.ZipFile(io.BytesIO(reply.content)) as source:
+        entries = {name: source.read(name) for name in source.namelist()}
+    for data in [dict(entries, extra=b"unexpected"), {"manifest.json": entries["manifest.json"]},
+                 {**entries, "chapters/2/body.json": b"{}"}]:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as invalid:
+            for name, value in data.items():
+                invalid.writestr(name, value)
+        response = await app_client.post("/projects/restore-bundle", content=buffer.getvalue(),
+            headers={**auth_headers("export_owner"), "Content-Type": "application/zip"})
+        assert response.status_code == 422
+        assert (await async_db_session.scalar(select(func.count(Project.id)))) == 1
 
 
 async def test_txt_export_reads_every_body_from_database(
