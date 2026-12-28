@@ -6,7 +6,7 @@ surface lexical evidence and leave the final judgement to the author.
 """
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any
 
 _COMMON_BIGRAMS = {
@@ -115,12 +115,24 @@ _EXPOSITION_LOOP_MARKERS = (
 _DRAMATIC_MOTIFS: dict[str, tuple[str, ...]] = {
     "求见受阻": ("求见", "通报", "递状", "等通知", "按规矩", "不能接", "进不了", "回去吧"),
     "账证核验": ("账册", "核验", "复核", "登记", "凭据", "文书", "副本", "签字"),
-    "利益谈判": ("谈判", "条件", "筹码", "交换", "承诺", "保证书", "答应", "反悔"),
-    "追逐抓捕": ("追上", "追来", "抓住", "抓走", "绑住", "堵住", "逃走", "黑衣人"),
-    "潜入转移": ("混进", "潜入", "藏在", "侧门", "小巷", "出城", "进城", "转移"),
-    "公开对峙": ("当众", "围观", "公堂", "对质", "质问", "众人", "围住", "喝道"),
+    "利益谈判": ("谈判", "开价", "开条件", "提条件", "筹码", "交换条件", "还价", "让步", "反悔"),
+    "追逐抓捕": ("追上", "追来", "追兵", "抓走", "绑住", "堵住去路", "追捕", "逃走", "缉拿"),
+    "潜入转移": ("混进", "潜入", "乔装", "偷渡", "暗道", "转移目标", "绕过守卫", "溜进"),
+    "公开对峙": ("当众", "围观", "公堂", "对质", "质问", "公开指控", "作证", "当面揭穿"),
     "关系决裂": ("背叛", "决裂", "失信", "不再相信", "断绝", "出卖", "反目", "翻脸"),
-    "资源危机": ("断粮", "被毁", "烧毁", "抢粮", "扣粮", "绝收", "银子用尽", "只剩"),
+    "资源危机": ("断粮", "被毁", "烧毁", "抢粮", "扣粮", "绝收", "银子用尽", "告罄", "耗尽"),
+}
+_MOTIF_CLUSTERS = {
+    "证物揭示": (
+        ("照片", "相片", "合影", "底片", "全家福", "信封", "手稿", "档案", "借据", "回执", "存根", "字条"),
+        ("露出", "揭开", "翻过", "翻到", "摊开", "背面", "背后", "压住", "撕开", "抹掉", "刮开"),
+        ("印章", "钢印", "私章", "印记", "签名", "名字", "姓名", "落款", "那行字", "笔迹", "人脸", "那张脸"),
+    ),
+    "故障营救": (
+        ("断裂", "断了", "断开", "脱落", "卡死", "卡住", "失灵", "失效", "失控", "漏气", "断电", "断氧"),
+        ("拽住", "拉住", "抱住", "拖出", "托住", "接住", "救生", "救援", "背起", "抢修", "抢救"),
+        ("冲出", "逃出", "爬出", "脱险", "跳下", "跳出", "撤离", "逃走", "逃生", "离开", "带走"),
+    ),
 }
 _ABSTRACT_CONTRACT_MARKERS = (
     "下一章", "下章", "具体决定", "必须回应", "留下后果", "推进收束", "完成阶段",
@@ -810,6 +822,71 @@ def _ending_hook_evidence(text: str) -> dict[str, Any]:
     }
 
 
+_DIALOGUE = re.compile(r'“[^“”\n]{1,512}”|「[^「」\n]{1,512}」|"[^"\n]{1,512}"')
+_ADDRESS = re.compile(r"您|阁下|殿下|大人|陛下|长官|师父|师傅|老师|老板|公子|小姐")
+
+
+def _dialogue_repetition(text: str) -> list[str]:
+    """Flag concentration within quoted speech only. No speaker attribution is inferred."""
+    lines = [match.group()[1:-1].strip() for match in _DIALOGUE.finditer(text)]
+    letters = sum(len(line) for line in lines)
+    if len(lines) < 16 or letters < 220:
+        return []
+    counts: Counter[str] = Counter()
+    openers: Counter[str] = Counter()
+    for line in lines:
+        counts.update(sorted(set(_ADDRESS.findall(line))))
+        if len(line) >= 6 and re.fullmatch(r"[\u3400-\u9fff]{3}", line[:3]):
+            openers[line[:3]] += 1
+    evidence = []
+    for word, n in counts.most_common(1):
+        if n >= 12 and n * 10 >= 3 * len(lines):
+            uses = sum(line.count(word) for line in lines)
+            if uses * 1000 >= 18 * letters:
+                evidence.append(f"称谓“{word}”共 {uses} 次，涉及 {n}/{len(lines)} 段对白")
+    for phrase, n in openers.most_common(1):
+        if n >= 8 and n * 4 >= len(lines):
+            evidence.append(f"有 {n}/{len(lines)} 段对白以“{phrase}”开头")
+    return evidence
+
+
+def _clustered_motifs(visible: str) -> list[tuple[str, int, list[str]]]:
+    result = []
+    # A photo, an imprint and an action in unrelated scenes do not form a
+    # discovery. Use bounded overlapping windows, never a chapter-wide union.
+    for name, groups in _MOTIF_CLUSTERS.items():
+        if not all(any(word in visible for word in group) for group in groups):
+            continue
+        for start in range(0, len(visible), 120):
+            window = visible[start:start + 240]
+            hits = [next((word for word in group if word in window), "") for group in groups]
+            if all(hits):
+                result.append((name, len(hits) * 2, hits))
+                break
+    return result
+
+
+_OPENING_DANGER = re.compile(
+    r"(?<![没未不])(?:开了炮|遭到炮击|炸开了|(?:砸|塌|压|合|咬)了?下来|撞了上来|扑了上来|中了一枪|倒在血泊|"
+    r"被[^。！？]{0,12}(?:压住|扼住|击中|拖走|卷走)|(?:勒住|套住|扣住|卡住|夹住|揪住)[^。！？]{0,12}(?:手|脚|腿|脖|颈|领|喉)|"
+    r"一脚踹|眼前一黑|一头撞|断成两截|刀尖[^。！？]{0,6}抵|猛地[^。！？]{0,8}(?:一沉|一翻|一歪|一滑)|"
+    r"迎面(?:飞|砸|撞)|(?:贴着|擦过)[^。！？]{0,6}(?:头顶|耳边|后脑勺))"
+)
+_INTERRUPTION = re.compile(
+    r"(?:刚(?!才)|正要|正打算|还没|话音刚落)[^。！？]{1,28}[，。]"
+    r"[^。！？]{0,25}(?:就(?:拦|被|塌|合|叫|套|扑|勒|响)|猛地|忽然|突然|一声|迎面|咔嚓|轰然|砰)"
+)
+
+
+def _opening_type(visible: str) -> str:
+    first = visible[:100]
+    if _INTERRUPTION.search(first):
+        return "动作被打断"
+    if _OPENING_DANGER.search(first) or _DANGER_IN_MOTION.search(first):
+        return "险情突发"
+    return ""
+
+
 def extract_dramatic_fingerprint(text: str) -> dict[str, Any]:
     """Extract bounded structure signals from accepted prose.
 
@@ -818,12 +895,13 @@ def extract_dramatic_fingerprint(text: str) -> dict[str, Any]:
     chapters replay the same access, verification, or capture scene.
     """
     visible = re.sub(r"\s+", "", text or "")
-    scored: list[tuple[str, int, list[str]]] = []
+    scored = _clustered_motifs(visible)
     for name, markers in _DRAMATIC_MOTIFS.items():
         hits = [marker for marker in markers if marker in visible]
+        if len(hits) < 2:
+            continue
         score = sum(min(3, visible.count(marker)) for marker in hits)
-        if score >= 2:
-            scored.append((name, score, hits[:6]))
+        scored.append((name, score, hits[:6]))
     scored.sort(key=lambda item: (-item[1], item[0]))
     hook = _ending_hook_evidence(visible)
     if hook["abstractEnding"]:
@@ -857,6 +935,8 @@ def extract_dramatic_fingerprint(text: str) -> dict[str, Any]:
             for name, score, hits in scored[:3]
         ],
         "hookType": hook_type,
+        "openingType": _opening_type(visible),
+        "dialogueRepetition": bool(_dialogue_repetition(text or "")),
     }
 
 
@@ -876,6 +956,27 @@ def _recent_chapter_similarity_checks(
     if not comparable:
         return []
     checks: list[dict[str, Any]] = []
+    opening = current.get("openingType")
+    nearby = [
+        item for item in comparable[-5:] if item["bodyFingerprint"].get("openingType") == opening
+    ]
+    if opening and len(nearby) >= 2:
+        checks.append({
+            "id": "quality.recent_opening_repetition",
+            "checkType": "quality",
+            "sourceType": "quality",
+            "sourceId": None,
+            "label": "开场方式重复",
+            "status": "author_review",
+            "severity": "info",
+            "message": "近期多章用同一方式起笔。可从上次冲突留下的决定、误解或损失切入，避免每章重开险情。",
+            "expected": [],
+            "evidence": [
+                f"开场方式：{opening}",
+                "近期同类：" + "、".join(f"第{item.get('chapterIndex')}章" for item in nearby),
+                "本章开头：" + text.strip()[:100],
+            ],
+        })
     dominant = str(current.get("dominantMotif") or "")
     current_motifs = set(current.get("motifs") or [])
     repeated = [
@@ -887,7 +988,9 @@ def _recent_chapter_similarity_checks(
     previous_motifs = set(previous["bodyFingerprint"].get("motifs") or [])
     adjacent_overlap = len(current_motifs & previous_motifs)
     same_adjacent_engine = bool(dominant) and previous["bodyFingerprint"].get("dominantMotif") == dominant
-    if dominant and (len(repeated) >= 2 or (same_adjacent_engine and adjacent_overlap >= 2)):
+    if dominant and (
+        len(repeated) >= 2 or (same_adjacent_engine and (adjacent_overlap >= 2 or dominant in _MOTIF_CLUSTERS))
+    ):
         chapter_labels = [
             f"第{item.get('chapterIndex')}章《{item.get('chapterTitle', '')}》"
             for item in repeated[-3:]
@@ -901,11 +1004,11 @@ def _recent_chapter_similarity_checks(
                 "label": "近期章节结构重复",
                 "status": "author_review",
                 "severity": "warning",
-                "message": "候选稿与近期章节复用了同一主要戏剧机制；请更换冲突载体、破局方式或人物代价后再采纳。",
+                "message": "近期正文多次出现相似的行动组合，请核对此处有无新的因果或人物选择。承接上章时可保留必要的重复。",
                 "expected": [],
                 "evidence": [
                     f"本章主要机制：{dominant}",
-                    "共同机制：" + "、".join(sorted(current_motifs & previous_motifs)),
+                    "本章线索：" + "、".join(current["motifEvidence"][0]["markers"]),
                     "近期同类：" + "、".join(chapter_labels),
                 ],
             }
@@ -984,11 +1087,10 @@ def _structural_quality_checks(text: str, *, is_chapter: bool, choice_planned: b
         return []
     visible = re.sub(r"\s+", "", text)
     opening = visible[:300]
-    danger = re.search(
-        r"(?<![没未不])(?:开了炮|遭到炮击|炸开了|砸下来|砸了下来|塌了下来|撞了上来|扑了上来|"
-        r"中了一枪|倒在血泊|被[^。！？]{0,12}(?:压住|扼住|击中|拖走|卷走))", opening
+    danger = _OPENING_DANGER.search(opening) or _DANGER_IN_MOTION.search(opening)
+    opening_pressure = bool(danger or _INTERRUPTION.search(opening)) or any(
+        marker in opening for marker in (*_HOOK_PRESSURE_MARKERS, *_TURN_MARKERS)
     )
-    opening_pressure = bool(danger) or any(marker in opening for marker in (*_HOOK_PRESSURE_MARKERS, *_TURN_MARKERS))
     decision, cost, excerpt = _choice_with_consequence(visible)
     loop_hits = [marker for marker in _EXPOSITION_LOOP_MARKERS if visible.count(marker) >= 2]
     checks = [
@@ -1206,6 +1308,19 @@ def assess_draft_coverage(prompt_coverage: dict[str, Any] | None, content: str) 
             "evidence": [content[max(0, match.start() - 16):match.end() + 40] for match in meta_matches[:3]],
         })
     checks.extend(_narrative_vitality_checks(content))
+    if prompt_coverage.get("task") == "chapter" and (dialogue := _dialogue_repetition(content or "")):
+        checks.append({
+            "id": "quality.dialogue_repetition",
+            "checkType": "quality",
+            "sourceType": "quality",
+            "sourceId": None,
+            "label": "对白称谓与起句",
+            "status": "author_review",
+            "severity": "info",
+            "message": "请核对不同人物是否共用一种称呼和开场白。可按身份、亲疏和当下目的调整，有意的口头禅可保留。",
+            "expected": [],
+            "evidence": dialogue,
+        })
     checks.extend(_dramatic_contract_checks(content, prompt_coverage))
     checks.extend(_recent_chapter_similarity_checks(content, prompt_coverage))
     if prompt_coverage.get("continuityReference"):

@@ -736,3 +736,52 @@ def test_hook_fingerprint_prefers_relationship_threat_over_incidental_countdown(
     fingerprint = extract_dramatic_fingerprint(text)
 
     assert fingerprint["hookType"] == "关系威胁"
+
+
+def test_dialogue_reports_measured_honorifics_and_openings_without_attributing_speakers():
+    line = "“您明天回来的时候能带一点树苗吗？”"
+    text = line * 25
+    fingerprint = extract_dramatic_fingerprint(text)
+    assert fingerprint["dialogueRepetition"] is True
+    check = _chapter_checks(text)["quality.dialogue_repetition"]
+    assert check["severity"] == "info"
+    assert "25/25" in check["evidence"][0]
+    assert "您明天" in check["evidence"][1]
+    for fragment in (line * 4, line[1:-1] * 40):
+        assert "quality.dialogue_repetition" not in _chapter_checks(fragment)
+    assert "quality.dialogue_repetition" not in _chapter_checks(text, task="polish")
+    varied = "".join(f"「{i}号船，我听见你们的声音了。」" for i in range(50))
+    assert "quality.dialogue_repetition" not in _chapter_checks(varied)
+
+
+def test_repeated_background_terms_do_not_label_the_chapter_as_a_chase_or_negotiation():
+    text = "根据天气条件，他答应只抓住扶手。车上只剩两个人。" * 48
+    fingerprint = extract_dramatic_fingerprint(text)
+    assert not {"追逐抓捕", "利益谈判", "资源危机"} & set(fingerprint["motifs"])
+
+
+def test_similar_discovery_or_rescue_mechanisms_keep_evidence_and_trigger_adjacent_review():
+    for first, second, motif in (
+        ("她翻过合影，读到背面的签名。", "他撕开信封，露出陌生的印章。", "证物揭示"),
+        ("车轮卡住，男人抱住小狗跳出车厢。", "缆绳断裂，她拉住妹妹逃出木屋。", "故障营救"),
+    ):
+        fingerprint = extract_dramatic_fingerprint(first)
+        assert fingerprint["dominantMotif"] == motif
+        assert len(fingerprint["motifEvidence"][0]["markers"]) == 3
+        recent = [{"chapterIndex": 3, "bodyFingerprint": fingerprint}]
+        check = _chapter_checks(second, recentDramaticPatterns=recent)["quality.recent_chapter_repetition"]
+        assert motif in check["evidence"][0] and "本章线索" in check["evidence"][1]
+    disjoint = "她看着一张相片。" + "雨越下越紧。" * 60 + "她翻过陶碗，露出母亲的名字。"
+    assert "证物揭示" not in extract_dramatic_fingerprint(disjoint)["motifs"]
+
+
+def test_two_recent_interrupted_openings_signal_a_pattern_without_making_calm_transitions_a_threat():
+    text = "他刚捧起水壶，突然一声巨响。" + "落雪停在他肩上。" * 42
+    fingerprint = extract_dramatic_fingerprint(text)
+    assert fingerprint["openingType"] == "动作被打断"
+    assert extract_dramatic_fingerprint("他刚放下碗，就去洗衣服了。")["openingType"] == ""
+    recent = [{"chapterIndex": i, "bodyFingerprint": fingerprint} for i in (2, 4)]
+    for sample, expected in ((recent[:1], False), (recent, True)):
+        prompt = {"task": "chapter", "checks": [], "recentDramaticPatterns": sample}
+        report = assess_draft_coverage(prompt, text)
+        assert any(check["id"] == "quality.recent_opening_repetition" for check in report["checks"]) == expected
