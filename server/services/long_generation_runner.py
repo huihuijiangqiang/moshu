@@ -245,6 +245,7 @@ async def execute_long_segment(
             provider_model=options.provider_model,
             context_mode=options.context_mode,  # type: ignore[arg-type]
             generation_scope="segment",
+            segment_author_note=options.instruction,
         )
         if not binding.matches(await current_model_binding(db, user_id=user_id, provider_model=options.provider_model)):
             return await stop("model_config_changed")

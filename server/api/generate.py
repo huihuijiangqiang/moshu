@@ -448,6 +448,8 @@ def _preview_payload(package: PromptPackage) -> dict:
             for skill in package.skills.skills
         ],
         "scene": package.skills.scene,
+        "handoffTokens": package.handoff_tokens,
+        "handoffItems": package.handoff.items,
         "coverage": package.coverage,
         "preflight": package.preflight,
         "layers": [
@@ -541,7 +543,7 @@ def _generation_response(
                 generated_words=count_generated_words(generated_prose),
                 accepted_words=0,
                 layer_report={
-                    **package.layer_report,
+                    **package.stored_report,
                     "provenance": {
                         "algorithm": PROVENANCE_ALGORITHM,
                         "paragraph_hashes": generated_paragraph_hashes(prose),
@@ -658,7 +660,7 @@ def _generation_response(
 
             generated_prose = "".join(chunks)
             prose = _merge_continuation_content(initial_content, generated_prose)
-            draft_quality = assess_draft_coverage(package.coverage, prose)
+            draft_quality = assess_draft_coverage(package.assessment_coverage, prose)
             measured = measure_generation(package, usage, generated_prose)
             completion_tokens = measured.completion_tokens
             prompt_tokens = measured.prompt_tokens
@@ -675,7 +677,7 @@ def _generation_response(
                 generated_words=count_generated_words(generated_prose),
                 accepted_words=0,
                 layer_report={
-                    **package.layer_report,
+                    **package.stored_report,
                     "draftQuality": draft_quality,
                     "metering": measured.detail,
                     "provenance": {
@@ -1638,7 +1640,11 @@ async def _draft_coverage(db: AsyncSession, draft: GenerationDraft) -> dict | No
         review_content = "\n".join(
             segment["text"] for segment in segments if segment["decision"] != "rejected"
         )
-    return assess_draft_coverage(raw if isinstance(raw, dict) else None, review_content)
+    if not isinstance(raw, dict):
+        return None
+    return assess_draft_coverage(
+        {**raw, "continuityReference": run.layer_report.get("continuityReference")}, review_content,
+    )
 
 
 def _quality_review_checks(coverage: dict | None) -> list[dict]:
