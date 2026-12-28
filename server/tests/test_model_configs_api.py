@@ -101,7 +101,7 @@ async def test_model_config_is_encrypted_masked_isolated_and_versioned(
     assert created.status_code == 200
     payload = created.json()
     assert payload["baseUrl"] == "https://gateway.example.com/v1"
-    assert payload["keyHint"] == "sk-****cret"
+    assert payload["keyHint"] == "****cret"
     assert payload["revision"] == 1
     assert payload["contextWindowTokens"] == 32_768
     assert payload["maxOutputTokens"] == 4_096
@@ -137,7 +137,7 @@ async def test_model_config_is_encrypted_masked_isolated_and_versioned(
     assert updated.json()["contextWindowTokens"] == 128_000
     assert updated.json()["maxOutputTokens"] == 16_000
     assert updated.json()["contextSafetyMarginTokens"] == 8_000
-    assert updated.json()["keyHint"] == "sk-****cret"
+    assert updated.json()["keyHint"] == "****cret"
     await async_db_session.refresh(stored)
     assert stored.context_window_tokens == 128_000
     assert stored.max_output_tokens == 16_000
@@ -238,6 +238,35 @@ async def test_model_config_rejects_non_public_or_credentialed_endpoints(
         )
         assert response.status_code == 422, endpoint
         assert response.json()["detail"]["code"] == "MODEL_ENDPOINT_NOT_ALLOWED"
+
+
+async def test_endpoint_change_requires_a_fresh_key_and_resets_the_probe(
+    app_client, async_db_session, auth_headers
+):
+    await _users(async_db_session)
+    headers = auth_headers("model_owner")
+    path = "/account/model-config"
+    base = {"baseUrl": "https://example.org/v1", "providerName": "writer", "model": "novel"}
+    created = await app_client.put(path, headers=headers, json={**base, "apiKey": "sk-personal-secret"})
+    assert created.status_code == 200
+    app.dependency_overrides[get_model_config_probe] = lambda: SuccessfulProbe()
+    try:
+        tested = await app_client.post(path + "/test", headers=headers, json={"revision": 1})
+        assert tested.json()["capabilities"]
+    finally:
+        app.dependency_overrides.pop(get_model_config_probe, None)
+    update = {**base, "baseUrl": "https://second.example.org/v1", "revision": 1}
+    denied = await app_client.put(path, headers=headers, json=update)
+    assert denied.status_code == 422
+    assert denied.json()["detail"]["code"] == "MODEL_NEW_ENDPOINT_KEY_REQUIRED"
+    assert (await app_client.get(path, headers=headers)).json() == tested.json()
+    changed = await app_client.put(path, headers=headers, json={**update, "apiKey": "secret42"})
+    assert changed.status_code == 200
+    assert changed.json()["keyHint"] == "****42"
+    assert changed.json()["lastTestStatus"] == "untested"
+    assert changed.json()["capabilities"] == {}
+    assert changed.json()["lastTestedAt"] is None
+    assert changed.json()["revision"] == 2
 
 
 async def test_model_config_probe_and_delete_use_current_revision(

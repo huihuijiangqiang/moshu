@@ -80,22 +80,27 @@ def decrypt_api_key(value: str, *, user_id: str, config_id: str) -> str:
 
 def api_key_hint(value: str) -> str:
     secret = value.strip()
-    prefix = secret[:3] if len(secret) >= 3 else "key"
-    return f"{prefix}****{secret[-4:]}"
+    tail = secret[-4:] if len(secret) >= 16 else secret[-2:]
+    return f"****{tail}"
 
 
 def normalize_public_base_url(value: str) -> str:
     raw = value.strip()
     if len(raw) > 1000:
         raise InvalidModelEndpointError("endpoint is too long")
-    parsed = urlsplit(raw)
+    if any(ch.isspace() or ord(ch) < 32 or ch == "\\" for ch in raw):
+        raise InvalidModelEndpointError("invalid endpoint characters")
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise InvalidModelEndpointError("invalid endpoint") from exc
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise InvalidModelEndpointError("only public HTTPS endpoints are allowed")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
         raise InvalidModelEndpointError("endpoint credentials, query, and fragment are not allowed")
 
     hostname = parsed.hostname.rstrip(".").lower()
-    if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
+    if not hostname or "%" in hostname or hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
         raise InvalidModelEndpointError("local endpoints are not allowed")
     try:
         address = ipaddress.ip_address(hostname)
@@ -109,6 +114,8 @@ def normalize_public_base_url(value: str) -> str:
     except ValueError as exc:
         raise InvalidModelEndpointError("invalid endpoint port") from exc
     netloc = f"[{hostname}]" if address and address.version == 6 else hostname
+    if port == 0:
+        raise InvalidModelEndpointError("invalid endpoint port")
     if port is not None:
         netloc += f":{port}"
     path = "/" + parsed.path.strip("/") if parsed.path.strip("/") else ""

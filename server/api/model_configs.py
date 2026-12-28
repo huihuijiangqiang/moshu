@@ -111,7 +111,8 @@ def _payload(config: UserModelConfig | None) -> dict:
         "contextWindowTokens": config.context_window_tokens,
         "maxOutputTokens": config.max_output_tokens,
         "contextSafetyMarginTokens": config.context_safety_margin_tokens,
-        "keyHint": config.api_key_hint,
+        # Older hints included a prefix even for very short credentials.
+        "keyHint": config.api_key_hint if config.api_key_hint.startswith("****") else "****" + config.api_key_hint[-2:],
         "enabled": config.enabled,
         "revision": config.revision,
         "lastTestStatus": config.last_test_status,
@@ -124,7 +125,7 @@ def _payload(config: UserModelConfig | None) -> dict:
 async def _owned_config(db: AsyncSession, user_id: str, *, lock: bool = False) -> UserModelConfig | None:
     query = select(UserModelConfig).where(UserModelConfig.user_id == user_id)
     if lock:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     return await db.scalar(query)
 
 
@@ -191,6 +192,8 @@ async def save_model_config(
     else:
         if request.revision != config.revision:
             raise _conflict(config)
+        if request.api_key is None and base_url != config.base_url:
+            raise HTTPException(status_code=422, detail={"code": "MODEL_NEW_ENDPOINT_KEY_REQUIRED"})
         config.provider_name = provider_name
         config.base_url = base_url
         config.model = model
@@ -210,6 +213,7 @@ async def save_model_config(
         config.last_test_status = "untested"
         config.last_tested_at = None
         config.last_error_code = None
+        config.capabilities = {}
     await db.commit()
     await db.refresh(config)
     return _payload(config)
@@ -228,11 +232,12 @@ async def test_model_config(
     if request.revision != config.revision:
         raise _conflict(config)
 
+    tested_id = config.id
     result = await probe.test(config)
     current = await _owned_config(db, user.id, lock=True)
     if current is None:
         raise HTTPException(status_code=404, detail={"code": "MODEL_CONFIG_NOT_FOUND"})
-    if current.revision != request.revision:
+    if current.id != tested_id or current.revision != request.revision:
         raise _conflict(current)
     current.last_test_status = "ok" if result.ok else "failed"
     current.last_error_code = None if result.ok else result.code
