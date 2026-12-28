@@ -8,6 +8,7 @@ from sqlalchemy import select
 import api.generate as generate_module
 from api.generate import (
     ChapterGenerationRequest,
+    _continuation_tail,
     _merge_continuation_content,
     _quality_review_checks,
     generate_chapter,
@@ -93,6 +94,13 @@ def test_continuation_merge_keeps_distinct_paragraphs_separate():
         "第一段已经完成。\n最后一段停在这里。",
         "沈禾推开粮铺的门。",
     ) == "第一段已经完成。\n最后一段停在这里。\n沈禾推开粮铺的门。"
+
+
+def test_continuation_merges_partial_sentence_and_limits_unbroken_tail():
+    assert _merge_continuation_content("她用左手", "\n端起碗。") == "她用左手端起碗。"
+    assert _merge_continuation_content("“不。”", "她走了。") == "“不。”\n她走了。"
+    assert _merge_continuation_content("半句话", "  ") == "半句话"
+    assert _continuation_tail("前文。\n" + "中" * 20000 + "断点") == "中" * 11998 + "断点"
 
 
 def test_quality_review_checks_only_block_unresolved_warning_signals():
@@ -995,11 +1003,13 @@ async def test_partial_provider_failure_keeps_recoverable_candidate(
     assert accepted.json()["content"] == draft.content_text
 
 
+@pytest.mark.parametrize("kind", ["chapter", "inline"])
 async def test_failed_draft_can_continue_from_tail_without_replacing_body(
     app_client,
     async_db_session,
     seed_project,
     auth_headers,
+    kind,
 ):
     await seed_project(user_id="continue_writer", project_id="continue_novel", chapter_ids=("continue_ch",))
     async_db_session.add(
@@ -1015,7 +1025,7 @@ async def test_failed_draft_can_continue_from_tail_without_replacing_body(
         user_id="continue_writer",
         project_id="continue_novel",
         chapter_id="continue_ch",
-        kind="chapter",
+        kind=kind,
         status="failed",
         content_text="第一段已经完成。\n最后一段停在这里。",
         generated_words=20,
@@ -1031,7 +1041,10 @@ async def test_failed_draft_can_continue_from_tail_without_replacing_body(
         response = await app_client.post(
             "/generate/drafts/draft_continue/continue",
             headers=auth_headers("continue_writer"),
-            json={"targetWords": 800, "model": "basic"},
+            json={
+                "targetWords": 1500, "model": "basic", "modelId": "auto",
+                "instruction": "收束" * 1000, "contextMode": "standard",
+            },
         )
     finally:
         app.dependency_overrides.pop(get_generation_gateway, None)
@@ -1044,11 +1057,20 @@ async def test_failed_draft_can_continue_from_tail_without_replacing_body(
     )).scalar_one()
     assert generated.request_summary["continuationOfDraftId"] == "draft_continue"
     assert generated.request_summary["continuationTailChars"] > 0
+    assert generated.kind == kind
+    assert events[-2]["mergedContent"] == generated.content_text
+    assert generated.request_summary["modelId"] == fake.packages[0].model_id == "auto"
+    assert generated.request_summary["contextMode"] == "standard"
+    assert generated.request_summary["instruction"] == "收束" * 1000
+    assert generated.request_summary["targetWords"] == 1500
     assert generated.content_text == (
         "第一段已经完成。\n最后一段停在这里。\n沈禾推开粮铺的门。周掌柜抬眼看她。"
     )
     continuation_run = await async_db_session.get(GenerationRun, generated.run_id)
     assert continuation_run is not None
+    assert continuation_run.task_type == kind
+    assert continuation_run.completion_tokens == 18
+    assert (await async_db_session.get(ChapterBody, "continue_ch")).content_html == "<p>正文原有内容。</p>"
     assert generated.generated_words > continuation_run.generated_words
     assert "最后一段停在这里。" in fake.packages[0].messages[1]["content"]
     assert "绝不要复述" in fake.packages[0].messages[1]["content"]

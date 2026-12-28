@@ -216,6 +216,7 @@ class GenerationService:
         provider_model: str | None = None,
         context_mode: ContextMode = "smart",
         generation_scope: Literal["chapter", "segment"] = "chapter",
+        continuation_tail: str = "",
     ) -> PromptPackage:
         segment_mode = generation_scope == "segment"
         task = "segment" if segment_mode else TASK_MAP.get(action or "", "chapter")
@@ -381,7 +382,19 @@ class GenerationService:
             {"nodes": list(chapter.outline or [])},
         )
 
-        if segment_mode:
+        if continuation_tail:
+            current_instruction = (
+                "从已保存候选的断点接着写。以下仅是候选末尾，前面可能还有正文。"
+                "若末句不完整，先紧接最后一个字补完这句话，不要另起一段。"
+                "绝不要复述、改写或重新输出已有文字，保持人物、时间、事实和语气连续。\n"
+                + _reference_block("continuation_tail", continuation_tail)
+            )
+            if task == "chapter":
+                current_instruction += (
+                    f"\n只输出约{target_words}字的新增正文。完成剩余章纲并收束本章，"
+                    "不要重演已发生的场景，也不要重新开篇。"
+                )
+        elif segment_mode:
             current_instruction = (
                 f"为当前长篇分段生成约{target_words}字正文。只完成当前分段任务，"
                 "承接已给出的前情，从当前状态推进一次具体行动和后果；不要重复前文，"

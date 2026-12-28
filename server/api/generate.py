@@ -303,6 +303,8 @@ async def _prepare(
     request: ChapterGenerationRequest,
     user: User,
     db: AsyncSession,
+    *,
+    continuation_tail: str = "",
 ) -> PromptPackage:
     chapter, project = await _load_scope(request.chapter_id, user, db, ProjectPermission.GENERATE)
     service = GenerationService(db)
@@ -310,6 +312,8 @@ async def _prepare(
     kwargs = request.model_dump(by_alias=False)
     kwargs.pop("chapter_id")
     provider_model = kwargs.pop("provider_model", None)
+    if continuation_tail:
+        kwargs["continuation_tail"] = continuation_tail
     if isinstance(request, InlineGenerationRequest):
         kwargs.update(
             action=request.action,
@@ -623,6 +627,7 @@ def _generation_response(
                     "runId": run.id,
                     "draftId": draft.id,
                     "generatedWords": run.generated_words,
+                    **({"mergedContent": prose} if initial_content else {}),
                     "usage": {
                         "promptTokens": prompt_tokens,
                         "completionTokens": completion_tokens,
@@ -1571,7 +1576,7 @@ async def _load_draft(draft_id: str, user: User, db: AsyncSession, *, lock: bool
 
 
 def _continuation_tail(content: str, *, max_chars: int = 12000) -> str:
-    """Keep complete paragraphs only so a resumed request has a stable seam."""
+    """Keep the checkpoint, including any partial final sentence, within budget."""
     paragraphs = [
         item.strip()
         for item in content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -1584,7 +1589,7 @@ def _continuation_tail(content: str, *, max_chars: int = 12000) -> str:
             break
         selected.append(paragraph)
         size += len(paragraph) + 1
-    return "\n".join(reversed(selected))
+    return "\n".join(reversed(selected))[-max_chars:]
 
 
 def _merge_continuation_content(prefix: str, generated: str) -> str:
@@ -1595,6 +1600,8 @@ def _merge_continuation_content(prefix: str, generated: str) -> str:
         return prefix
     left = prefix.rstrip()
     right = generated.lstrip()
+    if not right:
+        return prefix
     upper = min(1000, len(left), len(right))
     overlap = next(
         (size for size in range(upper, 1, -1) if left.endswith(right[:size])),
@@ -1602,7 +1609,10 @@ def _merge_continuation_content(prefix: str, generated: str) -> str:
     )
     if overlap:
         return left + right[overlap:]
-    return f"{left}\n{right}"
+    # A checkpoint is a character count, not a paragraph boundary.
+    if left.endswith(("。", "！", "？", "…", "!", "?", ".", "”", "’", "」", "』")):
+        return f"{left}\n{right}"
+    return left + right
 
 
 @router.post("/drafts/{draft_id}/continue")
@@ -1644,28 +1654,16 @@ async def continue_draft(
     if not tail:
         raise HTTPException(status_code=409, detail={"code": "DRAFT_NOT_CONTINUABLE"})
     source_hash = hashlib.sha256(draft.content_text.encode("utf-8")).hexdigest()
-    continuation_instruction = (
-        "这是一次从中断候选继续的请求。以下内容是候选末尾已经生成的完整段落。"
-        "只从最后一句之后继续，绝不要复述、改写或重新输出这些段落；保持人物、时间、事实和语气连续。"
-    )
-    if request.instruction.strip():
-        continuation_instruction += f"\n作者补充要求：{request.instruction.strip()}"
-    inline = InlineGenerationRequest(
-        chapterId=draft.chapter_id,
-        targetWords=request.target_words,
-        model=request.model,
-        useStyleProfile=request.use_style_profile,
-        dialogueDensity=request.dialogue_density,
-        contextMode=request.context_mode,
-        action="续写",
-        selectedText="",
-        nearbyText=tail,
-        instruction=continuation_instruction,
-    )
-    package = await _prepare(inline, user, db)
+    # Keep the original task for coverage, review, billing and usage reports.
+    options = request.model_dump()
+    if draft.kind == "chapter":
+        resumed = ChapterGenerationRequest(chapter_id=draft.chapter_id, **options)
+    else:
+        resumed = InlineGenerationRequest(chapter_id=draft.chapter_id, action="续写", **options)
+    package = await _prepare(resumed, user, db, continuation_tail=tail)
     _enforce_generation_preflight(package)
-    reservation = await _reserve(package, inline, user, db)
-    summary = _request_summary(inline)
+    reservation = await _reserve(package, resumed, user, db)
+    summary = _request_summary(resumed)
     summary.update(
         {
             "continuationOfDraftId": draft.id,
