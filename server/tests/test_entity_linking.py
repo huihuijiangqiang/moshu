@@ -107,6 +107,35 @@ async def test_unknown_text_resolves_to_none(codex_fixture, async_db_session):
     assert await linker.resolve(async_db_session, "proj_a", "从未出现的名字") is None
 
 
+async def test_confirmed_names_without_aliases_are_batch_linked(codex_fixture, async_db_session):
+    db = async_db_session
+    db.add_all([
+        CodexEntry(id="cx_main", project_id="proj_a", name="林舟", kind="character", description="矿工"),
+        CodexEntry(id="cx_harbour", project_id="proj_a", name="西港", kind="location", description="港口"),
+        CodexEntry(id="cx_pending", project_id="proj_a", name="西港", kind="character",
+                   description="候选人", status="pending"),
+    ])
+    await db.flush()
+    retrieval = RecordingRetrieval()
+    linker = EntityLinker(retrieval)
+    claims = [{"subject_text": " 林舟 ", "object_type": "location", "object_value": "西港"}] * 120
+    assert await linker.link_claims(db, "proj_a", claims) == [("cx_main", "cx_harbour")] * 120
+    assert await linker.resolve(db, "proj_a", "西港") == "cx_harbour"
+    assert retrieval.l3_calls == []
+
+
+async def test_ambiguous_name_is_not_guessed_but_kind_can_disambiguate(codex_fixture, async_db_session):
+    db = async_db_session
+    db.add(CodexAlias(entry_id="cx_city", alias="李长风"))
+    await db.flush()
+    retrieval = RecordingRetrieval()
+    linker = EntityLinker(retrieval)
+    assert await linker.resolve(db, "proj_a", "李长风") is None
+    assert await linker.resolve(db, "proj_a", "李长风", kinds=["location"]) == "cx_city"
+    assert await linker.resolve(db, "proj_a", "李长风", kinds=["character"]) == "cx_lee"
+    assert retrieval.l3_calls == []
+
+
 async def test_blank_text_short_circuits_without_query(codex_fixture, async_db_session):
     retrieval = RecordingRetrieval()
     linker = EntityLinker(retrieval)

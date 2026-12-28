@@ -21,9 +21,11 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Optional
 
+from sqlalchemy import select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
+from db.models_codex import CodexAlias, CodexEntry
 from services.retrieval import ConsistencyRetrieval
 from services.task_errors import task_failure
 
@@ -55,6 +57,29 @@ class LinkStats:
             "vector_failures": self.vector_failures,
             "vector_error_samples": list(self.vector_error_samples),
         }
+
+
+async def exact_name_index(
+    db: AsyncSession, project_id: str, names: set[str]
+) -> dict[str, set[tuple[str, str]]]:
+    """Batch confirmed canonical names and aliases without loading descriptions or vectors."""
+    entries: dict[str, set[tuple[str, str]]] = {}
+    scope = (CodexEntry.project_id == project_id, CodexEntry.status == "confirmed")
+    keys = sorted(names)
+    # The two branches share a bounded parameter budget on SQLite as well as PostgreSQL.
+    for offset in range(0, len(keys), 400):
+        part = keys[offset:offset + 400]
+        rows = await db.execute(union_all(
+            select(CodexEntry.name, CodexEntry.kind, CodexEntry.id)
+            .where(*scope, CodexEntry.name.in_(part)),
+            select(CodexAlias.alias, CodexEntry.kind, CodexEntry.id)
+            .select_from(CodexEntry)
+            .join(CodexAlias, CodexAlias.entry_id == CodexEntry.id)
+            .where(*scope, CodexAlias.alias.in_(part)),
+        ))
+        for label, kind, entry_id in rows:
+            entries.setdefault(label, set()).add((kind, entry_id))
+    return entries
 
 
 class EntityLinker:
@@ -95,7 +120,7 @@ class EntityLinker:
 
     @staticmethod
     def _cache_key(project_id: str, text: str, kinds: Optional[list[str]]) -> tuple:
-        normalized = unicodedata.normalize("NFC", text.strip()).lower()
+        normalized = unicodedata.normalize("NFC", text.strip())
         return (project_id, normalized, ",".join(sorted(kinds)) if kinds else None)
 
     async def resolve(
@@ -106,39 +131,8 @@ class EntityLinker:
         *,
         kinds: Optional[list[str]] = None,
     ) -> Optional[str]:
-        """解析单个文本；命中不了返回 None。"""
-        if not text or not text.strip():
-            return None
-
-        key = self._cache_key(project_id, text, kinds)
-        if key in self._cache:
-            return self._cache[key]
-
-        entry_id = await self._retrieval.resolve_entity_by_alias_l2(db, project_id, text)
-
-        if entry_id is None and self._use_vector_fallback:
-            try:
-                candidates = await self._retrieval.retrieve_similar_entities_l3(
-                    db,
-                    project_id,
-                    text,
-                    top_k=1,
-                    threshold=self._threshold,
-                    kinds=kinds,
-                )
-                entry_id = candidates[0]["entry_id"] if candidates else None
-            except Exception as exc:
-                if self._strict:
-                    raise
-                # 向量层不可用（网关故障 / 无 pgvector）时降级为「只用别名」，
-                # 但记账，避免长期静默退化。
-                self.stats.vector_failures += 1
-                if len(self.stats.vector_error_samples) < 3:
-                    self.stats.vector_error_samples.append(task_failure(exc))
-                entry_id = None
-
-        self._cache[key] = entry_id
-        return entry_id
+        """Use exactly the same project, type and ambiguity rules as chapter extraction."""
+        return (await self._resolve_many(db, project_id, [(text, kinds)]))[0]
 
     async def link_claim(
         self,
@@ -173,11 +167,15 @@ class EntityLinker:
                 item[2].append(index)
 
         unresolved: list[tuple[str, Optional[list[str]], tuple[str, str, Optional[str]], list[int]]] = []
+        names = await exact_name_index(db, project_id, {key[1] for key in pending})
         for key, (text, kinds, indexes) in pending.items():
-            entry_id = await self._retrieval.resolve_entity_by_alias_l2(
-                db, project_id, text, kinds=kinds
-            )
-            if entry_id:
+            matches = {
+                entry_id for kind, entry_id in names.get(key[1], ())
+                if not kinds or kind in kinds
+            }
+            if matches or not self._use_vector_fallback:
+                # A shared name is ambiguous. A vector guess cannot establish identity.
+                entry_id = next(iter(matches)) if len(matches) == 1 else None
                 self._cache[key] = entry_id
                 for index in indexes:
                     results[index] = entry_id
