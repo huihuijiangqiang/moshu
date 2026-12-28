@@ -65,6 +65,8 @@ async def test_txt_export_reads_every_body_from_database(
     )
 
     assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
     text = response.content.decode("utf-8")
     assert text.index("第一章 开田") < text.index("第二章 赶集")
     assert "春雨落在新田。" in text
@@ -204,6 +206,7 @@ async def test_backup_restores_a_new_owned_project_with_revisions_and_codex(
     )
 
     assert restored.status_code == 201
+    assert "manage_project" in restored.json()["permissions"]
     restored_id = restored.json()["id"]
     assert restored_id != "export_project"
     assert restored.json()["title"] == "山河账本（恢复）"

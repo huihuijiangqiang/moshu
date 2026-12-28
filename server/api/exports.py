@@ -29,7 +29,11 @@ def _download(content: bytes, media_type: str, filename: str) -> Response:
     return Response(
         content=content,
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -96,4 +100,4 @@ async def restore_backup(
     except (TypeError, ValueError) as error:
         await db.rollback()
         raise HTTPException(status_code=422, detail={"code": "INVALID_BACKUP", "reason": str(error)}) from error
-    return await _project_out(db, project)
+    return await _project_out(db, project, frozenset(ProjectPermission))

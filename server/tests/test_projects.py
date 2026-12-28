@@ -50,6 +50,14 @@ async def test_resume_only_uses_accessible_candidates_and_written_chapters(
         assert [c["id"] for c in result.json() if c.get("has_candidate")] == (
             ["two"] if user == "user_a" else []
         )
+        assert [c["id"] for c in result.json() if c.get("assigned_elsewhere")] == (
+            ["two"] if user == "writer" else []
+        )
+        detail = await app_client.get("/projects/proj_a", headers=auth_headers(user))
+        permissions = await app_client.get("/projects/proj_a/permissions", headers=auth_headers(user))
+        assert detail.json()["permissions"] == permissions.json()
+        if user == "reader":
+            assert detail.json()["permissions"] == ["view"]
     shelf = await app_client.get("/projects", headers=auth_headers("user_a"))
     assert shelf.json()[0]["last_chapter_title"] == "首章"
 

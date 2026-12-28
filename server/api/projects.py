@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import (
@@ -80,6 +80,7 @@ class ProjectOut(BaseModel):
 
     id: str
     org_id: str | None
+    permissions: list[str]
     title: str
     genre: str | None
     status: str
@@ -120,6 +121,7 @@ class ChapterListItem(BaseModel):
     outline_updated_at: str | None = None
     body_needs_revision: bool = False
     has_candidate: bool = False
+    assigned_elsewhere: bool = False
     resume: bool = False
     updated_at: str
 
@@ -407,7 +409,9 @@ async def _project_positioning(db: AsyncSession, project_id: str) -> ProjectPosi
     )
 
 
-async def _project_out(db: AsyncSession, project: Project) -> ProjectOut:
+async def _project_out(
+    db: AsyncSession, project: Project, permissions: frozenset[ProjectPermission]
+) -> ProjectOut:
     volumes_result = await db.execute(
         select(Volume)
         .where(Volume.project_id == project.id, Volume.deleted_at.is_(None))
@@ -423,6 +427,7 @@ async def _project_out(db: AsyncSession, project: Project) -> ProjectOut:
     return ProjectOut(
         id=project.id,
         org_id=project.org_id,
+        permissions=sorted(permission.value for permission in permissions),
         title=project.title,
         genre=project.genre,
         status=project.status,
@@ -762,6 +767,7 @@ async def create_project(
     return ProjectCreateOut(
         id=project.id,
         org_id=project.org_id,
+        permissions=sorted(permission.value for permission in ProjectPermission),
         title=project.title,
         genre=project.genre,
         status=project.status,
@@ -785,14 +791,14 @@ async def create_project(
 @router.get("/{project_id}", response_model=ProjectOut)
 async def get_project(
     project_id: str,
-    project: Project = Depends(verify_project_access),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    获取项目详情
-    对应前端 mock: getProject
-    """
-    return await _project_out(db, project)
+    """Return the same permissions used by the individual action endpoints."""
+    project, permissions = await get_project_permissions(project_id, user, db)
+    if ProjectPermission.VIEW not in permissions:
+        raise HTTPException(status_code=403, detail="Access denied")
+    return await _project_out(db, project, permissions)
 
 
 def _positioning_text(value: str | None) -> str:
@@ -1175,7 +1181,9 @@ async def update_project(
     db: AsyncSession = Depends(get_db),
 ) -> ProjectOut:
     """Update shelf-level project metadata without replacing story settings."""
-    project = await verify_project_permission(project_id, ProjectPermission.MANAGE_PROJECT, user, db)
+    project, permissions = await get_project_permissions(project_id, user, db)
+    if ProjectPermission.MANAGE_PROJECT not in permissions:
+        raise HTTPException(status_code=403, detail="Access denied")
     await _lock_project(db, project_id)
     changes = request.model_dump(exclude_unset=True)
     if "title" in changes:
@@ -1186,7 +1194,7 @@ async def update_project(
         setattr(project, field, value)
     _touch_project(project)
     await db.commit()
-    return await _project_out(db, project)
+    return await _project_out(db, project, permissions)
 
 
 @router.post("/{project_id}/volumes", response_model=VolumeOut, status_code=201)
@@ -1412,6 +1420,7 @@ async def list_chapters(
     if ProjectPermission.VIEW not in permissions:
         raise HTTPException(status_code=403, detail="Access denied")
     candidates: dict[str, datetime] = {}
+    assignment_lock = literal(False)
     if ProjectPermission.EDIT_BODY in permissions:
         candidate_times = (
             select(GenerationDraft.chapter_id, func.max(GenerationDraft.updated_at))
@@ -1430,10 +1439,11 @@ async def list_chapters(
                 # 与 verify_chapter_assignment 使用同一条当前分派，避免泄露其他作者的候选。
                 assigned_to = current_assignee_id(GenerationDraft.chapter_id)
                 candidate_times = candidate_times.where(func.coalesce(assigned_to, user.id) == user.id)
+                assignment_lock = func.coalesce(current_assignee_id(Chapter.id), user.id) != user.id
         candidates = dict((await db.execute(candidate_times)).all())
 
     rows = await db.execute(
-        select(Chapter, ChapterOutlineState, ChapterBody.updated_at)
+        select(Chapter, ChapterOutlineState, ChapterBody.updated_at, assignment_lock)
         .outerjoin(ChapterOutlineState, ChapterOutlineState.chapter_id == Chapter.id)
         .outerjoin(ChapterBody, ChapterBody.chapter_id == Chapter.id)
         .where(Chapter.project_id == project_id, Chapter.deleted_at.is_(None))
@@ -1442,10 +1452,12 @@ async def list_chapters(
     items: list[ChapterListItem] = []
     latest = None
     resume = None
-    for chapter, state, body_time in rows:
+    for chapter, state, body_time, assigned_elsewhere in rows:
         item = _chapter_list_item(chapter, state)
+        if assigned_elsewhere:
+            item.assigned_elsewhere = True
         items.append(item)
-        candidate_time = candidates.get(chapter.id)
+        candidate_time = None if assigned_elsewhere else candidates.get(chapter.id)
         if candidate_time:
             item.has_candidate = True
         # 修改章纲、移动分卷和预建空章都不应该覆盖真正的写作位置。
