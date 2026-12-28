@@ -632,6 +632,56 @@ async def test_prompt_preview_requires_generation_permission(
     assert response.status_code == 403
 
 
+async def test_changed_provider_blocks_preview_chapter_inline_and_continuation_before_billing(
+    app_client, async_db_session, seed_project, auth_headers
+):
+    await seed_project()
+    headers = auth_headers("user_a")
+    common = {"chapterId": "ch_a", "targetWords": 800}
+    initial = (await app_client.post("/generate/preview", headers=headers, json=common)).json()["provider"]
+    assert initial["source"] == "platform"
+    settings = {
+        "providerName": "个人配置", "baseUrl": "https://gateway.example.com/v1",
+        "model": "model-a", "apiKey": "test-only-credential", "enabled": True, "revision": 0,
+    }
+    configured = await app_client.put("/account/model-config", headers=headers, json=settings)
+    assert configured.status_code == 200
+    personal = (await app_client.post("/generate/preview", headers=headers, json=common)).json()["provider"]
+    assert personal == {
+        "source": "user", "configId": configured.json()["configId"],
+        "revision": 1, "modelId": "model-a",
+    }
+    async_db_session.add(GenerationDraft(
+        id="interrupted", user_id="user_a", project_id="proj_a", chapter_id="ch_a",
+        kind="chapter", status="failed", content_text="已经完成的部分。", generated_words=7,
+        request_summary={"sourceBodyRev": 0}, error_code="stream_interrupted",
+    ))
+    await async_db_session.commit()
+
+    async def denied(path, expected, payload):
+        response = await app_client.post("/generate/" + path, headers=headers,
+                                         json={**payload, "expectedProvider": expected})
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "MODEL_CONFIG_CHANGED"
+        assert "model-a" not in response.text and "test-only-credential" not in response.text
+
+    await denied("preview", initial, common)
+    await denied("chapter", initial, common)
+    await denied("chapter", {**personal, "configId": "old-id"}, common)
+    await denied("inline", {**personal, "modelId": "old-model"}, {**common, "action": "续写"})
+    settings.update(revision=1, model="model-b")
+    revised = await app_client.put("/account/model-config", headers=headers, json=settings)
+    assert revised.status_code == 200
+    await denied("drafts/interrupted/continue", personal, {"targetWords": 900})
+    await denied("chapter", {**personal, "modelId": "model-b"}, common)
+    settings.update(revision=2, enabled=False)
+    assert (await app_client.put("/account/model-config", headers=headers, json=settings)).status_code == 200
+    await denied("chapter", personal, common)
+    assert list(await async_db_session.scalars(select(GenerationDraft.id))) == ["interrupted"]
+    assert (await async_db_session.scalar(select(UsageLog))) is None
+    assert (await async_db_session.scalar(select(GenerationRun))) is None
+
+
 async def test_user_model_config_routes_preview_and_generation_without_platform_credits(
     app_client, async_db_session, seed_project, auth_headers
 ):
@@ -674,7 +724,8 @@ async def test_user_model_config_routes_preview_and_generation_without_platform_
         generated = await app_client.post(
             "/generate/chapter",
             headers=auth_headers("byok_writer"),
-            json={"chapterId": "byok_ch", "targetWords": 800, "model": "advanced"},
+            json={"chapterId": "byok_ch", "targetWords": 800, "model": "advanced",
+                  "expectedProvider": preview.json()["provider"]},
         )
     finally:
         app.dependency_overrides.pop(get_generation_gateway, None)

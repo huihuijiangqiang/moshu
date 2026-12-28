@@ -68,7 +68,7 @@ from services.long_generation_executor import (
 )
 from services.long_generation_runner import LONG_SEGMENT_LEASE_SECONDS
 from services.model_catalog import CODING_PLAN_MODELS
-from services.model_configs import active_user_generation_route
+from services.model_configs import ModelBinding, active_user_generation_route, current_model_binding
 from services.provenance import PROVENANCE_ALGORITHM, generated_paragraph_hashes
 from services.usage import (
     InsufficientCreditsError,
@@ -92,6 +92,7 @@ class ChapterGenerationRequest(BaseModel):
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
     model: Literal["basic", "advanced"] = "basic"
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
+    expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
     use_style_profile: bool = Field(True, alias="useStyleProfile")
     dialogue_density: Literal["low", "mid", "high"] = Field("mid", alias="dialogueDensity")
     context_mode: Literal["smart", "fast", "standard", "deep"] = Field(
@@ -116,6 +117,7 @@ class GenerationPreviewRequest(BaseModel):
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
     model: Literal["basic", "advanced"] = "basic"
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
+    expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
     use_style_profile: bool = Field(True, alias="useStyleProfile")
     dialogue_density: Literal["low", "mid", "high"] = Field("mid", alias="dialogueDensity")
     context_mode: Literal["smart", "fast", "standard", "deep"] = Field(
@@ -144,6 +146,7 @@ class DraftContinueRequest(BaseModel):
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
     model: Literal["basic", "advanced"] = "basic"
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
+    expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
     use_style_profile: bool = Field(True, alias="useStyleProfile")
     dialogue_density: Literal["low", "mid", "high"] = Field("mid", alias="dialogueDensity")
     context_mode: Literal["smart", "fast", "standard", "deep"] = Field(
@@ -221,6 +224,7 @@ class LongSegmentGenerateRequest(BaseModel):
 
     model: Literal["basic", "advanced"] = "basic"
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
+    expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
     use_style_profile: bool = Field(True, alias="useStyleProfile")
     dialogue_density: Literal["low", "mid", "high"] = Field("mid", alias="dialogueDensity")
     context_mode: Literal["smart", "fast", "standard", "deep"] = Field(
@@ -303,6 +307,17 @@ async def _load_scope(
     return chapter, project
 
 
+def _check_expected_provider(expected: ModelBinding | None, actual: ModelBinding) -> None:
+    if expected is not None and not expected.matches(actual):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "MODEL_CONFIG_CHANGED",
+                "message": "模型或计费来源已变更，本次未下发。请重新确认模型后再试。",
+            },
+        )
+
+
 async def _prepare(
     request: ChapterGenerationRequest,
     user: User,
@@ -316,6 +331,9 @@ async def _prepare(
     kwargs = request.model_dump(by_alias=False)
     kwargs.pop("chapter_id")
     provider_model = kwargs.pop("provider_model", None)
+    kwargs.pop("expected_provider", None)
+    binding = ModelBinding.for_route(user_route, provider_model)
+    _check_expected_provider(request.expected_provider, binding)
     if continuation_tail:
         kwargs["continuation_tail"] = continuation_tail
     if isinstance(request, InlineGenerationRequest):
@@ -334,20 +352,13 @@ async def _prepare(
                     "message": "已启用自定义模型，请在模型配置中修改模型名称。",
                 },
             )
-        route = GenerationRoute(
-            source="user",
-            endpoint=user_route.endpoint,
-            api_key=user_route.api_key,
-            model_id=user_route.model,
-            model_tier="custom",
-            config_id=user_route.config_id,
-            context_window_tokens=user_route.context_window_tokens,
-            max_output_tokens=user_route.max_output_tokens,
-            context_safety_margin_tokens=user_route.context_safety_margin_tokens,
-        )
+        route = GenerationRoute.personal(user_route)
     if provider_model and provider_model not in {str(model["id"]) for model in CODING_PLAN_MODELS}:
         raise HTTPException(status_code=422, detail={"code": "MODEL_NOT_ALLOWED", "message": "模型不在已验证的模型目录中。"})
-    return await service.prepare(chapter=chapter, project=project, route=route, provider_model=provider_model, **kwargs)
+    package = await service.prepare(chapter=chapter, project=project, route=route, provider_model=provider_model, **kwargs)
+    # Long context assembly can outlast a settings edit in a different tab.
+    _check_expected_provider(binding, await current_model_binding(db, user_id=user.id, provider_model=provider_model))
+    return package
 
 
 async def _prepare_preview(
@@ -394,7 +405,7 @@ def _preview_payload(package: PromptPackage) -> dict:
         "task": package.task,
         "targetWords": package.target_words,
         "model": {"id": package.model_id, "tier": package.model_tier},
-        "provider": {"source": package.route.source, "configId": package.route.config_id},
+        "provider": package.route.binding.model_dump(by_alias=True),
         "tokenBudget": {
             "total": package.context.target_tokens,
             "prompt": package.prompt_tokens,
@@ -833,7 +844,7 @@ async def create_long_chapter_plan(
                 "leaseOwner": row.lease_owner,
                 "leaseExpiresAt": row.lease_expires_at.isoformat() if row.lease_expires_at else None,
                 "heartbeatAt": row.heartbeat_at.isoformat() if row.heartbeat_at else None,
-                "manifest": row.context_manifest,
+                "manifest": _public_manifest(row.context_manifest),
             }
             for row in segments
         ],
@@ -914,6 +925,12 @@ async def queue_long_generation_segment(
             detail={"code": "SEGMENT_STATE_INVALID", "message": f"该段当前状态为 {segment.status}"},
         )
     payload = request or LongSegmentGenerateRequest()
+    binding = await current_model_binding(db, user_id=user.id, provider_model=payload.provider_model)
+    _check_expected_provider(payload.expected_provider, binding)
+    if binding.source == "user" and payload.provider_model:
+        raise HTTPException(status_code=422, detail={
+            "code": "CUSTOM_MODEL_ROUTE_LOCKED", "message": "已启用个人模型，请先确认本次使用的模型。",
+        })
     if payload.provider_model and payload.provider_model not in {str(item["id"]) for item in CODING_PLAN_MODELS}:
         raise HTTPException(status_code=422, detail={"code": "MODEL_NOT_ALLOWED", "message": "模型不在已验证的模型目录中。"})
     owner = f"long:{user.id}:{uuid.uuid4().hex[:16]}"
@@ -926,6 +943,7 @@ async def queue_long_generation_segment(
         )
         manifest = dict(segment.context_manifest or {})
         manifest["generationRequest"] = {
+            "expectedProvider": binding.model_dump(by_alias=True),
             "model": payload.model,
             "providerModel": payload.provider_model,
             "useStyleProfile": payload.use_style_profile,
@@ -1022,6 +1040,12 @@ def _contiguous_mergeable_prefix(rows: list[GenerationSegment]) -> list[Generati
     return prefix
 
 
+def _public_manifest(manifest: dict | None) -> dict:
+    # A shared plan may be read by other team members. The worker request
+    # contains the initiating user's personal configuration and instruction.
+    return {key: value for key, value in (manifest or {}).items() if key != "generationRequest"}
+
+
 def _segment_payload(row: GenerationSegment, *, include_content: bool = False) -> dict:
     payload = {
         "id": row.id,
@@ -1038,7 +1062,7 @@ def _segment_payload(row: GenerationSegment, *, include_content: bool = False) -
         "contentHash": checkpoint_hash(row.content_text),
         "errorCode": row.error_code,
         "completedAt": row.completed_at.isoformat() if row.completed_at else None,
-        "manifest": row.context_manifest or {},
+        "manifest": _public_manifest(row.context_manifest),
     }
     if include_content:
         payload["contentText"] = row.content_text or ""
@@ -1073,7 +1097,7 @@ async def claim_long_generation_segment(
         "checkpointHash": claim.checkpoint_hash,
         "contentText": claim.content_text,
         "targetWords": claim.target_words,
-        "manifest": claim.context_manifest,
+        "manifest": _public_manifest(claim.context_manifest),
         "resumed": claim.resumed,
         "leaseOwner": claim.lease_owner,
         "leaseExpiresAt": claim.lease_expires_at.isoformat(),

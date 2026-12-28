@@ -11,10 +11,12 @@ import os
 import socket
 import uuid
 from dataclasses import dataclass, field
+from typing import Literal
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,6 +43,52 @@ class UserGenerationRoute:
     max_output_tokens: int = 4_096
     context_safety_margin_tokens: int = 2_048
     revision: int = 0
+
+
+class ModelBinding(BaseModel):
+    """A non-secret expectation, never a source of routing or credential values."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid", frozen=True)
+
+    source: Literal["user", "platform"]
+    config_id: str | None = Field(None, alias="configId", min_length=1, max_length=32)
+    revision: int | None = Field(None, ge=1, strict=True)
+    model_id: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> "ModelBinding":
+        if self.source == "user" and (self.config_id is None or self.revision is None):
+            raise ValueError("A personal model requires its configuration id and revision")
+        if self.source == "platform" and (self.config_id is not None or self.revision is not None):
+            raise ValueError("A platform model cannot reference a personal configuration")
+        return self
+
+    def matches(self, actual: "ModelBinding") -> bool:
+        return (
+            self.source == actual.source
+            and self.config_id == actual.config_id
+            and self.revision == actual.revision
+            and (self.model_id is None or self.model_id == actual.model_id)
+        )
+
+    @classmethod
+    def for_route(cls, route: UserGenerationRoute | None, provider_model: str | None) -> "ModelBinding":
+        if route is not None:
+            return cls(source="user", config_id=route.config_id, revision=route.revision, model_id=route.model)
+        return cls(source="platform", model_id=provider_model or settings.resolved_generation_model or None)
+
+
+async def current_model_binding(
+    db: AsyncSession, *, user_id: str, provider_model: str | None = None,
+) -> ModelBinding:
+    """Read fresh metadata without decrypting a key or using the ORM identity cache."""
+    row = (await db.execute(
+        select(UserModelConfig.id, UserModelConfig.revision, UserModelConfig.model)
+        .where(UserModelConfig.user_id == user_id, UserModelConfig.enabled)
+    )).one_or_none()
+    if row is None:
+        return ModelBinding.for_route(None, provider_model)
+    return ModelBinding(source="user", config_id=row.id, revision=row.revision, model_id=row.model)
 
 
 @dataclass(frozen=True)
@@ -175,7 +223,7 @@ async def active_user_generation_route(
         select(UserModelConfig).where(
             UserModelConfig.user_id == user_id,
             UserModelConfig.enabled,
-        )
+        ).execution_options(populate_existing=True)
     )
     if config is None:
         return None

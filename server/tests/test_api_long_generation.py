@@ -445,6 +445,15 @@ async def test_queue_long_segment_claims_and_persists_worker_options(
         return SimpleNamespace(id="celery-long-1")
 
     monkeypatch.setattr("api.generate.celery_app.send_task", fake_send_task)
+    mismatch = await app_client.post(
+        f"/generate/long-segments/{segment_id}/generate",
+        headers=headers,
+        json={"expectedProvider": {"source": "user", "configId": "old-config", "revision": 1}},
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["detail"]["code"] == "MODEL_CONFIG_CHANGED"
+    assert sent == {}
+    assert (await async_db_session.get(GenerationSegment, segment_id)).status == "pending"
     queued = await app_client.post(
         f"/generate/long-segments/{segment_id}/generate",
         headers=headers,
@@ -466,3 +475,6 @@ async def test_queue_long_segment_claims_and_persists_worker_options(
     assert row is not None and row.status == "running"
     assert row.context_manifest["generationRequest"]["contextMode"] == "deep"
     assert row.context_manifest["generationRequest"]["instruction"]
+    assert row.context_manifest["generationRequest"]["expectedProvider"]["modelId"] == "doubao-seed-2.1-turbo"
+    assert "generationRequest" not in queued.json()["manifest"]
+    assert "让本段在结尾产生可见局面变化" not in queued.text

@@ -34,7 +34,9 @@ from providers.text_stream import (
 from services.chunking import html_to_paragraphs
 from services.embedding import GatewayEmbeddingProvider
 from services.generation_coverage import build_prompt_coverage, extract_dramatic_fingerprint
-from services.model_configs import InvalidModelEndpointError, assert_public_endpoint_resolution
+from services.model_configs import (
+    InvalidModelEndpointError, ModelBinding, UserGenerationRoute, assert_public_endpoint_resolution,
+)
 from services.prompt_security import (
     author_instruction_block,
     security_policy,
@@ -76,6 +78,25 @@ class GenerationRoute:
     context_window_tokens: int = 256_000
     max_output_tokens: int = 32_000
     context_safety_margin_tokens: int = 16_000
+    config_revision: int | None = None
+
+    @classmethod
+    def personal(cls, route: UserGenerationRoute) -> "GenerationRoute":
+        return cls(
+            source="user", endpoint=route.endpoint, api_key=route.api_key,
+            model_id=route.model, model_tier="custom",
+            config_id=route.config_id, config_revision=route.revision,
+            context_window_tokens=route.context_window_tokens,
+            max_output_tokens=route.max_output_tokens,
+            context_safety_margin_tokens=route.context_safety_margin_tokens,
+        )
+
+    @property
+    def binding(self) -> ModelBinding:
+        return ModelBinding(
+            source=self.source, config_id=self.config_id, revision=self.config_revision,
+            model_id=self.model_id or None,
+        )
 
 
 @dataclass(frozen=True)
