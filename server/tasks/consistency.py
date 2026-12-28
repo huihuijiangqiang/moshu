@@ -47,7 +47,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from config import settings
 from db import ChapterBody, ChapterVersion, ConsistencyClaim, ConsistencyRun, DocumentSummary
-from services.task_errors import task_failure
 from db.models_consistency_extended import RUN_PHASE_COLUMNS, RUN_PHASES
 from db.models_guard import GuardIssue
 from providers.consistency import ConsistencyProvider
@@ -73,6 +72,7 @@ from services.outbox import OutboxService
 from services.provider_usage import record_platform_usage
 from services.retrieval import ConsistencyRetrieval
 from services.rule_scanner import RuleScanner
+from services.task_errors import task_failure
 from services.temporal_reflow import (
     enqueue_temporal_rescans,
     lock_project_timeline,
@@ -129,10 +129,24 @@ class RunFailedError(RuntimeError):
     """run 已经失败；下游步骤不得继续产出结论。"""
 
 
+def _failure_message(error: Exception) -> str:
+    if isinstance(error, StaleRevisionError):
+        return task_failure("stale_revision")
+    return task_failure(error)
+
+
 def run_async(coro):
-    """Helper to run async functions in sync Celery tasks"""
-    loop = asyncio.get_event_loop()
-    return loop.run_until_complete(coro)
+    """Do not let Celery serialize or log an upstream/DB exception and its chain."""
+    try:
+        return asyncio.get_event_loop().run_until_complete(coro)
+    except SoftTimeLimitExceeded:
+        # The synchronous wrapper still needs to cancel work and fail the run.
+        raise
+    except Exception as exc:
+        detail = _failure_message(exc)
+    # Raise outside the handler. Even __context__ must not contain the original
+    # request URL, SQL parameters, manuscript or vendor response.
+    raise RuntimeError(detail) from None
 
 
 def cancel_pending_async_work() -> None:
@@ -176,9 +190,9 @@ def run_step_task(
         cancel_pending_async_work()
         try:
             run_async(_fail_timed_out_step(run_id, phase))
-        except Exception:
-            logger.exception(
-                "failed to persist %s timeout for consistency run %s", phase, run_id
+        except Exception as exc:
+            logger.error(
+                "failed to persist %s timeout for consistency run %s: %s", phase, run_id, _failure_message(exc)
             )
         raise
 
@@ -426,7 +440,7 @@ async def _prepare_step(db, run_id: int, *, phase: str) -> tuple[ConsistencyRun,
             run_id,
             phase=phase,
             error_code=_revision_error_code(exc),
-            error_detail=str(exc),
+            error_detail=_failure_message(exc),
         )
         raise
 
@@ -463,8 +477,8 @@ async def persist_task_usage(
                 consistency_run_id=consistency_run_id,
             )
             await usage_db.commit()
-    except Exception:
-        logger.exception("failed to persist %s provider usage for task %s", feature, task_id)
+    except Exception as exc:
+        logger.error("failed to persist %s provider usage for task %s: %s", feature, task_id, _failure_message(exc))
 
 
 @shared_task(bind=True, name="consistency.process_body_saved")
@@ -682,7 +696,7 @@ async def _extract_claims_async(task_id: str, run_id: int):
             }
         except StaleRevisionError as exc:
             await fail_run(
-                db, run_id, phase="extract", error_code="stale_revision", error_detail=str(exc)
+                db, run_id, phase="extract", error_code="stale_revision", error_detail=_failure_message(exc)
             )
             await persist_task_usage(
                 project_id=project_id,
@@ -710,7 +724,7 @@ async def _extract_claims_async(task_id: str, run_id: int):
             raise
         except Exception as exc:
             await fail_run(
-                db, run_id, phase="extract", error_code="extraction_error", error_detail=str(exc)
+                db, run_id, phase="extract", error_code="extraction_error", error_detail=_failure_message(exc)
             )
             await persist_task_usage(
                 project_id=project_id,
@@ -813,7 +827,7 @@ async def _generate_summary_async(task_id: str, run_id: int):
             }
         except StaleRevisionError as exc:
             await fail_run(
-                db, run_id, phase="summary", error_code="stale_revision", error_detail=str(exc)
+                db, run_id, phase="summary", error_code="stale_revision", error_detail=_failure_message(exc)
             )
             await persist_task_usage(
                 project_id=project_id,
@@ -835,7 +849,7 @@ async def _generate_summary_async(task_id: str, run_id: int):
             raise
         except Exception as exc:
             await fail_run(
-                db, run_id, phase="summary", error_code="summary_error", error_detail=str(exc)
+                db, run_id, phase="summary", error_code="summary_error", error_detail=_failure_message(exc)
             )
             await persist_task_usage(
                 project_id=project_id,
@@ -897,7 +911,7 @@ async def _scan_rules_async(task_id: str, run_id: int):
             }
         except StaleRevisionError as exc:
             await fail_run(
-                db, run_id, phase="scan", error_code="stale_revision", error_detail=str(exc)
+                db, run_id, phase="scan", error_code="stale_revision", error_detail=_failure_message(exc)
             )
             raise
         except RunFailedError:
@@ -905,7 +919,7 @@ async def _scan_rules_async(task_id: str, run_id: int):
             raise
         except Exception as exc:
             await fail_run(
-                db, run_id, phase="scan", error_code="scan_error", error_detail=str(exc)
+                db, run_id, phase="scan", error_code="scan_error", error_detail=_failure_message(exc)
             )
             raise
 
@@ -1161,11 +1175,11 @@ async def _dispatch_outbox_async(task_id: str, batch_size: int):
                 else:
                     # Unknown topic
                     await OutboxService.mark_failed(
-                        db, event.id, event.lease_token, error_message=f"Unknown topic: {event.topic}"
+                        db, event.id, event.lease_token, error_message=task_failure("Unknown topic")
                     )
                     failed += 1
             except Exception as e:
-                await OutboxService.mark_failed(db, event.id, event.lease_token, error_message=str(e))
+                await OutboxService.mark_failed(db, event.id, event.lease_token, error_message=_failure_message(e))
                 failed += 1
 
         await db.commit()
