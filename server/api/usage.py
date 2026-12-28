@@ -16,6 +16,7 @@ from services.usage import ensure_current_quota, get_credit_rates, month_start
 router = APIRouter()
 
 FEATURE_LABELS = {
+    "wizard_plan": "开书规划",
     "generate_chapter": "一键成章",
     "generate_inline": "行内续写与润色",
     "consistency": "一致性守卫",

@@ -40,6 +40,7 @@ class UserGenerationRoute:
     context_window_tokens: int = 32_768
     max_output_tokens: int = 4_096
     context_safety_margin_tokens: int = 2_048
+    revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -180,6 +181,7 @@ async def active_user_generation_route(
         return None
     return UserGenerationRoute(
         config_id=config.id,
+        revision=config.revision,
         endpoint=text_endpoint(config.base_url),
         model=config.model,
         api_key=decrypt_api_key(config.api_key_ciphertext, user_id=user_id, config_id=config.id),

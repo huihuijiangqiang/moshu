@@ -390,14 +390,15 @@ async def record_user_key_generation(
     db: AsyncSession,
     *,
     user_id: str,
-    project_id: str,
+    project_id: str | None,
     feature: str,
     model: str,
-    run_id: str,
+    run_id: str | None,
     config_id: str,
     prompt_tokens: int,
     cached_tokens: int,
     completion_tokens: int,
+    estimated: bool = False,
 ) -> UsageLog:
     """Record externally billed token use without touching the platform quota."""
     now = datetime.now(UTC)
@@ -406,7 +407,8 @@ async def record_user_key_generation(
         project_id=project_id,
         run_id=run_id,
         feature=feature,
-        model=model,
+        model=model[:100],
+        usage_estimated=estimated,
         prompt_tokens=max(0, prompt_tokens),
         cached_tokens=min(max(0, prompt_tokens), max(0, cached_tokens)),
         completion_tokens=max(0, completion_tokens),

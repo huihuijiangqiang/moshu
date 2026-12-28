@@ -15,6 +15,7 @@ from config import (
     DEFAULT_CONTEXT_WINDOW_TOKENS,
     DEFAULT_MAX_OUTPUT_TOKENS,
     MIN_CONTEXT_INPUT_TOKENS,
+    settings,
 )
 from db.models_core import User
 from db.models_model_config import UserModelConfig
@@ -95,9 +96,14 @@ def get_model_config_probe() -> ModelConfigProbe:
 
 
 def _payload(config: UserModelConfig | None) -> dict:
+    tier = settings.generation_gateway_tier
+    platform_available = bool(
+        settings.gateway_url(tier) and settings.gateway_key(tier) and settings.resolved_generation_model
+    )
     if config is None:
         return {
             "configured": False,
+            "platformAvailable": platform_available,
             "providerName": "",
             "baseUrl": "",
             "model": "",
@@ -114,6 +120,8 @@ def _payload(config: UserModelConfig | None) -> dict:
         }
     return {
         "configured": True,
+        "configId": config.id,
+        "platformAvailable": platform_available,
         "providerName": config.provider_name,
         "baseUrl": config.base_url,
         "model": config.model,

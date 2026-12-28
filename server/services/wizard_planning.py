@@ -12,7 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from config import settings
 from providers.consistency import ConsistencyProvider, ProviderResponseError
+from providers.text_stream import StreamFailure, structured_text, uses_responses
+from services.model_configs import InvalidModelEndpointError, UserGenerationRoute, assert_public_endpoint_resolution
 from services.prompt_security import security_policy, untrusted_json_block
+from services.provider_usage import chat_prompt_text, provider_usage_event
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +29,10 @@ _OPENING_PACING = {
 
 class WizardPlanningError(RuntimeError):
     pass
+
+
+class WizardModelUnavailable(WizardPlanningError):
+    """No request was made to a provider."""
 
 
 _CHARACTER_LABELS = {
@@ -183,6 +190,7 @@ class WizardPlanner:
         tags: list[str],
         template: str,
         target_platform: str = "general",
+        user_route: UserGenerationRoute | None = None,
     ) -> WizardStoryPlan:
         messages = self.build_messages(
             inspiration=inspiration,
@@ -193,25 +201,40 @@ class WizardPlanner:
             target_platform=target_platform,
         )
         payload = {
-            "model": settings.resolved_generation_model,
+            "model": user_route.model if user_route else settings.resolved_generation_model,
             "messages": messages,
             "temperature": 0.7,
-            "max_tokens": 4_000,
+            "max_tokens": min(8_000, user_route.max_output_tokens) if user_route else 4_000,
             "response_format": {"type": "json_object"},
         }
         client = self._client or httpx.AsyncClient(
-            timeout=httpx.Timeout(settings.consistency_request_timeout, connect=15.0)
+            timeout=httpx.Timeout(settings.consistency_request_timeout, connect=15.0),
+            follow_redirects=False,
+            trust_env=user_route is None,
         )
         try:
-            provider = ConsistencyProvider(
-                client,
-                gateway_tier=settings.generation_gateway_tier,
-            )
-            content, _usage = await provider.complete_streaming(
-                client,
-                payload,
-                context="wizard_plan",
-            )
+            if user_route:
+                try:
+                    await assert_public_endpoint_resolution(user_route.endpoint)
+                except InvalidModelEndpointError as exc:
+                    raise WizardModelUnavailable("个人模型服务地址不可用") from exc
+                content, usage = await structured_text(
+                    client, user_route.endpoint, {"Authorization": f"Bearer {user_route.api_key}"}, payload,
+                )
+                self.usage_events.append(provider_usage_event(
+                    model=user_route.model, usage=usage, prompt_text=chat_prompt_text(payload),
+                    completion_text=content,
+                    detail={"provider": "responses" if uses_responses(user_route.endpoint) else "chat_completions"},
+                ))
+            else:
+                provider = ConsistencyProvider(client, gateway_tier=settings.generation_gateway_tier)
+                if (
+                    not provider.gateway_url or not settings.gateway_key(settings.generation_gateway_tier)
+                    or not settings.resolved_generation_model
+                ):
+                    raise WizardModelUnavailable("平台未配置开书模型")
+                content, _usage = await provider.complete_streaming(client, payload, context="wizard_plan")
+                self.usage_events.extend(provider.usage_events)
             generated = _json_object(content)
             # Models may include optional extras such as a pilot storyboard when
             # the creative brief mentions an adaptation. Keep the editable plan
@@ -219,11 +242,10 @@ class WizardPlanner:
             allowed = set(WizardStoryPlan.model_fields)
             allowed.update(field.alias for field in WizardStoryPlan.model_fields.values() if field.alias)
             plan = WizardStoryPlan.model_validate({key: value for key, value in generated.items() if key in allowed})
-            self.usage_events.extend(provider.usage_events)
             return plan
         except WizardPlanningError:
             raise
-        except (httpx.HTTPError, ProviderResponseError, TypeError, ValueError, ValidationError) as exc:
+        except (httpx.HTTPError, StreamFailure, ProviderResponseError, TypeError, ValueError, ValidationError) as exc:
             # Do not log response bodies, prompts, URLs or credentials.
             cause = exc.__cause__ or exc
             logger.warning(

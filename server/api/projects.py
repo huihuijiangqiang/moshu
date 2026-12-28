@@ -30,10 +30,13 @@ from db.models_writing import ProjectDailyWriting
 from db.session import get_db
 from services.codex import create_entry
 from services.embedding_jobs import queue_job
+from services.model_configs import CredentialDecryptionError, active_user_generation_route
 from services.outbox import OutboxService
 from services.provider_usage import record_account_platform_usage
+from services.usage import record_user_key_generation
 from services.wizard_planning import (
     WizardChapterPlan,
+    WizardModelUnavailable,
     WizardPlanner,
     WizardPlanningError,
     WizardStoryPlan,
@@ -189,7 +192,14 @@ class ProjectCreate(BaseModel):
     target_platform: Literal["fanqie", "qimao", "qidian", "general"] = "general"
 
 
+class WizardModelChoice(BaseModel):
+    config_id: str = Field(min_length=1, max_length=64)
+    revision: int = Field(ge=1, strict=True)
+
+
 class WizardPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    personal_model: WizardModelChoice | None = None
     inspiration: str = Field(min_length=8, max_length=2_000)
     audience: str = Field(min_length=1, max_length=50)
     genre: str = Field(min_length=1, max_length=100)
@@ -567,6 +577,17 @@ async def plan_project(
     db: AsyncSession = Depends(get_db),
     planner: WizardPlanner = Depends(get_wizard_planner),
 ) -> WizardStoryPlan:
+    user_id = user.id
+    route = None
+    if choice := request.personal_model:
+        try:
+            route = await active_user_generation_route(db, user_id=user_id)
+        except CredentialDecryptionError as exc:
+            raise HTTPException(status_code=422, detail={"code": "WIZARD_MODEL_UNAVAILABLE"}) from exc
+        if route is None or route.config_id != choice.config_id or route.revision != choice.revision:
+            raise HTTPException(status_code=409, detail={"code": "WIZARD_MODEL_CHANGED"})
+    await db.commit()
+    failure = None
     try:
         plan = await planner.plan(
             inspiration=request.inspiration.strip(),
@@ -575,19 +596,32 @@ async def plan_project(
             tags=[tag.strip() for tag in request.tags if tag.strip()],
             template=request.template.strip(),
             target_platform=request.target_platform,
+            user_route=route,
         )
+    except WizardModelUnavailable as exc:
+        raise HTTPException(status_code=422, detail={"code": "WIZARD_MODEL_UNAVAILABLE"}) from exc
     except WizardPlanningError as exc:
+        failure = exc
+
+    # A completed upstream reply still counts even if its story schema was invalid.
+    if route:
+        for event in planner.usage_events:
+            await record_user_key_generation(
+                db, user_id=user_id, project_id=None, run_id=None, feature="wizard_plan",
+                model=route.model, config_id=route.config_id, prompt_tokens=event["prompt_tokens"],
+                cached_tokens=event["cached_tokens"], completion_tokens=event["completion_tokens"],
+                estimated=event["estimated"],
+            )
+    else:
+        await record_account_platform_usage(
+            db, user_id=user_id, feature="wizard_plan", events=planner.usage_events,
+        )
+    await db.commit()
+    if failure:
         raise HTTPException(
             status_code=502,
             detail={"code": "WIZARD_PLANNING_FAILED", "message": "故事骨架生成失败，请重试。"},
-        ) from exc
-    await record_account_platform_usage(
-        db,
-        user_id=user.id,
-        feature="wizard_plan",
-        events=planner.usage_events,
-    )
-    await db.commit()
+        ) from failure
     return plan
 
 

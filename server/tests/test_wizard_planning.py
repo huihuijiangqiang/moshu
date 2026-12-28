@@ -155,6 +155,58 @@ def test_initial_codex_names_handle_structured_fields_and_long_paragraphs():
     assert _initial_entry_name("无标点的长段文字" * 50, "核心规则") == "核心规则"
 
 
+@pytest.mark.parametrize("invalid_plan", [True, False])
+async def test_personal_model_plan_checks_selected_revision_and_bills_only_upstream(
+    app_client, async_db_session, make_user, auth_headers, monkeypatch, invalid_plan,
+):
+    async_db_session.add(make_user("writer", quota_remaining=0, quota_total=0))
+    await async_db_session.commit()
+    headers = auth_headers("writer")
+    saved = await app_client.put("/account/model-config", headers=headers, json={
+        "providerName": "writer", "model": "personal", "baseUrl": "https://text.example/v1/responses",
+        "apiKey": "sample-credential", "enabled": True, "revision": 0,
+    })
+    assert saved.status_code == 200
+    choice = {"config_id": saved.json()["configId"], "revision": saved.json()["revision"]}
+    body = {
+        "personal_model": choice, "inspiration": "她带着种子穿越到荒年。", "audience": "女频",
+        "genre": "穿越种田", "tags": ["经营"], "template": "群像经营",
+    }
+    called = []
+
+    async def public(endpoint):
+        assert endpoint == "https://text.example/v1/responses"
+
+    def handler(request):
+        called.append(request.url.path)
+        assert request.headers["Authorization"] == "Bearer sample-credential"
+        data = json.loads(request.content)
+        assert data["model"] == "personal" and data["max_output_tokens"] == 4096
+        text = json.dumps({} if invalid_plan else PLAN, ensure_ascii=False)
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+        ], "usage": {"input_tokens": 55, "output_tokens": 112}})
+
+    monkeypatch.setattr("services.wizard_planning.assert_public_endpoint_resolution", public)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        app.dependency_overrides[get_wizard_planner] = lambda: WizardPlanner(client)
+        try:
+            for wrong in [{"revision": 2}, {"config_id": "other"}]:
+                rejected = await app_client.post("/projects/wizard/plan", headers=headers,
+                    json={**body, "personal_model": {**choice, **wrong}})
+                assert rejected.status_code == 409 and not called
+            response = await app_client.post("/projects/wizard/plan", headers=headers, json=body)
+            assert response.status_code == (502 if invalid_plan else 200)
+            assert called == ["/v1/responses"]
+        finally:
+            app.dependency_overrides.pop(get_wizard_planner, None)
+    usage = (await async_db_session.execute(select(UsageLog))).scalar_one()
+    assert usage.feature == "wizard_plan" and usage.credits == 0 and usage.platform_event_id is None
+    assert usage.detail["billing_mode"] == "user_key" and usage.run_id is None
+    assert usage.prompt_tokens == 55 and usage.completion_tokens == 112
+    assert not usage.usage_estimated and usage.model == "personal"
+
+
 async def test_wizard_plan_api_is_authenticated_and_records_platform_usage(
     app_client, async_db_session, make_user, auth_headers
 ):
