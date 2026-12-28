@@ -22,10 +22,21 @@ const form = reactive({
 })
 
 const configured = computed(() => config.value?.configured === true)
+const addressChanged = computed(() => configured.value && form.baseUrl.trim().replace(/\/+$/, '') !== config.value?.baseUrl)
+const dirty = computed(() => {
+  const active = config.value
+  return !!active?.configured && (
+    addressChanged.value || !!form.apiKey.trim() || form.model.trim() !== active.model ||
+    form.providerName.trim() !== active.providerName || form.enabled !== active.enabled ||
+    form.contextWindowTokens !== active.contextWindowTokens || form.maxOutputTokens !== active.maxOutputTokens ||
+    form.contextSafetyMarginTokens !== active.contextSafetyMarginTokens
+  )
+})
 const routeState = computed(() => {
-  if (!configured.value) return '平台模型'
-  if (!form.enabled) return '已停用，使用平台模型'
-  return `${form.providerName || '自定义服务'} / ${form.model || '未选择模型'}`
+  const active = config.value
+  if (!active?.configured) return '平台模型'
+  if (!active.enabled) return '已停用，使用平台模型'
+  return active.providerName + ' / ' + active.model
 })
 const testLabel = computed(() => {
   if (!configured.value || config.value?.lastTestStatus === 'untested') return '尚未测试'
@@ -69,6 +80,7 @@ function readableError(value: unknown, fallback: string) {
     const labels: Record<string, string> = {
       MODEL_ENDPOINT_NOT_ALLOWED: '服务地址必须是公网 HTTPS 地址，且不能包含账号、查询参数或片段。',
       MODEL_API_KEY_REQUIRED: '首次保存必须填写 API Key。',
+      MODEL_NEW_ENDPOINT_KEY_REQUIRED: '服务地址已变更，请为新地址重新填写 API Key。',
       MODEL_API_KEY_INVALID: 'API Key 格式无效，不能包含空格。',
       MODEL_CONFIG_REVISION_CONFLICT: '配置已在其他页面更新，请刷新后再修改。'
     }
@@ -91,6 +103,10 @@ async function load() {
 
 async function save() {
   if (!config.value || busy.value) return
+  if (addressChanged.value && !form.apiKey.trim()) {
+    error.value = '服务地址已变更，请为新地址重新填写 API Key。'
+    return
+  }
   busy.value = true
   message.value = ''
   error.value = ''
@@ -115,7 +131,7 @@ async function save() {
 }
 
 async function testConnection() {
-  if (!config.value?.configured || busy.value) return
+  if (!config.value?.configured || busy.value || dirty.value) return
   busy.value = true
   message.value = ''
   error.value = ''
@@ -177,12 +193,12 @@ onMounted(() => {
         </label>
       </header>
 
-      <div class="route-strip" :data-custom="configured && form.enabled">
-        <span>本次正文</span><i aria-hidden="true" /><strong>{{ routeState }}</strong>
+      <div class="route-strip" :data-custom="configured && config.enabled">
+        <span>当前生效</span><i aria-hidden="true" /><strong>{{ routeState }}</strong>
       </div>
 
       <main class="model-layout">
-        <form class="model-form" @submit.prevent="save">
+        <form class="model-form" :inert="busy" @submit.prevent="save" @input="message = ''; error = ''">
           <div class="section-title"><h2>连接信息</h2><span>OpenAI 兼容接口</span></div>
           <label>
             <span>服务名称</span>
@@ -199,33 +215,37 @@ onMounted(() => {
           <div class="section-title model-capacity-title"><h2>模型容量</h2><span>按服务商公开参数填写</span></div>
           <label>
             <span>上下文窗口</span>
-            <input v-model.number="form.contextWindowTokens" required type="number" min="4096" max="2000000" step="1024">
+            <input v-model.number="form.contextWindowTokens" required type="number" min="4096" max="2000000">
           </label>
           <label>
             <span>最大输出</span>
-            <input v-model.number="form.maxOutputTokens" required type="number" min="256" max="131072" step="256">
+            <input v-model.number="form.maxOutputTokens" required type="number" min="256" max="131072">
           </label>
           <label>
             <span>安全余量</span>
-            <input v-model.number="form.contextSafetyMarginTokens" required type="number" min="256" max="262144" step="256">
+            <input v-model.number="form.contextSafetyMarginTokens" required type="number" min="256" max="262144">
           </label>
           <label>
             <span>API Key</span>
             <input
               v-model="form.apiKey"
-              :required="!configured"
+              :required="!configured || addressChanged"
               type="password"
+              minlength="8"
               maxlength="512"
               autocomplete="new-password"
-              :placeholder="configured ? `已保存 ${config.keyHint ?? '密钥'}，留空则不更换` : '输入 API Key'"
+              :placeholder="addressChanged ? '请为新地址重新输入 API Key' : configured ? '留空保留原密钥' : '输入 API Key'"
             >
           </label>
 
+          <p v-if="dirty" class="form-message" role="status">
+            {{ addressChanged ? '地址已变更，请重新填写密钥。原密钥不会发给新地址。' : '更改尚未生效，保存后可测试新配置。' }}
+          </p>
           <div class="model-actions">
             <button class="wk-btn" data-primary="true" type="submit" :disabled="busy">
               {{ busy ? '处理中…' : configured ? '保存更改' : '保存服务' }}
             </button>
-            <button class="wk-btn" type="button" :disabled="!configured || busy" @click="testConnection">测试连接</button>
+            <button class="wk-btn" type="button" :disabled="!configured || busy || dirty" @click="testConnection">测试连接</button>
           </div>
           <p v-if="message" class="form-message" data-success>{{ message }}</p>
           <p v-if="error" class="form-message" data-error>{{ error }}</p>
@@ -234,7 +254,7 @@ onMounted(() => {
         <aside class="model-audit">
           <div class="section-title"><h2>当前状态</h2><span>只显示密钥掩码</span></div>
           <dl>
-            <div><dt>生成来源</dt><dd>{{ configured && form.enabled ? '自定义服务' : '平台服务' }}</dd></div>
+            <div><dt>生成来源</dt><dd>{{ configured && config.enabled ? '自定义服务' : '平台服务' }}</dd></div>
             <div><dt>连接检查</dt><dd :data-status="config.lastTestStatus">{{ testLabel }}</dd></div>
             <div><dt>密钥</dt><dd class="mono">{{ config.keyHint ?? '未保存' }}</dd></div>
             <div><dt>上下文窗口</dt><dd class="mono">{{ config.contextWindowTokens.toLocaleString() }}</dd></div>

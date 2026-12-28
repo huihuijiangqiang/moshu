@@ -84,7 +84,7 @@ const mockApi = {
       contextWindowTokens: value.contextWindowTokens,
       maxOutputTokens: value.maxOutputTokens,
       contextSafetyMarginTokens: value.contextSafetyMarginTokens,
-      keyHint: value.apiKey ? `${value.apiKey.slice(0, 3)}****${value.apiKey.slice(-4)}` : mockConfig.keyHint,
+      keyHint: value.apiKey ? '****' + value.apiKey.slice(value.apiKey.length >= 16 ? -4 : -2) : mockConfig.keyHint,
       enabled: value.enabled,
       revision: mockConfig.revision + 1,
       lastTestStatus: 'untested',
