@@ -1,6 +1,7 @@
 """Generation must distinguish authored plans from evidence grounded in earlier prose."""
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,7 +11,7 @@ from db.models_consistency_extended import DocumentSummary
 from db.models_core import ChapterBody, Volume
 from db.models_positioning import ProjectPositioning
 from db.models_scene_cards import ChapterScene
-from memory.assembler import ContextAssembler, ContextBudgetPolicy
+from memory.assembler import ContextAssembler, ContextBudgetPolicy, ContextLayer
 from memory.tokenizer import tokenizer
 
 
@@ -145,3 +146,73 @@ async def test_handoff_shares_the_context_budget_and_counts_once(async_db_sessio
     assert 700 + sum(layer.tokens for layer in layers) == context.total_tokens <= context.target_tokens == 1300
     with pytest.raises(ValueError, match="handoff_tokens"):
         await assembler.build("proj_a", "here", [], policy=policy, handoff_tokens=1301)
+
+
+def test_trimming_uses_record_boundaries_when_a_description_contains_its_own_heading():
+    assembler = ContextAssembler(None, SimpleNamespace(count=len))
+    layer = assembler._item_layer(
+        "retrieved", ["## 条目甲\n" + "甲" * 500 + "\n## 文中的标题\n甲尾", "## 条目乙\n乙的属性"],
+        [{"id": "a"}, {"id": "b"}],
+    )
+    selected = assembler._trim_layer(layer, 55)
+    assert selected.items == [{"id": "b"}]
+    assert "条目乙" in selected.content and "甲" not in selected.content
+    assert "文中的标题" not in selected.content
+    empty = assembler._trim_layer(layer, 8)
+    assert not empty.items and not empty.content and empty.tokens == 0
+
+
+def test_short_summary_and_partial_adjacent_chapter_keep_only_visible_source_metadata():
+    assembler = ContextAssembler(None, SimpleNamespace(count=len))
+    summary = assembler._item_layer(
+        "summary", ["## 无法裁剪\n" + "长" * 600, "## 远距片段\n" + "原文片段。" * 100],
+        [{"id": "old"}, {"id": "chunk:new", "contentHash": "whole", "bodyRev": 9}],
+    )
+    selected = assembler._trim_layer(summary, 47)
+    assert selected.content.startswith("## 远距片段\n原文片段。")
+    assert selected.items == [{"id": "chunk:new", "contentHash": "whole", "bodyRev": 9, "partial": True}]
+    assert "partial" not in summary.items[1]
+    # Older callers can still supply plain heading blocks when one-to-one.
+    content = "## 旧\n" + "忘记。" * 200 + "\n## 中\n" + "保留。" * 80 + "\n## 近\n章末。"
+    adjacent = ContextLayer("adjacent", content, len(content), [{"id": "a"}, {"id": "b"}, {"id": "c"}])
+    tail = assembler._trim_layer(adjacent, 60, keep_tail=True)
+    assert tail.items == [{"id": "b", "partial": True}, {"id": "c"}]
+    assert tail.content.endswith("章末。") and "保留。" in tail.content and "忘记。" not in tail.content
+
+
+async def test_omitted_scene_and_local_search_counts_reflect_only_the_packed_prompt(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    await seed_project(chapter_ids=("past", "here"))
+    db.add_all([
+        ChapterScene(
+            id="large", chapter_id="here", order=1, goal="待核对" * 200 + "\n## 假标题\n旧要点",
+            status="ready", rev=1, outline_rev=0,
+        ),
+        ChapterScene(
+            id="small", chapter_id="here", order=2, goal="抵达南城", status="ready", rev=1, outline_rev=0,
+        ),
+    ])
+    await db.flush()
+    assembler = ContextAssembler(db, SimpleNamespace(count=len))
+
+    async def lookup(*args, query_vectors, **kwargs):
+        query_vectors.incomplete = True
+        return [
+            {"chunk_id": "a", "chapter_id": "past", "source": "local_phrase", "content_text": "长" * 1600},
+            {"chunk_id": "b", "chapter_id": "past", "source": "local_phrase", "content_text": "找到旧册。"},
+        ]
+
+    assembler._retrieve_structured_evidence = lookup
+    # The chapter plan fits the preliminary guidance allowance but the final
+    # resident layer has to share a small window with the reserved handoff.
+    result = await assembler.build(
+        "proj_a", "here", [], policy=ContextBudgetPolicy(max_context_tokens=1024), handoff_tokens=650,
+    )
+    assert [r["id"] for r in result.layer1_resident.items] == ["small"]
+    assert "抵达南城" in result.layer1_resident.content and "旧要点" not in result.layer1_resident.content
+    assert [r["id"] for r in result.layer3_summary.items] == ["chunk:b"]
+    notices = {row["id"]: row["message"] for row in result.guidance["inputChecks"]}
+    assert result.guidance["storyGuidanceTrimmed"] and "1 项" in notices["story_guidance.trimmed"]
+    assert "1 段" in notices["retrieval.incomplete"]

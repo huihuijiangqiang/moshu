@@ -69,6 +69,9 @@ def _format_temporal_offset(seconds: float) -> str:
     return f"{direction}{value or '不足1小时'}"
 
 
+SourceBlock = tuple[str, list[dict]]
+
+
 @dataclass
 class ContextLayer:
     """单层上下文"""
@@ -80,6 +83,9 @@ class ContextLayer:
     available_tokens: int = 0
     budget_tokens: int = 0
     trim_reason: str | None = None
+    # Trusted boundaries set when reading the records. A heading in a novel
+    # or an author's description must never create a new evidence identity.
+    blocks: list[SourceBlock] = field(default_factory=list, repr=False, compare=False)
 
 
 ContextMode = Literal["smart", "fast", "standard", "deep"]
@@ -178,6 +184,14 @@ class ContextAssembler:
         self.tokenizer = tokenizer
         self.retrieval = retrieval
 
+    def _item_layer(
+        self, key: str, lines: list[str], items: list[dict], *, separator: str = "\n\n",
+    ) -> ContextLayer:
+        """One independently trimmable block per source record."""
+        content = separator.join(lines)
+        blocks = [(line, [item]) for line, item in zip(lines, items, strict=True)]
+        return ContextLayer(key, content, self.tokenizer.count(content), items, blocks=blocks)
+
     async def build(
         self,
         project_id: str,
@@ -211,7 +225,6 @@ class ContextAssembler:
         story_guidance, guidance = await self._build_story_guidance(project_id, chapter_id)
         story_guidance_budget = min(8_000, max(2_600, policy.max_context_tokens // 16))
         trimmed_story_guidance = self._trim_layer(story_guidance, story_guidance_budget)
-        guidance["storyGuidanceTrimmed"] = trimmed_story_guidance.tokens < story_guidance.tokens
         layer1 = await self._build_layer1_resident(
             project_id,
             chapter_id,
@@ -246,17 +259,6 @@ class ContextAssembler:
             query_vectors=query_vectors,
             local_hint=hint,
         )
-        if query_vectors.incomplete:
-            local_count = sum(row.get("source") == "local_phrase" for row in structured_results or [])
-            guidance.setdefault("inputChecks", []).append({
-                "id": "retrieval.incomplete",
-                "status": "attention",
-                "message": (
-                    f"向量检索未完成，已按字词在较早章节找到 {local_count} 段相关原文。请核对远距线索。"
-                    if local_count else
-                    "向量检索未完成，本次仍会使用可用的设定、摘要和相邻正文。关键情节请核对远距线索。"
-                ),
-            })
 
         # Layer 3: 前情摘要（本卷章摘要 + 更早的卷摘要）
         layer3 = await self._build_layer3_summary(
@@ -299,11 +301,32 @@ class ContextAssembler:
             remaining -= max(0, expanded.tokens - current.tokens)
             packed[key] = expanded
 
+        kept = {(item["kind"], item["id"]) for item in packed["resident"].items}
+        omitted = sum((item["kind"], item["id"]) not in kept for item in story_guidance.items)
+        guidance["storyGuidanceTrimmed"] = bool(omitted or trimmed_story_guidance.trim_reason)
+        if omitted:
+            guidance.setdefault("inputChecks", []).append({
+                "id": "story_guidance.trimmed", "status": "attention", "checkType": "input",
+                "sourceType": "plan", "label": "规划上下文", "severity": "warning",
+                "message": f"上下文空间有限，{omitted} 项作品定位或场景卡未送入本次生成，请核对规划。",
+                "expected": [], "evidence": [],
+            })
+        if query_vectors.incomplete:
+            local_count = sum(row.get("source") == "local_phrase" for row in packed["summary"].items)
+            guidance.setdefault("inputChecks", []).append({
+                "id": "retrieval.incomplete",
+                "status": "attention",
+                "message": (
+                    f"向量检索未完成，已按字词在较早章节找到 {local_count} 段相关原文。请核对远距线索。"
+                    if local_count else
+                    "向量检索未完成，本次仍会使用可用的设定、摘要和相邻正文。关键情节请核对远距线索。"
+                ),
+            })
         trimmed = ["story_guidance"] if guidance["storyGuidanceTrimmed"] else []
         for key, raw in raw_layers.items():
             selected = packed[key]
             reason = None
-            if selected.tokens < raw.tokens:
+            if selected.trim_reason or selected.tokens < raw.tokens:
                 reason = "budget_limit"
                 trimmed.append(key)
             selected.available_tokens = raw.tokens
@@ -386,6 +409,7 @@ class ContextAssembler:
             "以下内容来自作者的作品定位和场景卡。生成整章时按场景顺序自然推进；"
             "行内任务只把它们作为一致性参考。长线承诺需要持续推进，不要求在本章一次完结。"
         ]
+        blocks: list[SourceBlock] = [(lines[0], [])]
         items: list[dict] = []
         requirements: list[dict] = []
         input_checks: list[dict] = []
@@ -409,6 +433,7 @@ class ContextAssembler:
                 }
             )
         else:
+            start = len(lines)
             platform_labels = {
                 "fanqie": "番茄",
                 "qimao": "七猫",
@@ -455,6 +480,7 @@ class ContextAssembler:
                     "status": positioning.status,
                 }
             )
+            blocks.append(("\n".join(lines[start:]), [items[-1]]))
             missing = [
                 label
                 for _, label, value in positioning_fields
@@ -508,6 +534,7 @@ class ContextAssembler:
             )
         else:
             lines.append("# 本章场景计划")
+            blocks.append((lines[-1], []))
             scene_fields = (
                 ("goal", "目标"),
                 ("obstacle", "阻力"),
@@ -517,6 +544,7 @@ class ContextAssembler:
                 ("hook", "离场钩子"),
             )
             for scene in scenes:
+                start = len(lines)
                 pov = ref_entries.get(scene.pov_entry_id)
                 location = ref_entries.get(scene.location_entry_id)
                 lines.append(f"## 场景 {scene.order}（{scene.status}）")
@@ -570,6 +598,7 @@ class ContextAssembler:
                         "status": scene.status,
                     }
                 )
+                blocks.append(("\n".join(lines[start:]), [items[-1]]))
                 missing = [
                     label
                     for attr, label in scene_fields[:3]
@@ -674,7 +703,7 @@ class ContextAssembler:
                 }
             ]
         return (
-            ContextLayer("story_guidance", content, self.tokenizer.count(content), items),
+            ContextLayer("story_guidance", content, self.tokenizer.count(content), items, blocks=blocks if content else []),
             {
                 "inputChecks": input_checks,
                 "requirements": requirements,
@@ -739,11 +768,17 @@ class ContextAssembler:
         )
 
         # 序列化为文本
-        lines = []
-        items = []
-        if story_guidance.content:
-            lines.append(f"# 作者规划的作品承诺与本章场景\n{story_guidance.content}")
-            items.extend(story_guidance.items)
+        lines: list[str] = []
+        blocks: list[SourceBlock] = []
+
+        def append_section(heading: str, section: ContextLayer) -> None:
+            if not section.content:
+                return
+            lines.append(f"# {heading}\n{section.content}")
+            blocks.append((f"# {heading}", []))
+            blocks.extend(section.blocks or [(section.content, section.items)])
+
+        append_section("作者规划的作品承诺与本章场景", story_guidance)
         for entry in entries:
             text = f"## {entry.name} ({entry.kind})\n{entry.description}\n"
             if entry.attrs:
@@ -751,26 +786,23 @@ class ContextAssembler:
             if relations_by_entry.get(entry.id):
                 text += "关系:\n" + "\n".join(relations_by_entry[entry.id]) + "\n"
             lines.append(text)
-            items.append({"id": entry.id, "name": entry.name, "kind": entry.kind})
+            blocks.append((text, [{"id": entry.id, "name": entry.name, "kind": entry.kind}]))
 
         author_states = await self._build_author_state_facts(
             project_id,
             chapter_id,
             [entry.id for entry in entries],
         )
-        if author_states.content:
-            lines.append(f"# 作者记录的当前状态\n{author_states.content}")
-            items.extend(author_states.items)
+        append_section("作者记录的当前状态", author_states)
 
         timeline = await self._build_confirmed_temporal_facts(project_id, chapter_id)
-        if timeline.content:
-            lines.append(f"# 作者确认的时间事实\n{timeline.content}")
-            items.extend(timeline.items)
+        append_section("作者确认的时间事实", timeline)
 
         content = "\n".join(lines)
         tokens = self.tokenizer.count(content)
 
-        return ContextLayer(key="resident", content=content, tokens=tokens, items=items)
+        items = [item for _, source_items in blocks for item in source_items]
+        return ContextLayer(key="resident", content=content, tokens=tokens, items=items, blocks=blocks)
 
     async def _build_author_state_facts(
         self,
@@ -799,8 +831,7 @@ class ContextAssembler:
                         "kind": "state",
                     }
                 )
-        content = "\n".join(lines)
-        return ContextLayer("author_states", content, self.tokenizer.count(content), items)
+        return self._item_layer("author_states", lines, items, separator="\n")
 
     async def _build_confirmed_temporal_facts(self, project_id: str, chapter_id: str) -> ContextLayer:
         """Expose author-confirmed fuzzy-time decisions to generation, not only rules."""
@@ -851,8 +882,7 @@ class ContextAssembler:
                 f"{_format_temporal_offset(offset)}（{chapter_label}）。"
             )
             items.append({"id": f"timeline:{claim.id}", "name": event, "kind": "timeline"})
-        content = "\n".join(lines)
-        return ContextLayer("confirmed_timeline", content, self.tokenizer.count(content), items)
+        return self._item_layer("confirmed_timeline", lines, items, separator="\n")
 
     async def _build_layer2_retrieved(
         self,
@@ -979,8 +1009,7 @@ class ContextAssembler:
                     "score": metadata.get("score", 1.0),
                 }
             )
-        content = "\n\n".join(lines)
-        return ContextLayer("retrieved", content, self.tokenizer.count(content), items)
+        return self._item_layer("retrieved", lines, items)
 
     async def _build_layer3_summary(
         self,
@@ -1145,8 +1174,7 @@ class ContextAssembler:
                 "source": "document_summary", "bodyRev": rev,
             })
 
-        content = "\n\n".join(lines)
-        return ContextLayer("summary", content, self.tokenizer.count(content), items)
+        return self._item_layer("summary", lines, items)
 
     async def _retrieve_structured_evidence(
         self,
@@ -1264,9 +1292,8 @@ class ContextAssembler:
             if not plain:
                 continue
             lines.append(f"## 第{chapter.idx}章 {chapter.title}\n{plain}")
-            items.append({"id": chapter.id, "name": chapter.title, "kind": "chapter"})
-        content = "\n\n".join(lines)
-        return ContextLayer("adjacent", content, self.tokenizer.count(content), items)
+            items.append({"id": chapter.id, "name": chapter.title, "kind": "chapter", "bodyRev": body.rev})
+        return self._item_layer("adjacent", lines, items)
 
     def _trim_layer(self, layer: ContextLayer, target_tokens: int, *, keep_tail: bool = False) -> ContextLayer:
         """Pack complete lines/sentences into a token budget without token slicing."""
@@ -1297,16 +1324,22 @@ class ContextAssembler:
                 trim_reason="budget_limit",
             )
 
-        units = self._packing_units(layer.content)
-        if keep_tail:
-            units.reverse()
-        chosen: list[str] = []
+        blocks = layer.blocks
+        if not blocks:
+            # Compatibility for callers providing bare text. Never guess
+            # item identity from a token ratio or an ambiguous heading count.
+            units = self._packing_units(layer.content)
+            blocks = [
+                (unit, [layer.items[index]] if len(units) == len(layer.items) else [])
+                for index, unit in enumerate(units)
+            ]
+        chosen: list[SourceBlock] = []
         remaining_tokens = target_tokens - marker_tokens
         separator_tokens = self.tokenizer.count("\n")
-        for unit in units:
+        for unit, sources in reversed(blocks) if keep_tail else blocks:
             unit_tokens = self.tokenizer.count(unit) + (separator_tokens if chosen else 0)
             if unit_tokens <= remaining_tokens:
-                chosen = [unit, *chosen] if keep_tail else [*chosen, unit]
+                chosen.append((unit, sources))
                 remaining_tokens -= unit_tokens
                 continue
 
@@ -1324,32 +1357,33 @@ class ContextAssembler:
                 # recent prose. Preserve a Unicode boundary as a last resort.
                 fragment = self._fit_text_boundary(body, available, keep_tail=keep_tail)
             if fragment:
-                chosen = [fragment, *chosen] if keep_tail else [*chosen, fragment]
+                chosen.append((fragment, [{**item, "partial": True} for item in sources]))
                 # The remaining budget was consumed here. Do not fill it
                 # again from older chapters and then evict the fragment.
                 break
 
-        selected_content = "\n".join(chosen)
-        trimmed_content = marker + selected_content if keep_tail else selected_content + marker
-        trimmed_tokens = self.tokenizer.count(trimmed_content)
+        if keep_tail:
+            chosen.reverse()
+        trimmed_content = ""
+        trimmed_tokens = 0
         # Tokenizers may merge across line boundaries. Remove complete units
         # until the exact final encoding fits; never decode a partial token run.
-        while chosen and trimmed_tokens > target_tokens:
+        while chosen:
+            selected_content = "\n".join(text for text, _ in chosen)
+            candidate = marker + selected_content if keep_tail else selected_content + marker
+            exact = self.tokenizer.count(candidate)
+            if exact <= target_tokens:
+                trimmed_content = candidate
+                trimmed_tokens = exact
+                break
             chosen.pop(0 if keep_tail else -1)
-            selected_content = "\n".join(chosen)
-            trimmed_content = marker + selected_content if keep_tail else selected_content + marker
-            trimmed_tokens = self.tokenizer.count(trimmed_content)
-        ratio = target_tokens / layer.tokens
 
         return ContextLayer(
             key=layer.key,
             content=trimmed_content,
             tokens=trimmed_tokens,
-            items=(
-                layer.items[-max(1, int(len(layer.items) * ratio)) :]
-                if keep_tail and layer.items
-                else layer.items[: int(len(layer.items) * ratio)]
-            ),
+            items=[item for _, sources in chosen for item in sources],
+            blocks=chosen,
             available_tokens=layer.tokens,
             budget_tokens=target_tokens,
             trim_reason="budget_limit",
