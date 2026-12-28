@@ -13,6 +13,7 @@ from db.models_positioning import ProjectPositioning
 from db.models_scene_cards import ChapterScene
 from memory.assembler import ContextAssembler, ContextBudgetPolicy, ContextLayer
 from memory.tokenizer import tokenizer
+from services.retrieval import ConsistencyRetrieval
 
 
 def _summary(owner: str, content: str, *, kind: str = "chapter", rev: int = 1, status: str = "active"):
@@ -20,6 +21,28 @@ def _summary(owner: str, content: str, *, kind: str = "chapter", rev: int = 1, s
         owner_type=kind, owner_id=owner, source_rev=rev, summary_version="unit",
         model_id="unit", content=content, status=status,
     )
+
+
+async def test_refresh_of_an_older_summary_format_beats_later_ids_for_the_current_body(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    await seed_project(chapter_ids=("old", "here"))
+    refreshed = _summary("old", "她决定去看海。", rev=3)
+    refreshed.updated_at = datetime(2026, 1, 12, tzinfo=UTC)
+    older = _summary("old", "她还没有想好。", rev=3)
+    older.updated_at = datetime(2026, 1, 10, tzinfo=UTC)
+    older.summary_version = "another"
+    db.add_all([
+        ChapterBody(chapter_id="old", rev=3, content_html="<p>去看海。</p>", content_json={}),
+        refreshed, older, _summary("old", "另一版正文。", rev=4),
+    ])
+    await db.flush()
+    assert refreshed.id < older.id
+    layer = (await ContextAssembler(db, tokenizer).build("proj_a", "here", [])).layer3_summary
+    assert "去看海" in layer.content and "没有想好" not in layer.content and "另一版" not in layer.content
+    adjacent = await ConsistencyRetrieval(embedding_provider=None).retrieve_adjacent_summaries_l4(db, "here")
+    assert [row["summary"] for row in adjacent] == [refreshed.content]
 
 
 async def test_volume_boundary_uses_current_prose_summaries_without_replaying_author_plans(

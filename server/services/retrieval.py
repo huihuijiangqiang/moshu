@@ -24,14 +24,14 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from db.models_chapter_chunks import ChapterChunk
 from db.models_codex import CodexAlias, CodexEntry, resolve_codex_statuses
 from db.models_consistency_extended import DocumentSummary
-from db.models_core import Chapter
+from db.models_core import Chapter, ChapterBody
 from services.chapter_chunks import current_chunk_query
 from services.distant_text import local_distant_evidence
 from services.providers import EmbeddingProvider
@@ -577,24 +577,33 @@ class ConsistencyRetrieval:
             row for row in ordered_chapters[start:end] if row.id != chapter_id
         ]
 
+        if not adjacent_chapters:
+            return []
+        rows = await db.execute(
+            select(DocumentSummary.owner_id, DocumentSummary.content)
+            .outerjoin(ChapterBody, ChapterBody.chapter_id == DocumentSummary.owner_id)
+            .where(
+                DocumentSummary.owner_type == "chapter",
+                DocumentSummary.owner_id.in_([row.id for row in adjacent_chapters]),
+                DocumentSummary.status == "active",
+                func.trim(DocumentSummary.content) != "",
+                or_(ChapterBody.rev.is_(None), ChapterBody.rev == DocumentSummary.source_rev),
+            )
+            .order_by(
+                DocumentSummary.source_rev.desc(), DocumentSummary.updated_at.desc(), DocumentSummary.id.desc(),
+            )
+        )
+        summaries = {}
+        for owner_id, content in rows:
+            summaries.setdefault(owner_id, content)
+
         results = []
         for chapter in adjacent_chapters:
-            # Get latest summary
-            summary_result = await db.execute(
-                select(DocumentSummary.content)
-                .where(DocumentSummary.owner_type == "chapter")
-                .where(DocumentSummary.owner_id == chapter.id)
-                .where(DocumentSummary.status == "active")
-                .order_by(DocumentSummary.source_rev.desc())
-                .limit(1)
-            )
-            summary = summary_result.scalar_one_or_none()
-
             position = "before" if chapter.idx < current_order else "after"
             results.append({
                 "chapter_id": chapter.id,
                 "title": chapter.title,
-                "summary": summary or "",
+                "summary": summaries.get(chapter.id, ""),
                 "position": position,
             })
 

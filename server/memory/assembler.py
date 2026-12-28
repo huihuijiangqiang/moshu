@@ -1198,7 +1198,10 @@ class ContextAssembler:
                     DocumentSummary.status == "active",
                     or_(DocumentSummary.covered_chapter_to.is_(None), DocumentSummary.covered_chapter_to < current.idx),
                 )
-                .order_by(Volume.idx, Volume.id, DocumentSummary.source_rev.desc(), DocumentSummary.id.desc())
+                .order_by(
+                    Volume.idx, Volume.id, DocumentSummary.source_rev.desc(),
+                    DocumentSummary.updated_at.desc(), DocumentSummary.id.desc(),
+                )
             )
             for volume in volume_rows:
                 if volume.id in covered_volumes or not volume.content.strip():
@@ -1213,8 +1216,17 @@ class ContextAssembler:
         # Bridge a volume boundary with verified chapter summaries when the
         # preceding volume lacks its own summary. Never fall back to unversioned
         # notes, which may predate rewrites or contain planned later events.
+        # Summary-only refresh edits an active row in place. Older databases
+        # can have two active formats of the same revision. Pick the same row
+        # as the review dialog, even if the refreshed format has a smaller ID.
         latest_summaries = (
-            select(func.max(DocumentSummary.id).label("latest"))
+            select(
+                DocumentSummary.id.label("latest"),
+                func.row_number().over(
+                    partition_by=DocumentSummary.owner_id,
+                    order_by=(DocumentSummary.updated_at.desc(), DocumentSummary.id.desc()),
+                ).label("priority"),
+            )
             .join(ChapterBody, ChapterBody.chapter_id == DocumentSummary.owner_id)
             .where(
                 DocumentSummary.owner_type == "chapter",
@@ -1225,12 +1237,12 @@ class ContextAssembler:
                 DocumentSummary.source_rev == ChapterBody.rev,
                 func.trim(DocumentSummary.content) != "",
             )
-            .group_by(DocumentSummary.owner_id)
             .subquery()
         )
         summary_result = await self.db.execute(
             select(DocumentSummary.owner_id, DocumentSummary.content, DocumentSummary.source_rev)
             .join(latest_summaries, latest_summaries.c.latest == DocumentSummary.id)
+            .where(latest_summaries.c.priority == 1)
             .join(Chapter, Chapter.id == DocumentSummary.owner_id)
             .order_by(Chapter.idx.desc(), Chapter.id.desc())
             .limit(20)
