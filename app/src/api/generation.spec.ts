@@ -72,7 +72,7 @@ describe('generation stream failure contract', () => {
       setItem: (key: string, value: string) => storage.set(key, value),
       removeItem: (key: string) => storage.delete(key)
     })
-    setSession({ access_token: 'expired', refresh_token: 'refresh-token', user })
+    setSession({ access_token: 'expired', session_id: 'session-1', user })
     const stream = new Response('data: {"type":"done"}\n\ndata: [DONE]\n\n', {
       status: 200,
       headers: { 'content-type': 'text/event-stream' }
@@ -80,7 +80,7 @@ describe('generation stream failure contract', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response('expired', { status: 401 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
-        access_token: 'renewed', refresh_token: 'rotated', user
+        access_token: 'renewed', session_id: 'session-1', user
       }), { status: 200, headers: { 'content-type': 'application/json' } }))
       .mockResolvedValueOnce(stream)
     const onDone = vi.fn()

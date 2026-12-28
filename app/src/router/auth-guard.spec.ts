@@ -40,7 +40,7 @@ describe('authentication route guard', () => {
   it('keeps an authenticated user out of the login page', () => {
     setSession({
       access_token: 'access',
-      refresh_token: 'refresh',
+      session_id: 'session-1',
       user: { id: 'u1', name: '作者', email: null, plan: 'free' }
     })
 
@@ -53,7 +53,7 @@ describe('authentication route guard', () => {
 
   it('keeps regular users out of administrator routes', () => {
     setSession({
-      access_token: 'access', refresh_token: 'refresh',
+      access_token: 'access', session_id: 'session-1',
       user: { id: 'u1', name: '作者', email: null, plan: 'free', system_role: 'user' }
     })
     expect(authGuard(route('admin', '/admin', { admin: true }), false)).toEqual({ name: 'shelf' })
@@ -61,7 +61,7 @@ describe('authentication route guard', () => {
 
   it('allows an administrator into administrator routes', () => {
     setSession({
-      access_token: 'access', refresh_token: 'refresh',
+      access_token: 'access', session_id: 'session-1',
       user: { id: 'u1', name: '管理员', email: null, plan: 'studio', system_role: 'admin' }
     })
     expect(authGuard(route('admin', '/admin', { admin: true }), false)).toBe(true)

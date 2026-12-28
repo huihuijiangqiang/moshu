@@ -9,32 +9,39 @@ export interface SessionUser {
 
 export interface SessionTokens {
   access_token: string
-  refresh_token: string
+  session_id: string
   user: SessionUser
 }
 
+// The two credential keys are read only to migrate pre-cookie installations.
 const ACCESS_KEY = 'moshu:access-token'
 const REFRESH_KEY = 'moshu:refresh-token'
+const BROWSER_KEY = 'moshu:browser-session'
 const USER_KEY = 'moshu:session-user'
 const LOGIN_KEY = 'moshu:login-id'
 const CHANGE_EVENT = 'moshu:session-changed'
 type SessionChange = 'login' | 'logout' | 'expired' | 'external'
 let pageLogin: string | null | undefined
+let access: { login: string; id: string; token: string } | undefined
 
 function storageAvailable() {
   return typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
 }
 
 export function getAccessToken() {
-  return storageAvailable() ? localStorage.getItem(ACCESS_KEY) : null
+  return access && access.login === getLoginId() && access.id === getBrowserSessionId() ? access.token : null
 }
 
-export function getRefreshToken() {
-  return storageAvailable() ? localStorage.getItem(REFRESH_KEY) : null
+export function getBrowserSessionId() {
+  return storageAvailable() ? localStorage.getItem(BROWSER_KEY) : null
+}
+
+export function legacyRefreshToken() {
+  return storageAvailable() && !getBrowserSessionId() ? localStorage.getItem(REFRESH_KEY) : null
 }
 
 export function hasSession() {
-  return !!(getAccessToken() || getRefreshToken())
+  return !!(getBrowserSessionId() || legacyRefreshToken())
 }
 
 export function getSessionUser(): SessionUser | null {
@@ -89,30 +96,36 @@ export function watchSessionBoundary(onEnd: (reason: SessionChange) => void) {
   }
 }
 
-function writeTokens(session: SessionTokens) {
-  if (!storageAvailable()) return
-  localStorage.setItem(ACCESS_KEY, session.access_token)
-  localStorage.setItem(REFRESH_KEY, session.refresh_token)
+function writeSession(session: SessionTokens, login: string) {
+  if (!session.session_id || !session.access_token) throw new Error('登录响应缺少会话信息')
+  access = { login, id: session.session_id, token: session.access_token }
+  localStorage.setItem(BROWSER_KEY, session.session_id)
   localStorage.setItem(USER_KEY, JSON.stringify(session.user))
+  localStorage.setItem(LOGIN_KEY, login)
+  localStorage.removeItem(ACCESS_KEY)
+  localStorage.removeItem(REFRESH_KEY)
 }
 
 export function setSession(session: SessionTokens) {
   if (!storageAvailable()) return
-  writeTokens(session)
-  localStorage.setItem(LOGIN_KEY, crypto.getRandomValues(new Uint32Array(4)).join('-'))
+  writeSession(session, crypto.getRandomValues(new Uint32Array(4)).join('-'))
   window.dispatchEvent(new CustomEvent(CHANGE_EVENT, { detail: 'login' }))
 }
 
-export function rotateSession(session: SessionTokens, login: string | null, refresh: string) {
+export function rotateSession(session: SessionTokens, login: string | null) {
   assertCurrentLogin(login)
-  if (getRefreshToken() !== refresh) return getAccessToken()
-  if (getSessionUser()?.id !== session.user.id) throw new Error('续期账号不匹配')
-  writeTokens(session)
+  const id = getBrowserSessionId()
+  if (!login || (id && id !== session.session_id) || getSessionUser()?.id !== session.user.id) {
+    throw new Error('续期账号不匹配')
+  }
+  writeSession(session, login)
   return session.access_token
 }
 
 export function clearSession(reason: 'logout' | 'expired' = 'logout') {
+  access = undefined
   if (!storageAvailable()) return
+  localStorage.removeItem(BROWSER_KEY)
   localStorage.removeItem(ACCESS_KEY)
   localStorage.removeItem(REFRESH_KEY)
   localStorage.removeItem(USER_KEY)
