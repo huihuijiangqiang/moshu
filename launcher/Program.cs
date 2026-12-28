@@ -1,298 +1,173 @@
 using System.Diagnostics;
-using System.Net;
-using System.Net.Http;
-using System.Security.Cryptography;
 using System.Text;
-using System.Windows.Forms;
+using System.Text.Json;
 
 namespace Moshu.Launcher;
 
 internal static class Program
 {
-    private const string FrontendUrl = "http://127.0.0.1:8080/";
-    private const string ReadyUrl = "http://127.0.0.1:8000/health/ready";
-    private const string DockerDesktopUrl = "https://www.docker.com/products/docker-desktop/";
-
     [STAThread]
-    private static void Main(string[] args)
+    private static int Main(string[] args)
     {
+        var quiet = args.Contains("--quiet", StringComparer.OrdinalIgnoreCase);
         try
         {
-            RunAsync(args).GetAwaiter().GetResult();
+            if (quiet)
+            {
+                // A GUI process has no console code page. Read and write the
+                // redirected pipes directly without changing console settings.
+                var utf8 = new UTF8Encoding(false);
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
+                Console.SetError(new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true });
+            }
+            var options = LauncherOptions.Parse(args);
+            if (options.Help)
+            {
+                if (quiet) Console.WriteLine(LauncherOptions.Usage);
+                else MessageBox.Show(LauncherOptions.Usage, "墨枢", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
+            if (quiet)
+            {
+                Console.WriteLine(Run(options, Console.WriteLine, null).GetAwaiter().GetResult());
+                return 0;
+            }
+
+            ApplicationConfiguration.Initialize();
+            using var screen = new SetupWindow();
+            var exit = 0;
+            screen.Shown += async (_, _) =>
+            {
+                try
+                {
+                    var message = await Run(options, screen.Progress, screen.AskForAdmin);
+                    if (options.OpenBrowser && !options.Stop && !options.Verify) screen.Close();
+                    else screen.Finish(message);
+                }
+                catch (OperationCanceledException) { screen.Close(); exit = 2; }
+                catch (Exception error)
+                {
+                    screen.Close();
+                    MessageBox.Show(Describe(error), "墨枢启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    exit = 1;
+                }
+            };
+            Application.Run(screen);
+            return exit;
         }
-        catch (Exception exception)
+        catch (Exception error)
         {
-            ShowError(exception.Message);
+            if (quiet) Console.Error.WriteLine(Describe(error));
+            else MessageBox.Show(Describe(error), "墨枢启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
         }
     }
 
-    private static async Task RunAsync(string[] args)
+    private static string Describe(Exception error) => error switch
     {
-        var options = LauncherOptions.Parse(args);
-        var bundleRoot = FindBundleRoot();
-        var dataRoot = options.DataDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Moshu", "data");
-        Directory.CreateDirectory(dataRoot);
+        InvalidOperationException or TimeoutException or ArgumentException => error.Message,
+        UnauthorizedAccessException => "没有权限读取安装文件或写入数据目录，请使用当前用户可读写的本机目录。",
+        JsonException => "本地配置、安装清单或初始化信息格式无效，请核对文件或还原备份。",
+        IOException => "无法打开本机文件。请确认没有重复启动，并检查目录和剩余空间。",
+        _ => "未能启动墨枢。请检查安装文件、Docker Desktop 和本机数据目录。"
+    };
 
-        if (!File.Exists(Path.Combine(bundleRoot, "docker-compose.yml")))
+    private static async Task<string> Run(LauncherOptions options, Action<string> progress, Func<AdminLogin?>? ask)
+    {
+        var bundle = DesktopBundle.Open();
+        if (options.Verify)
         {
-            throw new InvalidOperationException(
-                "没有找到 docker-compose.yml。请将 Moshu.exe 放在 Windows 发布包根目录中。\n\n" +
-                "Windows 发布包包含当前版本源码和 Compose 配置，不能只复制单独的 EXE。");
+            progress("正在核验安装文件…");
+            await Task.Run(bundle.VerifyArchive);
+            return $"离线镜像校验通过，版本 {bundle.Revision}。";
         }
 
+        var directory = options.Directory;
+        if (options.Stop && !File.Exists(DesktopProfile.SettingsFile(directory)))
+            return "当前数据目录尚未启动墨枢。";
+        Directory.CreateDirectory(directory);
+        using var startupLock = File.Open(Path.Combine(directory, "startup.lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (!options.Stop && options.Quiet && !options.AdminStdin && !File.Exists(DesktopProfile.SettingsFile(directory)))
+            throw new InvalidOperationException("首次启动请双击应用创建管理员，或通过 --admin-stdin 提供初始化信息。");
+
+        var profile = DesktopProfile.Open(directory);
+        var docker = new Docker(directory, profile, bundle);
+        progress("正在检查 Docker Desktop…");
+        await docker.EnsureEngine(!options.Stop && !options.Quiet, progress);
         if (options.Stop)
         {
-            await RunDockerCompose(bundleRoot, dataRoot, "down", options).ConfigureAwait(false);
-            MessageBox.Show("墨枢服务已停止。", "墨枢", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
+            progress("正在停止本机墨枢服务，保留全部数据…");
+            await docker.Stop();
+            return "墨枢已停止，数据保留在 " + directory;
         }
-
-        await EnsureDockerDesktop().ConfigureAwait(false);
-        EnsureLocalEnvironment(bundleRoot);
-        await RunDockerCompose(bundleRoot, dataRoot, "up -d --build", options).ConfigureAwait(false);
-        await WaitForReady(options.Timeout).ConfigureAwait(false);
-
-        if (options.OpenBrowser)
+        DesktopProfile.ValidateFiles(directory, profile.AdminReady);
+        var port = await docker.SelectPort(options.Port, profile.Port);
+        profile = profile with { Port = port };
+        AdminLogin? login = null;
+        if (!profile.AdminReady)
         {
-            Process.Start(new ProcessStartInfo(FrontendUrl) { UseShellExecute = true });
+            if (options.AdminStdin) login = AdminLogin.Read();
+            else if (ask == null) throw new InvalidOperationException("尚未初始化，请双击应用创建管理员。");
+            else login = ask() ?? throw new OperationCanceledException();
         }
+        else if (options.AdminStdin)
+            throw new InvalidOperationException("此实例已初始化，不能重复创建管理员或覆盖密码。");
 
-        MessageBox.Show(
-            $"墨枢已启动。\n\n写作台：{FrontendUrl}\n数据目录：{dataRoot}",
-            "墨枢",
-            MessageBoxButtons.OK,
-            MessageBoxIcon.Information);
-    }
+        await bundle.LoadImages(docker, progress);
+        foreach (var folder in new[] { "postgres", "redis", "assets" })
+            Directory.CreateDirectory(Path.Combine(directory, folder));
 
-    private static string FindBundleRoot()
-    {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        for (var depth = 0; depth < 4 && directory is not null; depth++, directory = directory.Parent)
-        {
-            if (File.Exists(Path.Combine(directory.FullName, "docker-compose.yml")))
-            {
-                return directory.FullName;
-            }
-        }
-
-        return AppContext.BaseDirectory;
-    }
-
-    private static async Task EnsureDockerDesktop()
-    {
-        if (await CanRunDocker("info --format {{.ServerVersion}}").ConfigureAwait(false))
-        {
-            return;
-        }
-
-        var candidates = new[]
-        {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Docker", "Docker", "Docker Desktop.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Docker", "Docker Desktop.exe"),
-        };
-        var executable = candidates.FirstOrDefault(File.Exists);
-        if (executable is null)
-        {
-            Process.Start(new ProcessStartInfo(DockerDesktopUrl) { UseShellExecute = true });
-            throw new InvalidOperationException(
-                "未检测到 Docker Desktop。请先安装 Docker Desktop，安装完成后重新双击 Moshu.exe。\n\n" +
-                $"官方下载：{DockerDesktopUrl}");
-        }
-
-        Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true });
-        var deadline = DateTime.UtcNow.AddSeconds(180);
-        while (DateTime.UtcNow < deadline)
-        {
-            if (await CanRunDocker("info --format {{.ServerVersion}}").ConfigureAwait(false))
-            {
-                return;
-            }
-            await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-        }
-
-        throw new TimeoutException(
-            "Docker Desktop 启动超时。请确认 Docker Desktop 已完成启动，再重新运行 Moshu.exe。\n\n" +
-            $"官方下载：{DockerDesktopUrl}");
-    }
-
-    private static async Task<bool> CanRunDocker(string arguments)
-    {
-        try
-        {
-            var result = await RunProcess("docker", arguments, Directory.GetCurrentDirectory(), null).ConfigureAwait(false);
-            return result.ExitCode == 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static void EnsureLocalEnvironment(string bundleRoot)
-    {
-        var serverDirectory = Path.Combine(bundleRoot, "server");
-        var envPath = Path.Combine(serverDirectory, ".env");
-        var examplePath = Path.Combine(serverDirectory, ".env.example");
-        if (File.Exists(envPath) || !File.Exists(examplePath))
-        {
-            return;
-        }
-
-        var content = File.ReadAllText(examplePath, Encoding.UTF8);
-        content = ReplaceOrAppend(content, "JWT_SECRET_KEY", Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
-        content = ReplaceOrAppend(content, "CREDENTIAL_ENCRYPTION_KEY", Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
-        File.WriteAllText(envPath, content, new UTF8Encoding(false));
-    }
-
-    private static string ReplaceOrAppend(string content, string key, string value)
-    {
-        var pattern = $"(?m)^{System.Text.RegularExpressions.Regex.Escape(key)}=.*$";
-        var replacement = $"{key}={value}";
-        if (System.Text.RegularExpressions.Regex.IsMatch(content, pattern))
-        {
-            return System.Text.RegularExpressions.Regex.Replace(content, pattern, replacement);
-        }
-        return content.TrimEnd() + Environment.NewLine + replacement + Environment.NewLine;
-    }
-
-    private static async Task RunDockerCompose(string bundleRoot, string dataRoot, string command, LauncherOptions options)
-    {
-        var environment = new Dictionary<string, string?>
-        {
-            ["MOSHU_POSTGRES_DATA_DIR"] = Path.Combine(dataRoot, "postgres"),
-            ["MOSHU_REDIS_DATA_DIR"] = Path.Combine(dataRoot, "redis"),
-            ["MOSHU_BUILD_REVISION"] = options.BuildRevision,
-        };
-        Directory.CreateDirectory(environment["MOSHU_POSTGRES_DATA_DIR"]!);
-        Directory.CreateDirectory(environment["MOSHU_REDIS_DATA_DIR"]!);
-        var result = await RunProcess("docker", $"compose {command}", bundleRoot, environment).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"Docker Compose 执行失败（退出码 {result.ExitCode}）。\n\n{result.Output}");
-        }
-    }
-
-    private static async Task WaitForReady(TimeSpan timeout)
-    {
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-        var deadline = DateTime.UtcNow.Add(timeout);
-        while (DateTime.UtcNow < deadline)
+        progress($"正在启动本机服务并检查数据版本…\n工作台端口 {port}");
+        if (login is not null)
         {
             try
             {
-                using var response = await client.GetAsync(ReadyUrl).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode)
+                await docker.Start(options.Timeout, initialize: true);
+                progress("正在创建本机管理员…");
+                await docker.Bootstrap(login);
+                profile = profile with { AdminReady = true };
+                profile.Save(directory);
+            }
+            catch
+            {
+                // This fresh instance must never be left with bootstrap enabled.
+                await docker.Stop();
+                throw;
+            }
+            progress("正在关闭初始化入口并核对服务状态…");
+        }
+        await docker.Start(options.Timeout, initialize: false);
+        var url = $"http://127.0.0.1:{port}/workspace";
+        progress("正在检查写作台与接口…");
+        await VerifyWorkspace(url, bundle.Revision + "-" + profile.Instance);
+        profile.Save(directory);
+        if (options.OpenBrowser)
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        return $"工作台已就绪\n{url}\n数据目录 {directory}";
+    }
+
+    private static async Task VerifyWorkspace(string url, string revision)
+    {
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+            { Timeout = TimeSpan.FromSeconds(5) };
+        var ready = new Uri(new Uri(url), "/api/health/ready");
+        for (var attempt = 0; attempt < 15; attempt++)
+        {
+            try
+            {
+                using var health = JsonDocument.Parse(await client.GetStringAsync(ready));
+                var json = health.RootElement;
+                if (json.TryGetProperty("status", out var state) && state.GetString() == "ready"
+                    && json.TryGetProperty("revision", out var version) && version.GetString() == revision)
                 {
-                    return;
+                    var page = await client.GetStringAsync(url);
+                    if (page.Contains("id=\"app\"") && page.Contains("type=\"module\"")) return;
                 }
             }
-            catch (HttpRequestException)
-            {
-                // API containers need time to build, migrate, and become healthy.
-            }
-            catch (TaskCanceledException)
-            {
-                // The short request timeout is expected while the API is starting.
-            }
-            await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException) { }
+            await Task.Delay(1000);
         }
-
-        throw new TimeoutException(
-            $"墨枢 API 在 {timeout.TotalSeconds:0} 秒内没有就绪。请运行 `docker compose ps` 检查服务状态。 ");
-    }
-
-    private static async Task<ProcessResult> RunProcess(
-        string fileName,
-        string arguments,
-        string workingDirectory,
-        IReadOnlyDictionary<string, string?>? environment)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = fileName,
-            Arguments = arguments,
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        if (environment is not null)
-        {
-            foreach (var item in environment)
-            {
-                startInfo.Environment[item.Key] = item.Value;
-            }
-        }
-
-        using var process = new Process { StartInfo = startInfo };
-        process.Start();
-        var outputTask = process.StandardOutput.ReadToEndAsync();
-        var errorTask = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync().ConfigureAwait(false);
-        var output = (await outputTask.ConfigureAwait(false)) + (await errorTask.ConfigureAwait(false));
-        return new ProcessResult(process.ExitCode, output.Trim());
-    }
-
-    private static void ShowError(string message)
-    {
-        MessageBox.Show(message, "墨枢启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-    }
-
-    private readonly record struct ProcessResult(int ExitCode, string Output);
-
-    private sealed class LauncherOptions
-    {
-        public bool Stop { get; private set; }
-        public bool OpenBrowser { get; private set; } = true;
-        public string? DataDirectory { get; private set; }
-        public TimeSpan Timeout { get; private set; } = TimeSpan.FromMinutes(5);
-        public string BuildRevision { get; private set; } = "launcher";
-
-        public static LauncherOptions Parse(string[] args)
-        {
-            var options = new LauncherOptions();
-            for (var index = 0; index < args.Length; index++)
-            {
-                switch (args[index].ToLowerInvariant())
-                {
-                    case "--stop":
-                        options.Stop = true;
-                        break;
-                    case "--no-browser":
-                        options.OpenBrowser = false;
-                        break;
-                    case "--data-dir" when index + 1 < args.Length:
-                        options.DataDirectory = Path.GetFullPath(args[++index]);
-                        break;
-                    case "--timeout" when index + 1 < args.Length && int.TryParse(args[index + 1], out var seconds):
-                        options.Timeout = TimeSpan.FromSeconds(Math.Clamp(seconds, 30, 1800));
-                        index++;
-                        break;
-                    case "--revision" when index + 1 < args.Length:
-                        options.BuildRevision = args[++index];
-                        break;
-                    case "--help":
-                    case "-h":
-                        MessageBox.Show(
-                            "Moshu.exe\n\n" +
-                            "双击：启动 Docker Compose 并打开写作台\n" +
-                            "--stop：停止服务\n" +
-                            "--data-dir <目录>：指定数据目录\n" +
-                            "--no-browser：启动后不打开浏览器\n" +
-                            "--timeout <秒>：健康检查超时（30-1800）",
-                            "墨枢",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Information);
-                        Environment.Exit(0);
-                        break;
-                    default:
-                        throw new ArgumentException($"未知参数：{args[index]}");
-                }
-            }
-            return options;
-        }
+        throw new InvalidOperationException("工作台与当前数据实例未能同时就绪。请检查端口占用和 Docker 容器状态。");
     }
 }
