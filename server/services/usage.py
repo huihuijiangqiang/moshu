@@ -189,6 +189,21 @@ async def _release_expired_reservations(
         log.detail = {**(log.detail or {}), "release_reason": "reservation_expired"}
 
 
+def generation_reservation_quote(
+    rates: dict[str, int], *, model_tier: str, prompt_tokens: int, target_words: int
+) -> tuple[str, int]:
+    """Return the class and maximum credit hold, without consuming any balance."""
+    price_class = "advanced" if model_tier == "premium" else "basic"
+    max_completion_tokens = min(32_000, max(800, int(target_words * 1.8)))
+    return price_class, calculate_credits(
+        rates,
+        price_class,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=0,
+        completion_tokens=max_completion_tokens,
+    )
+
+
 async def reserve_generation(
     db: AsyncSession,
     *,
@@ -207,14 +222,8 @@ async def reserve_generation(
     _reset_quota_if_due(user, now)
     await _release_expired_reservations(db, user, now)
     rates = await get_credit_rates(db)
-    price_class = "advanced" if model_tier == "premium" else "basic"
-    max_completion_tokens = min(32_000, max(800, int(target_words * 1.8)))
-    reserved = calculate_credits(
-        rates,
-        price_class,
-        prompt_tokens=prompt_tokens,
-        cached_tokens=0,
-        completion_tokens=max_completion_tokens,
+    price_class, reserved = generation_reservation_quote(
+        rates, model_tier=model_tier, prompt_tokens=prompt_tokens, target_words=target_words
     )
     available = user.quota_remaining + user.purchased_credits_remaining
     if reserved > available:

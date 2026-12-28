@@ -105,6 +105,8 @@ class PromptPackage:
 
     @property
     def prompt_tokens(self) -> int:
+        if "promptTokens" in self.preflight:
+            return self.preflight["promptTokens"]
         return tokenizer.count("\n".join(message["content"] for message in self.messages))
 
     @property
@@ -458,14 +460,8 @@ class GenerationService:
             f"# 作品与章节元数据\n{project_metadata}\n\n"
             f"{context_text}\n\n# 本章章纲\n{outline_text}\n\n# 当前指令\n{current_instruction}"
         )
-        prompt_tokens = tokenizer.count(
-            "\n".join(
-                [
-                    *[message for message in system_parts],
-                    user_prompt,
-                ]
-            )
-        )
+        system_prompt = "\n\n".join(system_parts)
+        prompt_tokens = tokenizer.count(system_prompt + "\n" + user_prompt)
         input_checks = context.guidance.get("inputChecks", [])
         warning_count = sum(
             1
@@ -511,7 +507,7 @@ class GenerationService:
             context=context,
             skills=skills,
             messages=[
-                {"role": "system", "content": "\n\n".join(system_parts)},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             route=resolved_route,

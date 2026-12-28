@@ -73,6 +73,8 @@ from services.provenance import PROVENANCE_ALGORITHM, generated_paragraph_hashes
 from services.usage import (
     InsufficientCreditsError,
     UsageReservation,
+    generation_reservation_quote,
+    get_credit_rates,
     record_user_key_generation,
     release_reservation,
     reserve_generation,
@@ -1403,7 +1405,15 @@ async def preview_generation_prompt(
 ):
     """Return the exact prompt package without model calls, reservations, or usage writes."""
     package = await _prepare_preview(request, user, db)
-    return _preview_payload(package)
+    result = _preview_payload(package)
+    held = 0
+    if package.billing_mode == "platform":
+        _, held = generation_reservation_quote(
+            await get_credit_rates(db), model_tier=package.model_tier,
+            prompt_tokens=package.prompt_tokens, target_words=package.target_words,
+        )
+    result["billing"] = {"mode": package.billing_mode, "estimatedReservedCredits": held}
+    return result
 
 
 @router.post("/chapter")

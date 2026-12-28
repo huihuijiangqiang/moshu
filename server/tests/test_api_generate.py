@@ -227,6 +227,9 @@ async def test_prompt_preview_returns_exact_package_without_charging(
     assert payload["chapterId"] == "preview_ch"
     assert payload["targetWords"] == 1200
     assert payload["tokenBudget"]["prompt"] > 0
+    assert payload["tokenBudget"]["prompt"] == payload["preflight"]["promptTokens"]
+    assert payload["billing"]["mode"] == "platform"
+    assert payload["billing"]["estimatedReservedCredits"] > 0
     assert payload["tokenBudget"]["mode"] == "smart"
     assert payload["tokenBudget"]["modelWindow"] == 256000
     assert payload["tokenBudget"]["total"] == 64000
@@ -659,6 +662,7 @@ async def test_user_model_config_routes_preview_and_generation_without_platform_
     assert preview.status_code == 200
     assert preview.json()["model"] == {"id": "author-novel-model", "tier": "custom"}
     assert preview.json()["provider"]["source"] == "user"
+    assert preview.json()["billing"] == {"mode": "user_key", "estimatedReservedCredits": 0}
     assert preview.json()["contextStats"]["modelWindowTokens"] == 32768
     assert preview.json()["contextStats"]["reservedOutputTokens"] == 1440
     assert preview.json()["contextStats"]["safetyMarginTokens"] == 2048
