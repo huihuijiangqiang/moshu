@@ -107,9 +107,13 @@ async function backupNow() {
     if (id !== projectId.value) return
     saveFile(file.blob, file.filename)
     message.value = `已生成 ${file.filename}`
-  } catch {
+  } catch (caught) {
     if (id !== projectId.value) return
-    error.value = '备份生成失败，请稍后重试。'
+    if (caught instanceof ApiError && caught.status === 413) {
+      error.value = '备份超出体积限制，请先单独导出正文。原有版本均已保留。'
+    } else if (caught instanceof ApiError && caught.status === 409) {
+      error.value = '备份时正文发生变化或版本不完整，请检查保存状态后重新下载。'
+    } else error.value = '备份生成失败，请稍后重试。'
   } finally {
     busy.value = null
   }
@@ -124,16 +128,19 @@ async function restoreBackup(event: Event) {
   error.value = ''
   message.value = ''
   try {
-    const payload = await readBackupPayload(file)
-    const restored = await exportApi.restore(payload)
+    const restored = /\.zip$/i.test(file.name)
+      ? await exportApi.restoreBundle(file)
+      : await exportApi.restore(await readBackupPayload(file))
     await router.push(`/projects/${encodeURIComponent(restored.id)}/write`)
   } catch (caught) {
     if (caught instanceof BackupFileError && caught.kind === 'too_large') {
       error.value = '备份文件超过 100 MB，无法在浏览器中恢复。'
     } else if (caught instanceof BackupFileError) {
       error.value = '文件不是有效的 JSON 备份。'
-    } else if (caught instanceof ApiError && caught.status === 422) {
-      error.value = '备份格式不兼容或文件已损坏。'
+    } else if (caught instanceof ApiError && caught.status === 413) {
+      error.value = '文件或解压后的数据超出恢复限制。原作品未修改。'
+    } else if (caught instanceof ApiError && [415, 422].includes(caught.status)) {
+      error.value = '请选择墨枢作品备份 ZIP 或旧版 JSON。分章投稿包不能恢复作品。'
     } else if (caught instanceof ApiError && [401, 403].includes(caught.status)) {
       error.value = '当前账号没有恢复权限，请重新登录后再试。'
     } else {
@@ -216,12 +223,12 @@ async function restoreBackup(event: Event) {
     <section v-if="store.can('export')" class="backup-band" aria-labelledby="backup-title">
       <div>
         <h2 id="backup-title">作品备份与恢复</h2>
-        <p>JSON 备份包含每章最近 50 条正文历史、章纲、设定关系和我的笔记。恢复时创建新作品，原稿保留。</p>
+        <p>备份 ZIP 含正文、每章最近 50 条历史、章纲、设定关系和我的私人笔记。请妥善保管。可用备份 ZIP 或旧版 JSON 恢复为新作品，原稿保留。</p>
       </div>
       <div class="backup-actions">
         <button type="button" :disabled="!loaded || busy !== null" @click="backupNow">{{ busy === 'backup' ? '正在备份…' : '下载作品备份' }}</button>
         <button type="button" :disabled="busy !== null" @click="restoreInput?.click()">{{ busy === 'restore' ? '正在恢复…' : '从备份恢复' }}</button>
-        <input ref="restoreInput" type="file" accept="application/json,.json" hidden @change="restoreBackup">
+        <input ref="restoreInput" type="file" accept="application/zip,.zip,application/json,.json" hidden @change="restoreBackup">
       </div>
     </section>
 

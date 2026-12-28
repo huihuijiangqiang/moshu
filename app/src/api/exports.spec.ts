@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { MAX_BACKUP_BYTES, readBackupPayload } from './exports'
+import { exportApi, MAX_BACKUP_BYTES, readBackupPayload } from './exports'
 
 describe('readBackupPayload', () => {
+  it('rejects oversized compressed archives before sending them', async () => {
+    await expect(exportApi.restoreBundle({ size: MAX_BACKUP_BYTES + 1 } as File))
+      .rejects.toMatchObject({ kind: 'too_large' })
+  })
   it('accepts a JSON object backup', async () => {
     const file = new File(['{"schema_version":1}'], 'backup.json', { type: 'application/json' })
     await expect(readBackupPayload(file)).resolves.toEqual({ schema_version: 1 })

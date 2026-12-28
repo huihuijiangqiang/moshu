@@ -77,7 +77,16 @@ export const exportApi = {
   },
 
   backup(projectId: string) {
-    return download(`/projects/${projectId}/backup`, 'moshu-backup.json')
+    return download(`/projects/${projectId}/backup?format=zip`, 'moshu-backup.zip')
+  },
+
+  async restoreBundle(file: File) {
+    if (file.size > MAX_BACKUP_BYTES) throw new BackupFileError('too_large')
+    return request<RestoredProject>('/projects/restore-bundle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: file
+    })
   },
 
   restore(payload: Record<string, unknown>) {
