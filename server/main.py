@@ -24,8 +24,8 @@ from api import (
     admin,
     agent,
     auth,
-    browser_auth,
     billing,
+    browser_auth,
     chapter_chunks,
     chapters,
     codex,
@@ -33,6 +33,7 @@ from api import (
     deconstruct,
     exports,
     generate,
+    manuscript_review,
     model_configs,
     naturalization,
     orgs,
@@ -189,6 +190,7 @@ app.include_router(codex.router, prefix="/codex", tags=["设定库"])
 app.include_router(adaptations.router, tags=["漫剧改编"])
 app.include_router(production_jobs.router, tags=["漫剧出图"])
 app.include_router(generate.router, prefix="/generate", tags=["生成"])
+app.include_router(manuscript_review.router, prefix="/generate", tags=["生成"])
 app.include_router(model_configs.router, prefix="/account", tags=["模型配置"])
 app.include_router(admin.router, prefix="/admin", tags=["管理"])
 app.include_router(orgs.router, prefix="/orgs", tags=["组织"])
