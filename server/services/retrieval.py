@@ -32,6 +32,7 @@ from db.models_codex import CodexAlias, CodexEntry, resolve_codex_statuses
 from db.models_consistency_extended import DocumentSummary
 from db.models_core import Chapter
 from services.chapter_chunks import current_chunk_query
+from services.distant_text import local_distant_evidence
 from services.providers import EmbeddingProvider
 
 STRUCTURED_QUERY_GROUPS = ("characters", "locations", "items", "foreshadows", "scenes")
@@ -842,6 +843,16 @@ class ConsistencyRetrieval:
             ),
             reverse=True,
         )
+        if (
+            isinstance(query_vectors, PromptQueryVectors)
+            and query_vectors.incomplete
+            and eligible_chapters
+            and len(results) < top_k
+        ):
+            local = await local_distant_evidence(
+                db, project_id, eligible_chapters, normalized_queries, top_k - len(results),
+            )
+            results = deduplicate_retrieval_results([*results, *local])
         return results[:top_k]
 
     @staticmethod

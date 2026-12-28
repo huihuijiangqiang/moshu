@@ -233,10 +233,15 @@ class ContextAssembler:
             query_vectors=query_vectors,
         )
         if query_vectors.incomplete:
+            local_count = sum(row.get("source") == "local_phrase" for row in structured_results or [])
             guidance.setdefault("inputChecks", []).append({
                 "id": "retrieval.incomplete",
                 "status": "attention",
-                "message": "向量检索未完成，本次仍会使用可用的设定、摘要和相邻正文。关键情节请核对远距线索。",
+                "message": (
+                    f"向量检索未完成，已按字词在较早章节找到 {local_count} 段相关原文。请核对远距线索。"
+                    if local_count else
+                    "向量检索未完成，本次仍会使用可用的设定、摘要和相邻正文。关键情节请核对远距线索。"
+                ),
             })
 
         # Layer 3: 前情摘要（本卷章摘要 + 更早的卷摘要）

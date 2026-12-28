@@ -444,8 +444,8 @@ async def count_current_chapter_chunks(db: AsyncSession, *, chapter_id: str, bod
     return {str(status): int(count) for status, count in result.all()}
 
 
-def current_chunk_query(*, project_id: str, chapter_ids: Optional[Iterable[str]] = None):
-    """Build the shared current-revision filter used by retrieval and audits."""
+def current_prose_query(*, project_id: str, chapter_ids: Optional[Iterable[str]] = None):
+    """Current text can be searched locally while its embedding is pending."""
     stmt = (
         select(ChapterChunk)
         .join(Chapter, Chapter.id == ChapterChunk.chapter_id)
@@ -453,8 +453,7 @@ def current_chunk_query(*, project_id: str, chapter_ids: Optional[Iterable[str]]
         .where(ChapterChunk.project_id == project_id)
         .where(Chapter.project_id == project_id)
         .where(Chapter.deleted_at.is_(None))
-        .where(ChapterChunk.status == "ready")
-        .where(_compatible_vector())
+        .where(ChapterChunk.status != "stale")
         .where(ChapterChunk.body_rev == ChapterBody.rev)
     )
     if chapter_ids is not None:
@@ -463,10 +462,18 @@ def current_chunk_query(*, project_id: str, chapter_ids: Optional[Iterable[str]]
     return stmt
 
 
+def current_chunk_query(*, project_id: str, chapter_ids: Optional[Iterable[str]] = None):
+    """Only ready vectors in the active embedding space can be compared."""
+    return current_prose_query(project_id=project_id, chapter_ids=chapter_ids).where(
+        ChapterChunk.status == "ready", _compatible_vector(),
+    )
+
+
 __all__ = [
     "ProjectChunkIndexStatus",
     "current_chunk_states_by_chapter",
     "current_chunk_query",
+    "current_prose_query",
     "embed_pending_chapter_chunks",
     "mark_chapter_chunks_failed",
     "mark_current_chapter_chunks_for_reindex",
