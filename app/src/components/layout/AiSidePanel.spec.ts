@@ -963,6 +963,50 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('uses the optional length limit in preview and can undo only the proposed tail', async () => {
+    const { wrapper } = await mountPanel()
+    wrapper.vm.openTab('ai')
+    await flushPromises()
+    const preview = vi.spyOn(generationApi, 'previewGeneration')
+    const lengthOption = wrapper.get('.length-toggle input')
+    expect((lengthOption.element as HTMLInputElement).checked).toBe(false)
+    await lengthOption.setValue(true)
+    await wrapper.findAll('button').find(button => button.text() === '预览提示词')!.trigger('click')
+    await flushPromises()
+    expect(preview.mock.calls[0][0]).toMatchObject({ stopAtParagraph: true, targetWords: 3000 })
+    const detail: GenerationDraftDetail = {
+      id: 'long-candidate', runId: 'test', projectId: 'p1', chapterId: 'ch87', kind: 'chapter',
+      status: 'ready', generatedWords: 300, excerpt: '', requestSummary: {}, errorCode: null,
+      createdAt: '2026-09-07T10:00:00Z', updatedAt: '2026-09-07T10:00:00Z', acceptedAt: null,
+      reviewVersion: 3, review: { total: 3, accepted: 1, pending: 1, rejected: 1 }, content: '结尾。\n原来拒绝的。\n超出的。',
+      segments: [
+        { id: 'p1', text: '结尾。', decision: 'accepted' },
+        { id: 'p2', text: '原来拒绝的。', decision: 'rejected' },
+        { id: 'p3', text: '超出的。', decision: 'pending' }
+      ],
+      length: { target: 200, words: 290, lower: 180, upper: 220, state: 'long', paragraphStop: false,
+        suggestion: { throughId: 'p1', throughParagraph: 1, words: 200, ending: '结尾。', remaining: 1 } }
+    }
+    vi.spyOn(generationDraftApi, 'get').mockResolvedValue(detail)
+    const review = vi.spyOn(generationDraftApi, 'review')
+      .mockResolvedValueOnce({ ...detail, reviewVersion: 4,
+        length: { ...detail.length!, words: 200, state: 'within', suggestion: undefined } })
+      .mockResolvedValueOnce({ ...detail, reviewVersion: 5 })
+    await wrapper.setProps({ drafts: [detail] })
+    await wrapper.vm.openDraft(detail)
+    await flushPromises()
+    expect(wrapper.get('.draft-length').text()).toContain('结尾。')
+    await wrapper.get('.draft-length button').trigger('click')
+    await flushPromises()
+    expect(review).toHaveBeenCalledWith(detail.id, ['p3'], 'rejected', 3)
+    expect(wrapper.get('.draft-length').text()).toContain('撤销本次分段')
+    await wrapper.get('.draft-length button').trigger('click')
+    await flushPromises()
+    expect(review).toHaveBeenLastCalledWith(detail.id, ['p3'], 'pending', 4)
+    expect(wrapper.emitted('insertDraft')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('persists paragraph decisions and inserts only accepted draft text', async () => {
     const summary: GenerationDraftSummary = {
       id: 'draft-review', runId: 'run-review', projectId: 'p1', chapterId: 'ch87', kind: 'chapter',

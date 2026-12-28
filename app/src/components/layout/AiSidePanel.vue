@@ -90,6 +90,9 @@ const outlinePreview = computed(() => {
 })
 const visibleOutline = computed(() => outlineExpanded.value ? project.active?.outline : outlinePreview.value.items)
 const targetWords = ref(3000)
+const stopAtParagraph = ref(false)
+const resumeAtParagraph = ref(false)
+const lengthUndo = ref<{ draftId: string; reviewVersion: number; ids: string[] } | null>(null)
 const model = ref<'basic' | 'advanced'>('basic')
 const contextMode = ref<ContextMode>('smart')
 const chapterInstruction = ref('')
@@ -529,6 +532,7 @@ function toggleBudget(event: Event) {
 function generationOptions(): GenerationControls {
   return {
     targetWords: Math.max(200, Math.min(20000, Math.round(targetWords.value || 3000))),
+    ...(stopAtParagraph.value && { stopAtParagraph: true }),
     model: model.value,
     useStyleProfile: chapterUseStyle.value,
     dialogueDensity: chapterDialogue.value,
@@ -1052,7 +1056,9 @@ async function openDraft(draft: Pick<GenerationDraftSummary, 'id'>) {
     }
     selectedDraft.value = data
     const original = data.requestSummary
-    const remaining = (original.targetWords ?? 0) - data.generatedWords
+    lengthUndo.value = null
+    resumeAtParagraph.value = !!original.stopAtParagraph
+    const remaining = (original.targetWords ?? 0) + (original.prefixWords ?? 0) - data.generatedWords
     additionalWords.value = remaining > 0 ? Math.min(20000, Math.max(200, remaining)) : 800
     continuationNote.value = original.instruction ?? ''
     // An interrupted draft opens at the saved seam. Normal reviews start at the top.
@@ -1080,6 +1086,7 @@ function resumeDraft() {
   emit('continueDraft', draft, {
     expectedProvider,
     targetWords: additionalWords.value,
+    ...(draft.kind === 'chapter' && resumeAtParagraph.value && { stopAtParagraph: true }),
     instruction: continuationNote.value.trim(),
     model: original.model ?? 'basic',
     modelId: original.modelId ?? undefined,
@@ -1166,6 +1173,31 @@ async function decideDraftSegments(segmentIds: string[], decision: GenerationDra
   } finally {
     draftReviewBusy.value = false
   }
+}
+
+async function setLengthBoundary() {
+  const draft = selectedDraft.value
+  const proposal = draft?.length?.suggestion
+  if (!draft || !proposal || draftReviewBusy.value) return
+  const index = draft.segments.findIndex(segment => segment.id === proposal.throughId)
+  if (index < 0) return
+  const items = draft.segments.slice(index + 1).filter(segment => segment.decision !== 'rejected')
+  if (!items.length || items.length !== proposal.remaining || items.some(row => row.decision !== 'pending')) return
+  const ids = items.map(item => item.id)
+  await decideDraftSegments(ids, 'rejected')
+  const current = selectedDraft.value
+  if (current?.id === draft.id && !draftDetailError.value
+      && current.reviewVersion === draft.reviewVersion + Math.ceil(ids.length / DRAFT_REVIEW_BATCH_SIZE)) {
+    lengthUndo.value = { draftId: current.id, reviewVersion: current.reviewVersion, ids }
+  }
+}
+
+async function undoLengthBoundary() {
+  const change = lengthUndo.value
+  const draft = selectedDraft.value
+  if (!change || !draft || draft.id !== change.draftId || draft.reviewVersion !== change.reviewVersion) return
+  await decideDraftSegments(change.ids, 'pending')
+  lengthUndo.value = null
 }
 
 function decideAllDraftSegments(decision: Exclude<GenerationDraftDecision, 'pending'>) {
@@ -1422,6 +1454,11 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             />
           </div>
         </details>
+        <label class="length-toggle">
+          <input v-model="stopAtParagraph" type="checkbox" :disabled="props.generating">
+          达到 {{ goalLabel }} 字后在段末停笔
+        </label>
+        <p v-if="stopAtParagraph" class="model-billing">不计标点。停笔后请审阅结尾，已收到的文字全部保留。服务商可能继续计费。</p>
         <p v-if="currentPreview || personalModel" class="model-billing">
           {{ currentPreview ? billingLabel(currentPreview) : '由服务商计费，站内不扣积分' }}
         </p>
@@ -1580,6 +1617,26 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           {{ selectedDraft.generatedWords }} 字 · {{ draftTime(selectedDraft.createdAt) }} ·
           {{ selectedDraft.review.accepted }} 接受 / {{ selectedDraft.review.rejected }} 拒绝 / {{ selectedDraft.review.pending }} 待定
         </div>
+        <section v-if="selectedDraft.length" class="draft-length" aria-label="候选篇幅">
+          <div class="row-between">
+            <strong>保留 {{ selectedDraft.length.words.toLocaleString() }} 字</strong>
+            <span>目标 {{ selectedDraft.length.target.toLocaleString() }} 字</span>
+          </div>
+          <small>含待定段落，不计标点。{{ selectedDraft.length.state === 'long'
+            ? '已超过目标 10% 以上。' : selectedDraft.length.state === 'short' ? '未达到目标的 90%。' : '在目标的 ±10% 内。' }}</small>
+          <div v-if="selectedDraft.length.suggestion && selectedDraft.status !== 'streaming'">
+            <p>可在原第 {{ selectedDraft.length.suggestion.throughParagraph }} 段收尾，约 {{ selectedDraft.length.suggestion.words.toLocaleString() }} 字。</p>
+            <blockquote>{{ selectedDraft.length.suggestion.ending }}</blockquote>
+            <button v-if="!props.mobileReadOnly" type="button" class="wk-btn wk-btn-xs"
+              :disabled="draftReviewBusy || props.acceptingDraft || !props.online" @click="setLengthBoundary">
+              将其后 {{ selectedDraft.length.suggestion.remaining }} 段标为拒绝
+            </button>
+            <small>原文保留，可撤销。请确认最后的细纲和结尾仍然完整。</small>
+          </div>
+          <button v-if="!props.mobileReadOnly && lengthUndo?.draftId === selectedDraft.id && lengthUndo.reviewVersion === selectedDraft.reviewVersion"
+            class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || props.acceptingDraft || !props.online"
+            @click="undoLengthBoundary">撤销本次分段</button>
+        </section>
         <EvidenceChecks v-if="selectedDraft.coverage?.checks" :key="selectedDraft.id"
           :checks="selectedDraft.coverage.checks" mode="candidate" @locate="locateCandidateParagraph" />
         <details v-if="selectedDraftWarnings.length" class="draft-quality" aria-label="采纳前质量检查" open>
@@ -1641,6 +1698,10 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             <input v-model.number="additionalWords" type="number" min="200" max="20000" required :disabled="props.generating" aria-label="追加字数">
           </label>
           <p v-if="!validWordCount" class="draft-warning" role="alert">请填写 200 到 20000 之间的整数。</p>
+          <label v-if="selectedDraft.kind === 'chapter'" class="length-toggle">
+            <input v-model="resumeAtParagraph" type="checkbox" :disabled="props.generating">
+            达到追加字数后在段末停笔
+          </label>
           <textarea v-model="continuationNote" rows="3" maxlength="2000" :disabled="props.generating" aria-label="续写要求" placeholder="想怎样接下去写？可选填" />
           <small>从已保存的末尾继续，生成一份新候选。原稿和正文会保留，新增请求按模型用量计费。</small>
           <p v-if="props.generationError" class="draft-warning" role="alert">{{ props.generationError }}</p>
@@ -1918,6 +1979,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
   padding-block: var(--u2);
 }
 .generation-fields label { display: grid; gap: var(--u1); }
+.length-toggle, .draft-resume .length-toggle { display: flex; align-items: center; justify-content: flex-start; gap: 7px; margin: 10px 0; font-size: var(--fs-sm); line-height: 1.65; color: var(--ink-2); cursor: pointer; }
+.length-toggle input, .draft-resume .length-toggle input { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); }
+.draft-length { padding: var(--u3); background: var(--panel-sunken); font-size: var(--fs-sm); line-height: 1.7; }
+.draft-length small { display: block; margin-top: 4px; color: var(--ink-2); }
+.draft-length p { margin: 8px 0 4px; }
+.draft-length blockquote { margin: 6px 0 10px; padding-left: 8px; border-left: 2px solid var(--primary-line); font-family: var(--font-serif); }
 .personal-model { display: grid; gap: 4px; min-width: 0; font-size: var(--fs-sm); }
 .personal-model strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--ink); }
 .model-billing { color: var(--ink-3); margin: 0 0 var(--u2); font-size: var(--fs-xs); line-height: 1.65; overflow-wrap: anywhere; }

@@ -613,6 +613,7 @@ export type ModelBinding =
 export interface GenerateOptions {
   chapterId: string
   targetWords: number
+  stopAtParagraph?: boolean
   model: 'basic' | 'advanced'
   modelId?: string
   expectedProvider?: ModelBinding
@@ -738,6 +739,9 @@ export interface GenerationDraftSummary {
     modelId?: string | null
     contextMode?: ContextMode
     targetWords?: number
+    prefixWords?: number
+    stopAtParagraph?: boolean
+    paragraphStop?: boolean
     useStyleProfile?: boolean
     dialogueDensity?: GenerateOptions['dialogueDensity']
     chapterMode?: ChapterMode
@@ -758,6 +762,15 @@ export interface GenerationDraftDetail extends GenerationDraftSummary {
   content: string
   segments: GenerationDraftSegment[]
   coverage?: GenerationCoverageReport | null
+  length?: {
+    target: number
+    words: number
+    lower: number
+    upper: number
+    state: 'short' | 'within' | 'long'
+    paragraphStop: boolean
+    suggestion?: { throughId: string; throughParagraph: number; words: number; ending: string; remaining: number }
+  }
 }
 
 export type AdaptationStatus = 'draft' | 'in_review' | 'approved'
