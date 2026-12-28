@@ -301,6 +301,43 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('uses the same author choices for preview and writing and clears the note on chapter change', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    const store = useProjectStore(pinia)
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    const preview = vi.spyOn(generationApi, 'previewGeneration')
+    const density = wrapper.get<HTMLSelectElement>('.prose-controls select')
+    const style = wrapper.get<HTMLInputElement>('.prose-style input')
+    const note = wrapper.get<HTMLTextAreaElement>('.prose-instruction textarea')
+    expect(density.element.value).toBe('mid')
+    expect(style.element.checked).toBe(true)
+    expect(note.element.maxLength).toBe(2000)
+    await style.setValue(false)
+    await density.setValue('low')
+    await note.setValue('  先写她放下扳手。  ')
+    await wrapper.findAll('button').find(button => button.text() === '预览提示词')!.trigger('click')
+    await flushPromises()
+    const settings = { dialogueDensity: 'low', useStyleProfile: false, instruction: '先写她放下扳手。' }
+    expect(preview.mock.calls[0][0]).toMatchObject(settings)
+    await note.setValue('她用左手。')
+    expect(wrapper.text()).toContain('生成参数已变化')
+    await wrapper.get('button[data-primary="true"]').trigger('click')
+    await flushPromises()
+    expect(preview).toHaveBeenCalledTimes(2)
+    const { chapterId, ...sent } = preview.mock.calls[1][0]
+    expect(chapterId).toBe(store.activeId)
+    expect(sent).toMatchObject({ ...settings, instruction: '她用左手。' })
+    expect(wrapper.emitted('generate')).toEqual([[sent]])
+    await wrapper.setProps({ generating: true })
+    expect([density, style, note].every(control => control.element.disabled)).toBe(true)
+    await wrapper.setProps({ generating: false })
+    store.activeId = store.chapters.find(c => c.id !== store.activeId)!.id
+    await flushPromises()
+    expect(note.element.value).toBe('')
+    expect(wrapper.find('.prompt-preview').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('previews the assembled prompt without starting generation', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
@@ -583,12 +620,18 @@ describe('writing reference side panel', () => {
     await flushPromises()
 
     expect(getPlan).toHaveBeenCalledWith('ch87')
+    await wrapper.get('.prose-controls select').setValue('high')
+    await wrapper.get('.prose-style input').setValue(false)
+    await wrapper.get('.prose-instruction textarea').setValue(' 敌人只通过电台说话。 ')
     const autoButton = wrapper.findAll('.long-generation-actions button').find((button) => button.text() === '连续生成剩余')
     if (!autoButton) throw new Error('continuous generation button not found')
     await autoButton.trigger('click')
     await flushPromises()
 
-    expect(queueSegment).toHaveBeenCalledWith('segment-1', expect.objectContaining({ contextMode: 'smart' }))
+    expect(queueSegment).toHaveBeenCalledWith('segment-1', expect.objectContaining({
+      contextMode: 'smart', dialogueDensity: 'high', useStyleProfile: false, instruction: '敌人只通过电台说话。'
+    }))
+    expect(wrapper.get<HTMLTextAreaElement>('.prose-instruction textarea').element.disabled).toBe(true)
     expect(wrapper.text()).toContain('连续生成已开启')
     expect(wrapper.text()).toContain('合并已完成段落')
     wrapper.unmount()

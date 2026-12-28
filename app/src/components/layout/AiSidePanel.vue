@@ -12,6 +12,7 @@ import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import ReviewPanel from '@/components/editor/ReviewPanel.vue'
+import ProseControls from './ProseControls.vue'
 import { chapterGuardState } from './chapter-guard-state'
 import type { GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, ReviewAnchor, ReviewComment, ReviewRound, ReviewWorkspace } from '@/types'
 
@@ -88,6 +89,9 @@ const visibleOutline = computed(() => outlineExpanded.value ? project.active?.ou
 const targetWords = ref(3000)
 const model = ref<'basic' | 'advanced'>('basic')
 const contextMode = ref<ContextMode>('smart')
+const chapterInstruction = ref('')
+const chapterDialogue = ref<GenerationControls['dialogueDensity']>('mid')
+const chapterUseStyle = ref(true)
 const loadingContext = ref(false)
 const contextError = ref('')
 const selectedDraft = ref<GenerationDraftDetail | null>(null)
@@ -126,6 +130,8 @@ const longPlan = ref<LongGenerationPlan | null>(null)
 const longTargetWords = ref(4800)
 const longSegmentWords = ref(2400)
 const longInstruction = ref('')
+const longDialogue = ref<GenerationControls['dialogueDensity']>('mid')
+const longUseStyle = ref(true)
 const longPlanLoading = ref(false)
 const longPlanBusy = ref(false)
 const longPlanError = ref('')
@@ -299,8 +305,8 @@ async function queueLongNext() {
     const queued = await longGenerationApi.queueSegment(segment.id, {
       model: longModel.value,
       contextMode: longContextMode.value,
-      dialogueDensity: 'mid',
-      useStyleProfile: true,
+      dialogueDensity: longDialogue.value,
+      useStyleProfile: longUseStyle.value,
       instruction: longInstruction.value.trim()
     })
     if (longPlan.value) {
@@ -405,6 +411,7 @@ watch(
 
 watch(() => project.activeId, () => {
   clearLongPoll()
+  longInstruction.value = ''
   longPlan.value = null
   longPlanError.value = ''
   longAutoRun.value = false
@@ -510,10 +517,11 @@ function toggleBudget(event: Event) {
 
 function generationOptions(): GenerationControls {
   return {
-    targetWords: Math.max(200, Math.min(20000, targetWords.value || 3000)),
+    targetWords: Math.max(200, Math.min(20000, Math.round(targetWords.value || 3000))),
     model: model.value,
-    useStyleProfile: true,
-    dialogueDensity: 'high',
+    useStyleProfile: chapterUseStyle.value,
+    dialogueDensity: chapterDialogue.value,
+    instruction: chapterInstruction.value.trim(),
     contextMode: contextMode.value
   }
 }
@@ -765,7 +773,7 @@ const generationErrorLabel = computed(() => {
 })
 const styleName = computed(() => {
   const id = project.project?.styleProfile
-  return id ? styles.byId.get(id)?.name ?? '已绑定风格档' : '未设置'
+  return id ? styles.byId.get(id)?.name ?? '已绑定风格档' : undefined
 })
 
 /** 本章引用的设定：mock 下按章号反查 refChapters */
@@ -813,6 +821,8 @@ const effectiveReferenceStates = computed(() => {
 
 watch(() => project.activeId, () => {
   ++referenceStateRequest
+  chapterInstruction.value = ''
+  continuationNote.value = ''
   generationNotice.value = ''
   ++draftRequest
   draftDetailLoading.value = false
@@ -1186,24 +1196,28 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           </summary>
           <div class="generation-fields">
             <label>模型档位
-              <select v-model="model" class="wk-input">
+              <select v-model="model" class="wk-input" :disabled="props.generating">
                 <option value="basic">基础档</option>
                 <option value="advanced">高级档</option>
               </select>
             </label>
             <label>目标字数
-              <input v-model.number="targetWords" class="wk-input" type="number" min="200" max="20000" step="100">
+              <input v-model.number="targetWords" class="wk-input" type="number" min="200" max="20000" step="100" :disabled="props.generating">
             </label>
             <div class="context-mode-field">
               <span>上下文范围</span>
               <div class="context-mode-control" role="radiogroup" aria-label="上下文范围">
                 <button
                   v-for="item in CONTEXT_MODES" :key="item.value" type="button" role="radio"
-                  :aria-checked="contextMode === item.value" :title="item.title" @click="contextMode = item.value"
+                  :aria-checked="contextMode === item.value" :title="item.title" :disabled="props.generating" @click="contextMode = item.value"
                 >{{ item.label }}</button>
               </div>
             </div>
-            <div class="row-between"><span>风格档</span><span>{{ styleName }}</span></div>
+            <ProseControls
+              v-model:dialogue="chapterDialogue" v-model:use-style="chapterUseStyle"
+              v-model:instruction="chapterInstruction" scope="chapter"
+              :style-name="styleName" :disabled="props.generating"
+            />
           </div>
         </details>
         <button
@@ -1304,7 +1318,11 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           <label><span>模型档位</span><select v-model="longModel"><option value="basic">均衡</option><option value="advanced">高级</option></select></label>
           <label><span>上下文</span><select v-model="longContextMode"><option value="smart">智能</option><option value="standard">标准</option><option value="deep">深度</option><option value="fast">快速</option></select></label>
         </div>
-        <label class="long-generation-instruction"><span>本轮补充要求（可选）</span><textarea v-model="longInstruction" rows="3" maxlength="2000" placeholder="例如：本段必须让女主拿到第一条可验证的线索，并在结尾留下新的风险。" /></label>
+        <ProseControls
+          v-model:dialogue="longDialogue" v-model:use-style="longUseStyle"
+          v-model:instruction="longInstruction" scope="segment"
+          :style-name="styleName" :disabled="longPlanBusy || longRunning || longAutoRun"
+        />
         <p v-if="longPlanError" class="long-generation-error" role="alert">{{ longPlanError }}</p>
         <p v-if="longPlanLoading" class="long-generation-state" role="status">正在读取分段计划…</p>
         <template v-if="longPlan?.segments.length">
@@ -1678,7 +1696,6 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .generation-fields label { display: grid; gap: var(--u1); }
 .generation-fields .wk-input { min-width: 0; font-size: var(--fs-sm); }
 .generation-fields > div { grid-column: 1 / -1; }
-.generation-fields .row-between > :last-child { max-width: 75%; text-align: right; }
 .context-budget { padding-block: var(--u1); }
 .preflight-progress { display: flex; align-items: center; justify-content: space-between; gap: var(--u2); font-size: var(--fs-sm); color: var(--ink-2); }
 .preflight-progress button { flex: none; }
@@ -1908,10 +1925,9 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .long-generation-card { display: grid; gap: var(--u4); padding: var(--u4); }
 .long-generation-intro { margin: 0; color: var(--ink-3); font-size: var(--fs-sm); line-height: 1.7; }
 .long-generation-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--u3); }
-.long-generation-fields label, .long-generation-instruction { display: grid; gap: 5px; color: var(--ink-3); font-size: var(--fs-xs); }
-.long-generation-fields input, .long-generation-fields select, .long-generation-instruction textarea { width: 100%; min-width: 0; padding: 7px 8px; color: var(--ink); background: var(--paper); border: var(--hair) solid var(--line-strong); border-radius: 3px; font: inherit; }
-.long-generation-fields input:focus, .long-generation-fields select:focus, .long-generation-instruction textarea:focus { outline: 2px solid var(--primary-soft); border-color: var(--primary); }
-.long-generation-instruction textarea { resize: vertical; line-height: 1.6; }
+.long-generation-fields label { display: grid; gap: 5px; color: var(--ink-3); font-size: var(--fs-xs); }
+.long-generation-fields input, .long-generation-fields select { width: 100%; min-width: 0; padding: 7px 8px; color: var(--ink); background: var(--paper); border: var(--hair) solid var(--line-strong); border-radius: 3px; font: inherit; }
+.long-generation-fields input:focus, .long-generation-fields select:focus { outline: 2px solid var(--primary-soft); border-color: var(--primary); }
 .long-generation-error { margin: 0; padding: 7px 9px; color: var(--alert-ink); background: var(--alert-soft); border-left: 3px solid var(--alert); font-size: var(--fs-sm); line-height: 1.6; }
 .long-generation-state { margin: 0; color: var(--ink-3); font-size: var(--fs-sm); }
 .long-generation-progress { display: grid; gap: 7px; color: var(--ink-2); font-size: var(--fs-xs); }
