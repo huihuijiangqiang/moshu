@@ -538,8 +538,9 @@ function clearChapterScope() {
       <main class="wk-pane wk-pane-paper guard-detail" aria-label="告警详情">
         <GuardCoverage
           v-if="!USE_MOCK && guard.loaded && !guard.loadError && guard.loadedProjectId && guard.loadedProjectId === route.params.projectId &&
-            !active && !guard.scanning && !guard.scanRequestPending && !guard.timelineReflowPending && (scopedChapterId ? scopedRev : bodyCount)"
-          :project-id="guard.loadedProjectId" :chapter-id="scopedChapterId" :updated-at="guard.overview.latestActivityAt"
+            !guard.scanRequestPending && !guard.timelineReflowPending && (scopedChapterId ? scopedRev : bodyCount)"
+          :project-id="guard.loadedProjectId" :chapter-id="scopedChapterId" :checking="active"
+          :updated-at="scopedChapterId ? scopedRun?.updatedAt : guard.overview.latestActivityAt"
         />
         <template v-if="selected">
           <div class="paper-bar">

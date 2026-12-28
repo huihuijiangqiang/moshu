@@ -41,6 +41,22 @@ describe('守卫证据范围', () => {
     view.unmount()
   })
 
+  it('检查过程中保留已有证据，等检查结束再刷新一次', async () => {
+    const read = vi.spyOn(http, 'request').mockResolvedValueOnce(whole).mockResolvedValue({ ...whole, facts: 1399 })
+    const view = mount(GuardCoverage, { props: { ...props, checking: true, updatedAt: 'start' } })
+    await flushPromises()
+    expect(view.text()).toContain('检查结束后更新统计')
+    await view.setProps({ updatedAt: 'scanning' })
+    await view.setProps({ updatedAt: 'summarizing' })
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(view.text()).toContain('1,234 条事实')
+    await view.setProps({ checking: false, updatedAt: 'done' })
+    await flushPromises()
+    expect(view.text()).toContain('1,399 条事实')
+    expect(read).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
   it('统计失败可单独重试，只有一章有时间证据时不宣称跨章可比', async () => {
     vi.spyOn(http, 'request').mockRejectedValueOnce(new Error('internal'))
       .mockResolvedValueOnce({ ...whole, ordered: 2, ordered_chapters: 1 })
