@@ -370,8 +370,8 @@ async def test_long_queue_uses_real_billing_and_personal_config_revisions(
     app_client, async_db_session, seed_project, auth_headers, monkeypatch, case,
 ):
     """Exercise the queue, database lease, account routes and ledger together. No external calls."""
-    from services import long_generation_runner as runner
     from db.models_admin import SystemSetting
+    from services import long_generation_runner as runner
 
     db = async_db_session
     await seed_project()
@@ -440,7 +440,10 @@ async def test_long_queue_uses_real_billing_and_personal_config_revisions(
         assert result["status"] == "ready" and result["runId"] == segment.run_id
         assert len(logs) == 1 and logs[0].status == "completed"
         assert logs[0].reserved_credits == logs[0].credits == 0
-        assert logs[0].detail == {"billing_mode": "user_key", "model_config_id": created["configId"]}
+        assert logs[0].detail["billing_mode"] == "user_key"
+        assert logs[0].detail["model_config_id"] == created["configId"]
+        assert logs[0].detail["usage_source"] == "reported"
+        assert logs[0].detail["interrupted"] is False
         assert (logs[0].prompt_tokens, logs[0].completion_tokens) == (458, 912)
         return
     error = {"reprice": "generation_quote_changed", "insufficient": "insufficient_credits",
@@ -452,3 +455,84 @@ async def test_long_queue_uses_real_billing_and_personal_config_revisions(
         assert logs[0].credits == 0 and logs[0].detail["release_reason"] == error
     else:
         assert logs == []
+
+
+@pytest.mark.parametrize("mode", ["partial", "personal", "taken", "cancel", "expired", "success"])
+async def test_segment_interruption_keeps_tail_and_only_meters_new_output(
+    app_client, async_db_session, seed_project, auth_headers, monkeypatch, mode,
+):
+    import asyncio
+
+    from memory.tokenizer import tokenizer
+    from services.generation import GenerationProviderError
+
+    db = async_db_session
+    await seed_project()
+    author = await db.get(User, "user_a")
+    author.quota_remaining = 1000
+    prefix = "这是之前已经保存的内容。" * 13
+    first = "今天一早她提着伞。" * 260
+    tail = "门口的信封还在。"
+    segment = GenerationSegment(
+        id="seg", project_id="proj_a", chapter_id="ch_a", segment_index=0, target_words=3000,
+        status="running", revision=1, content_text=prefix, lease_owner="worker",
+        lease_expires_at=datetime.now(UTC) + timedelta(minutes=20), heartbeat_at=datetime.now(UTC),
+        context_manifest={"purpose": "门口的来信"},
+    )
+    db.add(segment)
+    await db.commit()
+    if mode == "personal":
+        result = await app_client.put("/account/model-config", headers=auth_headers("user_a"), json={
+            "providerName": "写作", "baseUrl": "https://example.org/v1", "model": "author-model",
+            "apiKey": "test-only-credential", "enabled": True, "revision": 0,
+        })
+        assert result.status_code == 200
+
+    async def stream(_gateway, _package):
+        yield SimpleNamespace(type="chunk", text=first)
+        yield SimpleNamespace(type="chunk", text=tail)
+        if mode == "success":
+            return
+        if mode == "taken":
+            segment.revision = 2
+            segment.lease_owner = "other"
+            segment.content_text = prefix + first + "另一个窗口写的。"
+            await db.commit()
+        if mode == "expired":
+            segment.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+            await db.commit()
+        if mode == "cancel":
+            raise asyncio.CancelledError()
+        raise GenerationProviderError("do-not-store-this", code="STREAM_INTERRUPTED")
+
+    monkeypatch.setattr("services.long_generation_runner.retryable_stream", stream)
+    operation = execute_long_segment(
+        db, segment_id="seg", user_id="user_a", lease_owner="worker",
+        lease_revision=1, options=LongSegmentOptions(),
+    )
+    if mode == "success":
+        await operation
+    else:
+        with pytest.raises(asyncio.CancelledError if mode == "cancel" else GenerationProviderError):
+            await operation
+    row = await db.get(GenerationSegment, "seg", populate_existing=True)
+    log, = (await db.scalars(select(UsageLog))).all()
+    assert log.completion_tokens == tokenizer.count(first + tail)
+    assert log.detail["usage_source"] == "estimated"
+    assert "do-not-store-this" not in str(log.detail)
+    if mode == "success":
+        run = await db.get(GenerationRun, log.run_id)
+        assert run.generated_words == count_generated_words(first + tail)
+        assert row.content_text == prefix + first + tail
+        assert log.status == "completed" and log.credits > 0
+        return
+    assert log.status == ("interrupted" if mode == "personal" else "released")
+    assert log.credits == 0 and log.detail["interrupted"]
+    assert (await db.get(User, "user_a", populate_existing=True)).quota_remaining == 1000
+    if mode in {"taken", "expired"}:
+        assert row.status == "running"
+        assert row.content_text == prefix + first + ("另一个窗口写的。" if mode == "taken" else "")
+    else:
+        assert row.content_text == prefix + first + tail
+        assert row.status == "failed" and row.error_code == "stream_interrupted"
+        assert row.lease_owner is None

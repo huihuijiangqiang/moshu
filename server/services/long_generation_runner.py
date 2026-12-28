@@ -8,10 +8,12 @@ records token usage exactly once per attempt.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
 from typing import Any
 
+from anyio import CancelScope
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,8 +28,10 @@ from services.generation import (
     count_generated_words,
     retryable_stream,
 )
+from services.generation_meter import measure_generation
 from services.long_generation import DEFAULT_MIN_OUTPUT_RATIO
 from services.long_generation_executor import (
+    MAX_CHECKPOINT_CHARS,
     SegmentLeaseLostError,
     checkpoint_hash,
     checkpoint_segment,
@@ -74,7 +78,9 @@ def _append_stream(existing: str, incoming: str) -> str:
     return existing + incoming
 
 
-def _error_code(error: Exception) -> str:
+def _error_code(error: BaseException) -> str:
+    if isinstance(error, asyncio.CancelledError):
+        return "stream_interrupted"
     if isinstance(error, GenerationProviderError):
         return "stream_interrupted" if error.code == "STREAM_INTERRUPTED" else "generation_provider_error"
     if isinstance(error, SegmentLeaseLostError):
@@ -276,6 +282,8 @@ async def execute_long_segment(
 
     reservation: UsageReservation | None = None
     usage: dict[str, Any] = {}
+    project_id = project.id
+    attempted = False
     content = existing
     checkpoint_at = len(content)
     try:
@@ -296,6 +304,7 @@ async def execute_long_segment(
             return await stop("generation_access_revoked", reservation)
         if not binding.matches(await current_model_binding(db, user_id=user_id, provider_model=options.provider_model)):
             return await stop("model_config_changed", reservation)
+        attempted = True
         async for event in retryable_stream(GenerationGateway(), package):
             if event.type == "chunk":
                 content = _append_stream(content, event.text)
@@ -310,8 +319,8 @@ async def execute_long_segment(
                         lease_seconds=LONG_SEGMENT_LEASE_SECONDS,
                     )
                     segment.content_text = content
-                    checkpoint_at = len(content)
                     await db.commit()
+                    checkpoint_at = len(content)
                     segment = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id))
                     if segment is None:
                         raise ValueError("generation segment disappeared")
@@ -328,9 +337,8 @@ async def execute_long_segment(
             lease_seconds=LONG_SEGMENT_LEASE_SECONDS,
         )
         segment.content_text = content
-        completion_tokens = int(usage.get("completion_tokens") or max(1, len(content)))
-        prompt_tokens = int(usage.get("prompt_tokens") or package.prompt_tokens)
-        cached = usage.get("prompt_tokens_details") or {}
+        new_content = content[len(existing):]
+        measured = measure_generation(package, usage, new_content)
         run = GenerationRun(
             id=hashlib.sha256(f"long:{segment_id}:{lease_revision}".encode()).hexdigest()[:32],
             user_id=user_id,
@@ -338,13 +346,14 @@ async def execute_long_segment(
             chapter_id=chapter.id,
             task_type="long_segment",
             model_tier=package.model_tier,
-            prompt_tokens=prompt_tokens,
-            cached_tokens=int(cached.get("cached_tokens") or 0),
-            completion_tokens=completion_tokens,
-            generated_words=count_generated_words(content),
+            prompt_tokens=measured.prompt_tokens,
+            cached_tokens=measured.cached_tokens,
+            completion_tokens=measured.completion_tokens,
+            generated_words=count_generated_words(new_content),
             accepted_words=0,
             layer_report={
                 **package.layer_report,
+                "metering": measured.detail,
                 "longSegment": {
                     "segmentId": segment_id,
                     "segmentIndex": segment.segment_index,
@@ -363,9 +372,10 @@ async def execute_long_segment(
                 db,
                 reservation,
                 run_id=run.id,
-                prompt_tokens=prompt_tokens,
-                cached_tokens=int(cached.get("cached_tokens") or 0),
-                completion_tokens=completion_tokens,
+                prompt_tokens=measured.prompt_tokens,
+                cached_tokens=measured.cached_tokens,
+                completion_tokens=measured.completion_tokens,
+                measurement=measured,
             )
         else:
             await record_user_key_generation(
@@ -376,9 +386,10 @@ async def execute_long_segment(
                 model=package.model_id,
                 run_id=run.id,
                 config_id=package.route.config_id or "unknown",
-                prompt_tokens=prompt_tokens,
-                cached_tokens=int(cached.get("cached_tokens") or 0),
-                completion_tokens=completion_tokens,
+                prompt_tokens=measured.prompt_tokens,
+                cached_tokens=measured.cached_tokens,
+                completion_tokens=measured.completion_tokens,
+                measurement=measured,
             )
             charged = 0
         check = await validate_claimed_segment(
@@ -403,23 +414,49 @@ async def execute_long_segment(
         return await stop("generation_quote_changed")
     except InsufficientCreditsError:
         return await stop("insufficient_credits")
-    except Exception as error:
-        await db.rollback()
-        if reservation is not None:
-            await release_reservation(db, reservation, reason=_error_code(error))
-        row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-        if row is not None and row.status == "running" and row.revision == lease_revision:
+    except (Exception, asyncio.CancelledError) as error:
+        with CancelScope(shield=True):
+            await db.rollback()
+            reason = _error_code(error)
+            measured = measure_generation(package, usage, content[len(existing):]) if attempted else None
+            # A stale worker may account for its own request but must never
+            # append to, or close, a newer worker's checkpoint.
             try:
-                await fail_segment(
-                    db,
-                    segment_id,
-                    lease_revision=lease_revision,
-                    lease_owner=lease_owner,
-                    error_code=_error_code(error),
+                async with db.begin_nested():
+                    row = await db.scalar(
+                        select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    if (
+                        row is not None and row.status == "running"
+                        and row.revision == lease_revision and row.lease_owner == lease_owner
+                    ):
+                        if (
+                            checkpoint_at < len(content) <= MAX_CHECKPOINT_CHARS
+                            and (row.content_text or "") == content[:checkpoint_at]
+                        ):
+                            await checkpoint_segment(
+                                db, segment_id, lease_revision=lease_revision, lease_owner=lease_owner,
+                                expected_checkpoint_hash=checkpoint_hash(content[:checkpoint_at]),
+                                content_text=content,
+                            )
+                        await fail_segment(
+                            db, segment_id, lease_revision=lease_revision,
+                            lease_owner=lease_owner, error_code=reason,
+                        )
+            except SegmentLeaseLostError:
+                # Expiry must not also roll back the release of the credit hold.
+                pass
+            if reservation is not None:
+                await release_reservation(db, reservation, reason=reason, measurement=measured)
+            elif measured and package.route.source == "user":
+                await record_user_key_generation(
+                    db, user_id=user_id, project_id=project_id, feature="generate_long_segment",
+                    model=package.model_id, run_id=None, config_id=package.route.config_id or "unknown",
+                    prompt_tokens=measured.prompt_tokens, cached_tokens=measured.cached_tokens,
+                    completion_tokens=measured.completion_tokens, measurement=measured, interrupted=True,
                 )
-            except Exception:
-                await db.rollback()
-        await db.commit()
+            await db.commit()
         raise
 
 
