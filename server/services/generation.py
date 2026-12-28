@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal, Optional
@@ -24,6 +23,14 @@ from memory.assembler import (
     ContextMode,
 )
 from memory.tokenizer import tokenizer
+from providers.text_stream import (
+    StreamEvent,
+    StreamFailure,
+    read_text_stream,
+    retry_after_seconds,
+    uses_responses,
+    wire_request,
+)
 from services.chunking import html_to_paragraphs
 from services.embedding import GatewayEmbeddingProvider
 from services.generation_coverage import build_prompt_coverage, extract_dramatic_fingerprint
@@ -48,9 +55,14 @@ from services.writing_skills import (
 class GenerationProviderError(RuntimeError):
     """The generation gateway returned an invalid or incomplete stream."""
 
-    def __init__(self, message: str, *, code: str = "GENERATION_PROVIDER_ERROR"):
+    def __init__(
+        self, message: str, *, code: str = "GENERATION_PROVIDER_ERROR",
+        retryable: bool = False, retry_after: float | None = None,
+    ):
         super().__init__(message)
         self.code = code
+        self.retryable = retryable
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -120,13 +132,6 @@ class PromptPackage:
         }
 
 
-@dataclass(frozen=True)
-class StreamEvent:
-    type: str
-    text: str = ""
-    usage: Optional[dict[str, Any]] = None
-
-
 TASK_MAP = {
     "续写": "continue",
     "扩写": "expand",
@@ -150,23 +155,39 @@ def count_generated_words(text: str) -> int:
     return cjk + latin
 
 
+PROVIDER_MESSAGES = {
+    "authentication_failed": "模型服务拒绝访问，请检查密钥和模型权限。",
+    "endpoint_unavailable": "请检查模型服务地址、协议及模型名称。",
+    "endpoint_not_allowed": "自定义模型地址必须是可访问的公网 HTTPS 服务。",
+    "model_unconfigured": "尚未配置写作模型。请在“我的模型服务”中设置后再试。",
+    "rate_limit": "模型服务当前请求过多，请稍后再试。",
+    "context_limit": "本章超过模型上下文限制，请缩小上下文范围。",
+    "length": "已达到模型输出上限。已返回的内容会保留在候选中，可从末尾继续。",
+    "not_streaming": "模型未按约定返回流式正文，请检查所选协议。",
+    "empty": "模型没有返回可见正文，请检查模型和输出上限。",
+    "invalid_json": "模型流格式异常，请检查所选协议。",
+    "rejected": "模型未能完成本次请求，请核对模型与生成参数。",
+    "denied": "模型服务拒绝调用，请核对密钥、权限和上游余额。",
+    "upstream": "上游服务暂时不可用",
+    "STREAM_INTERRUPTED": "生成流中断，已返回的内容会保留在候选中。",
+}
+
+
+def generation_failure_message(code: str) -> str:
+    return PROVIDER_MESSAGES.get(code, "模型调用未完成，请检查模型服务设置或稍后重试。")
+
+
+def provider_http_code(status: int) -> str:
+    return {
+        401: "authentication_failed", 403: "authentication_failed",
+        404: "endpoint_unavailable", 405: "endpoint_unavailable",
+        413: "context_limit", 429: "rate_limit",
+    }.get(status, "upstream" if status >= 500 else "rejected")
+
+
 def provider_error_detail(response: httpx.Response, body: bytes) -> str:
-    """Extract a bounded provider message without reflecting HTML error pages."""
-    content_type = response.headers.get("content-type", "").lower()
-    if "json" not in content_type:
-        return "上游服务暂时不可用"
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError:
-        return "上游服务返回了无效错误响应"
-    if not isinstance(payload, dict):
-        return "上游服务返回了错误响应"
-    error = payload.get("error")
-    if isinstance(error, dict):
-        detail = error.get("message") or error.get("detail") or error.get("title")
-    else:
-        detail = payload.get("detail") or payload.get("message") or payload.get("title")
-    return str(detail)[:500] if detail else "上游服务返回了错误响应"
+    """Legacy callers pass a body, but its content cannot be trusted for display."""
+    return generation_failure_message(provider_http_code(response.status_code))
 
 
 class GenerationService:
@@ -719,13 +740,20 @@ class GenerationGateway:
         self._client = client
 
     async def stream(self, package: PromptPackage) -> AsyncIterator[StreamEvent]:
+        endpoint = package.route.endpoint
+        if not endpoint or not package.route.api_key or not package.model_id:
+            raise GenerationProviderError(generation_failure_message("model_unconfigured"), code="model_unconfigured")
         if package.route.source == "user":
             try:
-                await assert_public_endpoint_resolution(package.route.endpoint)
+                await assert_public_endpoint_resolution(endpoint)
             except InvalidModelEndpointError as exc:
-                raise GenerationProviderError("自定义模型地址不是可访问的公网服务") from exc
+                raise GenerationProviderError(
+                    generation_failure_message("endpoint_not_allowed"), code="endpoint_not_allowed"
+                ) from exc
         client = self._client or httpx.AsyncClient(
-            timeout=httpx.Timeout(settings.generation_request_timeout, connect=15.0)
+            timeout=httpx.Timeout(settings.generation_request_timeout, connect=15.0),
+            follow_redirects=False,
+            trust_env=package.route.source != "user",
         )
         context_policy = getattr(getattr(package, "context", None), "policy", None)
         output_tokens = getattr(
@@ -737,60 +765,41 @@ class GenerationGateway:
             "model": package.model_id,
             "messages": package.messages,
             "temperature": 0.85,
-            "max_tokens": output_tokens,
-            "stream": True,
-            "stream_options": {"include_usage": True},
+            "max_tokens": min(output_tokens, package.route.max_output_tokens),
         }
         if settings.generation_reasoning_effort != "none":
             payload["reasoning_effort"] = settings.generation_reasoning_effort
 
         try:
             async with client.stream(
-                "POST",
-                package.route.endpoint,
+                "POST", endpoint,
                 headers={
                     "Authorization": f"Bearer {package.route.api_key}",
                     "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
                 },
-                json=payload,
+                follow_redirects=False,
+                json=wire_request(endpoint, payload),
             ) as response:
-                if response.is_error:
-                    body = await response.aread()
-                    detail = provider_error_detail(response, body)
+                if not response.is_success:
+                    status = response.status_code
+                    code = provider_http_code(status)
                     raise GenerationProviderError(
-                        f"模型网关返回 HTTP {response.status_code}: {detail}"
+                        f"模型网关返回 HTTP {status}: {generation_failure_message(code)}",
+                        code=code, retryable=status in (408, 429) or 500 <= status < 600,
+                        retry_after=retry_after_seconds(response),
                     )
-                seen_done = False
-                async for raw_line in response.aiter_lines():
-                    line = raw_line.strip()
-                    if not line or line.startswith(":") or not line.startswith("data:"):
-                        continue
-                    data = line[5:].lstrip()
-                    if data == "[DONE]":
-                        seen_done = True
-                        break
-                    try:
-                        frame = json.loads(data)
-                    except json.JSONDecodeError as exc:
-                        raise GenerationProviderError("生成流包含无效 JSON") from exc
-                    if frame.get("error"):
-                        error = frame["error"]
-                        detail = error.get("message") if isinstance(error, dict) else str(error)
-                        raise GenerationProviderError(f"模型网关错误：{detail}")
-                    usage = frame.get("usage")
-                    if isinstance(usage, dict):
-                        yield StreamEvent("usage", usage=usage)
-                    choices = frame.get("choices") or []
-                    if choices:
-                        content = (choices[0].get("delta") or {}).get("content")
-                        if isinstance(content, str) and content:
-                            yield StreamEvent("chunk", text=content)
-                if not seen_done:
-                    raise GenerationProviderError(
-                        "模型生成流在完成前中断", code="STREAM_INTERRUPTED"
-                    )
+                async for event in read_text_stream(response, responses=uses_responses(endpoint)):
+                    yield event
+        except StreamFailure as exc:
+            code = "STREAM_INTERRUPTED" if exc.code in {"interrupted", "incomplete"} else exc.code
+            raise GenerationProviderError(
+                generation_failure_message(code), code=code, retryable=exc.temporary,
+            ) from exc
         except (httpx.TimeoutException, httpx.TransportError) as exc:
-            raise GenerationProviderError(f"模型网关连接失败：{exc}") from exc
+            raise GenerationProviderError(
+                generation_failure_message("STREAM_INTERRUPTED"), code="STREAM_INTERRUPTED", retryable=True,
+            ) from exc
         finally:
             if not self._client:
                 await client.aclose()
@@ -807,11 +816,11 @@ async def retryable_stream(
         emitted = False
         try:
             async for event in gateway.stream(package):
-                if event.type == "chunk":
+                if event.type == "chunk" or event.usage:
                     emitted = True
                 yield event
             return
-        except GenerationProviderError:
-            if emitted or attempt >= retries:
+        except GenerationProviderError as exc:
+            if emitted or not exc.retryable or attempt >= retries:
                 raise
-            await asyncio.sleep(0.5 * (2**attempt))
+            await asyncio.sleep(exc.retry_after if exc.retry_after is not None else 0.5 * (2**attempt))

@@ -697,7 +697,8 @@ async def test_user_model_provider_error_cannot_reflect_api_key(
         app.dependency_overrides.pop(get_generation_gateway, None)
     assert response.status_code == 200
     assert "sk-never-reflect-this" not in response.text
-    assert "[redacted]" in response.text
+    assert "provider reflected credential" not in response.text
+    assert "模型调用未完成" in response.text
 
 
 async def test_inline_generation_passes_selected_text_and_checks_access(

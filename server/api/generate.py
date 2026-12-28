@@ -34,6 +34,7 @@ from services.chunking import html_to_paragraphs
 from services.generation import (
     GenerationGateway,
     GenerationProviderError,
+    generation_failure_message,
     GenerationRoute,
     GenerationService,
     PromptPackage,
@@ -275,13 +276,6 @@ def get_generation_gateway() -> GenerationGateway:
 
 def _sse(payload: object) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-
-def _safe_generation_error(package: PromptPackage, error: Exception) -> str:
-    message = str(error)
-    if package.route.api_key:
-        message = message.replace(package.route.api_key, "[redacted]")
-    return message[:800]
 
 
 async def _load_scope(
@@ -646,7 +640,10 @@ def _generation_response(
             )
             yield "data: [DONE]\n\n"
         except GenerationProviderError as exc:
-            error_code = "stream_interrupted" if exc.code == "STREAM_INTERRUPTED" else "generation_provider_error"
+            error_code = {
+                "STREAM_INTERRUPTED": "stream_interrupted",
+                "length": "output_limit",
+            }.get(exc.code, "generation_provider_error")
             await persist_failed_draft(db, error_code)
             if reservation is not None:
                 await release_reservation(
@@ -660,7 +657,7 @@ def _generation_response(
                 {
                     "type": "error",
                     "code": "STREAM_INTERRUPTED" if exc.code == "STREAM_INTERRUPTED" else "generation_provider_error",
-                    "message": _safe_generation_error(package, exc),
+                    "message": generation_failure_message(exc.code),
                 }
             )
         except Exception:

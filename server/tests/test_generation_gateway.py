@@ -30,7 +30,7 @@ def package():
 
 
 @pytest.mark.asyncio
-async def test_http_error_body_is_read_before_stream_context_closes():
+async def test_http_error_detail_is_not_reflected_from_provider_json():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             530,
@@ -42,7 +42,7 @@ async def test_http_error_body_is_read_before_stream_context_closes():
     try:
         with pytest.raises(
             GenerationProviderError,
-            match=r"HTTP 530: upstream timeout",
+            match=r"HTTP 530: 上游服务暂时不可用",
         ):
             _ = [event async for event in GenerationGateway(client).stream(package())]
     finally:
@@ -142,3 +142,62 @@ async def test_http_error_is_retried_only_before_visible_output(monkeypatch):
 
     assert attempts == 3
     assert sleep.await_count == 2
+
+
+@pytest.mark.parametrize("status", [301, 400, 401, 403, 404, 413, 422])
+async def test_deterministic_failures_never_repeat_a_model_call(status):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(status, json={"error": {"message": "private response"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(GenerationProviderError) as error:
+            _ = [event async for event in retryable_stream(GenerationGateway(client), package())]
+    assert calls == ["/v1/chat/completions"]
+    assert "private response" not in str(error.value)
+
+
+async def test_response_wire_uses_terminal_usage_and_does_not_request_storage():
+    from dataclasses import replace
+
+    async def handler(request):
+        data = json.loads(request.content)
+        assert data["store"] is False and data["stream"] is True
+        assert data["input"][0]["content"] == "continue"
+        assert data["max_output_tokens"] == 1800
+        assert not {"messages", "stream_options", "max_tokens"} & data.keys()
+        return httpx.Response(200, text=(
+            'data: {"type":"response.output_text.delta","delta":"续写。"}\n\n'
+            'data: {"type":"response.completed","response":{"status":"completed",'
+            '"usage":{"input_tokens":1040,"output_tokens":53}}}\n\n'
+        ))
+
+    data = package()
+    data.route = replace(data.route, endpoint="https://gateway.invalid/v1/responses")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events = [event async for event in GenerationGateway(client).stream(data)]
+    assert events[0].text == "续写。"
+    assert events[1].usage == {"prompt_tokens": 1040, "completion_tokens": 53}
+
+
+@pytest.mark.parametrize("end,code", [
+    ('data: {"choices":[{"finish_reason":"length","delta":{}}]}\n\ndata: [DONE]\n\n', "length"),
+    ('data: {"error":{"message":"upstream timeout"}}\n\n', "upstream"),
+    ("", "STREAM_INTERRUPTED"),
+])
+async def test_partial_text_is_never_retried_or_silently_accepted(end, code):
+    calls = []
+
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"半章"}}]}\n\n' + end)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        text = []
+        with pytest.raises(GenerationProviderError) as error:
+            async for event in retryable_stream(GenerationGateway(client), package()):
+                text.append(event.text)
+    assert error.value.code == code
+    assert text == ["半章"] and len(calls) == 1
