@@ -1089,13 +1089,14 @@ function generate(options: GenerationControls) {
   if (!store.canGenerate || editorActionBlocked()) return
   if (!editor.value || generating.value || readOnly.value) return
   if (!store.activeId) return
-  lastGenerationOptions.value = { ...options }
+  const expectedProvider = options.expectedProvider ?? aiPanel.value?.writingProvider()
+  lastGenerationOptions.value = { ...options, expectedProvider }
   generationError.value = ''
   generationErrorCode.value = ''
   generating.value = true
   editor.value.chain().focus('end').insertAiDraft().run()
   abort = streamChapter(
-    { chapterId: store.activeId, ...options },
+    { chapterId: store.activeId, ...options, expectedProvider },
     {
       onChunk: (t) => editor.value?.commands.appendDraftText(t),
       onMeta: attachDraftIdentity,
@@ -1182,10 +1183,12 @@ function runInline(action: string) {
     : Math.max(300, Math.min(3000, selectedText.length * (inlineAction === '扩写' ? 2 : 1)))
 
   generationError.value = ''
+  generationErrorCode.value = ''
   generating.value = true
   editor.value.chain().focus().insertAiDraft().run()
   abort = streamInline(
     {
+      expectedProvider: aiPanel.value?.writingProvider(),
       chapterId: store.activeId,
       targetWords,
       model: 'basic',

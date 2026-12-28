@@ -10,12 +10,12 @@ import { useGuardStore } from '@/stores/guard'
 import { useStylesStore } from '@/stores/styles'
 import { CODEX_KIND_LABEL, type CodexEntry, type CodexStateHistoryItem, type ContextMode, type GenerationControls, type GuardIssue, type ProjectNote } from '@/types'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
-import { generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
+import { bindingFromConfig, generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import ReviewPanel from '@/components/editor/ReviewPanel.vue'
 import ProseControls from './ProseControls.vue'
 import { chapterGuardState } from './chapter-guard-state'
-import type { ChapterMode, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, ReviewAnchor, ReviewComment, ReviewRound, ReviewWorkspace } from '@/types'
+import type { ChapterMode, ModelBinding, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, ReviewAnchor, ReviewComment, ReviewRound, ReviewWorkspace } from '@/types'
 
 /**
  * AI 面板。三件事按重要性排：能不能生成（章纲 + 参数）、
@@ -141,6 +141,7 @@ const longModel = ref<'basic' | 'advanced'>('basic')
 const longContextMode = ref<ContextMode>('smart')
 const longAutoRun = ref(false)
 let longPollTimer: number | null = null
+let longAutoProvider: ModelBinding | undefined
 let longScope = 0
 let referenceStateRequest = 0
 let previewRequest: AbortController | undefined
@@ -192,7 +193,7 @@ function moveTab(event: KeyboardEvent) {
 }
 
 const reviewingDraft = computed(() => tab.value === 'drafts' && !!(selectedDraft.value || draftDetailLoading.value))
-defineExpose({ openTab, openDraft, reviewingDraft, previewOpen })
+defineExpose({ openTab, openDraft, reviewingDraft, previewOpen, writingProvider })
 
 watch(availableTabs, (tabs) => {
   if (!tabs.includes(tab.value)) {
@@ -246,6 +247,7 @@ function clearLongPoll() {
 
 function resetLongScope() {
   ++longScope
+  longAutoProvider = undefined
   clearLongPoll()
   longPlanLoading.value = false
   longPlanBusy.value = false
@@ -308,7 +310,8 @@ async function updateLongPlan<T>(
   } catch (error) {
     if (scope !== longScope) return
     longAutoRun.value = false
-    longPlanError.value = error instanceof Error ? error.message : fallback
+    longPlanError.value = modelChanged(error) ? refreshModelNotice()
+      : error instanceof ApiError ? fallback : error instanceof Error ? error.message : fallback
   } finally {
     if (scope === longScope) {
       longPlanBusy.value = false
@@ -333,7 +336,14 @@ async function queueLongNext() {
     longPlanError.value = '这段已超出计划字数，继续续写无法通过校验。请先清空失败候选并重写。'
     return
   }
+  const expectedProvider = longAutoRun.value ? longAutoProvider : writingProvider()
+  if (!expectedProvider) {
+    longAutoRun.value = false
+    longPlanError.value = refreshModelNotice()
+    return
+  }
   await updateLongPlan(() => longGenerationApi.queueSegment(segment.id, {
+    expectedProvider,
     model: longModel.value,
     contextMode: longContextMode.value,
     dialogueDensity: longDialogue.value,
@@ -371,6 +381,7 @@ async function pumpLongAutoRun() {
 
 function startLongAutoRun() {
   if (!longPlan.value || longRunning.value || !longNextSegment.value || longPlanBusy.value) return
+  longAutoProvider = writingProvider()
   longAutoRun.value = true
   void pumpLongAutoRun()
 }
@@ -567,16 +578,23 @@ async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview 
   previewLoading.value = true
   previewError.value = ''
   try {
-    const result = await previewGeneration({ chapterId, ...options }, controller.signal)
+    const expectedProvider = writingProvider()
+    const result = await previewGeneration({ chapterId, ...options, expectedProvider }, controller.signal)
     if (controller.signal.aborted || optionsKey !== generationOptionsKey()) return null
     preview.value = result
     previewOptionsKey.value = optionsKey
     previewTime = Date.now()
+    if (!showPanel && !expectedProvider) {
+      previewOpen.value = true
+      generationNotice.value = '已读取模型和计费方式，请核对后再次点击生成。'
+      return null
+    }
     return result
   } catch (error) {
     if (!controller.signal.aborted) {
       preview.value = null
-      previewError.value = error instanceof ApiError && error.status === 403
+      previewError.value = modelChanged(error) ? refreshModelNotice()
+        : error instanceof ApiError && error.status === 403
         ? '当前账号没有本章生成权限，请核对团队角色和章节分工。'
         : '本章检查未完成，没有发起正文生成。请检查网络后重试。'
       previewOpen.value = true
@@ -602,7 +620,7 @@ async function requestGeneration() {
     previewOpen.value = true
     return
   }
-  emit('generate', generationOptions())
+  emit('generate', { ...generationOptions(), expectedProvider: result.provider })
 }
 
 function openPromptPreview() {
@@ -726,19 +744,45 @@ function contextModeLabel(mode?: ContextMode) {
 }
 
 type ModelChoice =
-  | { source: 'user'; model: string }
+  | { source: 'user'; model: string; binding: ModelBinding }
   | { source: 'platform' | 'loading' | 'unknown' | 'unavailable' }
 const configuredModel = ref<ModelChoice>({ source: 'loading' })
-watch(() => availableTabs.value.includes('ai') && props.online, async (canGenerate, _, onCleanup) => {
+const modelRefresh = ref(0)
+
+function writingProvider(): ModelBinding | undefined {
+  if (currentPreview.value) return currentPreview.value.provider
+  const choice = configuredModel.value
+  if (choice.source === 'user') return choice.binding
+  if (choice.source === 'platform') return { source: 'platform', configId: null }
+}
+
+function modelChanged(error: unknown) {
+  if (!(error instanceof ApiError) || error.status !== 409) return false
+  try { return JSON.parse(error.message)?.detail?.code === 'MODEL_CONFIG_CHANGED' } catch { return false }
+}
+
+function refreshModelNotice() {
+  preview.value = null
+  previewOptionsKey.value = ''
+  configuredModel.value = { source: 'loading' }
+  modelRefresh.value++
+  return '需要重新确认模型和计费来源。已停止下发，请核对最新配置后再试。'
+}
+
+watch(() => props.generationErrorCode, code => {
+  if (code === 'MODEL_CONFIG_CHANGED' || code === 'MODEL_CONFIG_UNAVAILABLE') refreshModelNotice()
+})
+watch([() => availableTabs.value.includes('ai') && props.online, modelRefresh], async ([canGenerate], _, onCleanup) => {
   if (!canGenerate) return
   let active = true
   onCleanup(() => { active = false })
   try {
     const config = await modelConfigApi.get()
     if (!active) return
-    configuredModel.value = config.configured && config.enabled
-      ? { source: 'user', model: config.model }
-      : { source: config.platformAvailable === false ? 'unavailable' : 'platform' }
+    const binding = bindingFromConfig(config)
+    configuredModel.value = binding?.source === 'user'
+      ? { source: 'user', model: config.model, binding }
+      : { source: binding ? 'platform' : 'unavailable' }
   } catch {
     if (active) configuredModel.value = { source: 'unknown' }
   }
@@ -778,7 +822,8 @@ function openGuard(issue?: GuardIssue) {
   router.push({ path: toProject('guard'), query })
 }
 
-const canRetryGeneration = computed(() => Boolean(props.generationError && props.lastGenerationOptions))
+const canRetryGeneration = computed(() => Boolean(props.generationError && props.lastGenerationOptions
+  && props.generationErrorCode !== 'MODEL_CONFIG_CHANGED'))
 const canDowngradeGeneration = computed(() => Boolean(
   canRetryGeneration.value && !personalModel.value && (
     props.lastGenerationOptions?.model === 'advanced'
@@ -788,6 +833,10 @@ const canDowngradeGeneration = computed(() => Boolean(
 ))
 const generationErrorLabel = computed(() => {
   switch (props.generationErrorCode) {
+    case 'MODEL_CONFIG_CHANGED':
+      return '模型配置已变更'
+    case 'MODEL_CONFIG_UNAVAILABLE':
+      return '模型配置不可用'
     case 'AUTH_REQUIRED':
     case 'TOKEN_EXPIRED':
     case 'unauthorized':
@@ -957,7 +1006,13 @@ function resumeDraft() {
   const draft = selectedDraft.value
   if (!draft || !canContinueDraft.value || !validWordCount.value || props.generating || draftReviewBusy.value) return
   const original = draft.requestSummary
+  const expectedProvider = writingProvider()
+  if (!expectedProvider) {
+    draftDetailError.value = refreshModelNotice()
+    return
+  }
   emit('continueDraft', draft, {
+    expectedProvider,
     targetWords: additionalWords.value,
     instruction: continuationNote.value.trim(),
     model: original.model ?? 'basic',
@@ -1388,7 +1443,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             <div v-for="segment in longPlan.segments" :key="segment.id" class="long-generation-segment" :data-status="segment.status">
               <span class="long-generation-index">{{ String(segment.index + 1).padStart(2, '0') }}</span>
               <span class="long-generation-segment-main"><strong>{{ segment.status === 'running' ? '生成中' : segment.status === 'ready' ? '待合并' : segment.status === 'accepted' ? '已采纳' : segment.status === 'failed' ? '需要重试' : segment.status === 'skipped' ? '已跳过' : '待生成' }}</strong><small>{{ segment.generatedWords.toLocaleString() }} / {{ segment.targetWords.toLocaleString() }} 字</small></span>
-              <span v-if="segment.errorCode" class="long-generation-segment-error">{{ segment.validation?.checks.some((check) => check.id === 'length' && !check.ok) ? '字数未通过校验' : segment.errorCode }}</span>
+              <span v-if="segment.errorCode" class="long-generation-segment-error">{{ segment.validation?.checks.some((check) => check.id === 'length' && !check.ok) ? '字数未通过校验' : segment.errorCode === 'model_config_changed' ? '排队期间模型配置已变更，请确认后重试' : segment.errorCode === 'generation_preparation_failed' ? '生成准备失败，请检查模型配置后重试' : segment.errorCode }}</span>
             </div>
           </div>
           <div class="long-generation-actions"><button v-if="!longPlanLocked" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="createLongPlan">更新计划</button><button class="wk-btn" type="button" :disabled="longPlanBusy || longRunning || !longNextSegment || longFailedNeedsReset" @click="queueLongNext">{{ longPlanBusy ? '排队中…' : longRunning ? '当前段生成中…' : longNextSegment?.status === 'failed' ? '重试当前段' : '生成下一段' }}</button><button v-if="longNextSegment?.status === 'failed' && longNextSegment.generatedWords > 0" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="resetLongFailedSegment">清空并重写</button><button class="wk-btn" type="button" :disabled="longPlanBusy || (!longAutoRun && (longRunning || !longNextSegment))" @click="toggleLongAutoRun">{{ longAutoRun ? '暂停连续生成' : '连续生成剩余' }}</button><button class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || !longReadyCount" @click="mergeLongPlan">{{ longComplete ? '合并全部候选' : '合并已完成段落' }}</button></div>

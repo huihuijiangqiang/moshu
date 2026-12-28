@@ -606,11 +606,16 @@ export interface ContextLayer {
 export type ContextMode = 'smart' | 'fast' | 'standard' | 'deep'
 export type ChapterMode = 'serial' | 'aftermath' | 'finale'
 
+export type ModelBinding =
+  | { source: 'platform'; configId: null; revision?: null; modelId?: string | null }
+  | { source: 'user'; configId: string; revision: number; modelId?: string | null }
+
 export interface GenerateOptions {
   chapterId: string
   targetWords: number
   model: 'basic' | 'advanced'
   modelId?: string
+  expectedProvider?: ModelBinding
   useStyleProfile: boolean
   dialogueDensity: 'low' | 'mid' | 'high'
   contextMode?: ContextMode

@@ -1,6 +1,8 @@
 import { fetchWithSession, request, requestResponse, USE_MOCK } from './http'
 import { mockApi } from './mock'
 import { assertCurrentLogin, getLoginId } from './session'
+import { modelConfigApi, type UserModelConfig } from './model-config'
+import type { ModelBinding } from '@/types'
 import type { ContextMode, GenerateOptions, GenerationCoverageReport, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, GenerationMeta, InlineGenerateOptions } from '@/types'
 
 export interface GenerationContextStats {
@@ -36,7 +38,7 @@ export interface GenerationPreview {
   task: string
   targetWords: number
   model: { id: string; tier: string }
-  provider: { source: 'platform' | 'user'; configId: string | null }
+  provider: ModelBinding
   billing?: { mode: 'platform' | 'user_key'; estimatedReservedCredits: number }
   tokenBudget: {
     total: number
@@ -123,6 +125,7 @@ export interface LongGenerationPlan {
 export interface LongGenerationOptions {
   model?: GenerateOptions['model']
   providerModel?: string
+  expectedProvider?: ModelBinding
   useStyleProfile?: boolean
   dialogueDensity?: GenerateOptions['dialogueDensity']
   contextMode?: ContextMode
@@ -133,6 +136,7 @@ export function longGenerationPayload(options: LongGenerationOptions = {}) {
   return {
     model: options.model ?? 'basic',
     modelId: options.providerModel,
+    expectedProvider: options.expectedProvider,
     useStyleProfile: options.useStyleProfile ?? true,
     dialogueDensity: options.dialogueDensity ?? 'mid',
     contextMode: options.contextMode ?? 'smart',
@@ -245,6 +249,7 @@ export const generationDraftApi = {
     targetWords: number
     model?: GenerateOptions['model']
     modelId?: string
+    expectedProvider?: ModelBinding
     contextMode?: ContextMode
     useStyleProfile?: boolean
     dialogueDensity?: GenerateOptions['dialogueDensity']
@@ -306,10 +311,41 @@ export const longGenerationApi = {
   }
 }
 
+/** Only a configuration reference goes on the request. Never spread the account form. */
+export function bindingFromConfig(config: UserModelConfig): ModelBinding | undefined {
+  if (config.configured && config.enabled) {
+    if (!config.configId || !config.revision) return undefined
+    return { source: 'user', configId: config.configId, revision: config.revision, modelId: config.model }
+  }
+  return config.platformAvailable === false ? undefined : { source: 'platform', configId: null }
+}
+
+// The chapter toolbar and first-chapter shortcut can be used with the side panel closed.
+async function streamWithCurrentModel(
+  path: string, opts: GenerateOptions | InlineGenerateOptions, signal: AbortSignal, h: StreamHandlers
+) {
+  let expectedProvider = opts.expectedProvider
+  if (!expectedProvider) {
+    try {
+      const login = getLoginId()
+      expectedProvider = bindingFromConfig(await modelConfigApi.get())
+      assertCurrentLogin(login)
+      if (signal.aborted) return
+      if (!expectedProvider) throw new Error('missing configuration')
+    } catch {
+      if (!signal.aborted) h.onError?.(new GenerationError(
+        'MODEL_CONFIG_UNAVAILABLE', '未能确认模型和计费来源，请检查账户中的模型配置。本次没有下发。'
+      ))
+      return
+    }
+  }
+  await sseStream(path, { ...opts, expectedProvider }, signal, h)
+}
+
 function startStream(path: string, opts: GenerateOptions | InlineGenerateOptions, h: StreamHandlers): () => void {
   const ctrl = new AbortController()
   if (USE_MOCK) void mockStream(ctrl.signal, h)
-  else void sseStream(path, opts, ctrl.signal, h)
+  else void streamWithCurrentModel(path, opts, ctrl.signal, h)
   return () => ctrl.abort()
 }
 

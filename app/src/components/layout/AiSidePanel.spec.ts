@@ -7,6 +7,7 @@ import ChapterCheck from './ChapterCheck.vue'
 import { storyHooksApi } from '@/api/story-hooks'
 import { contentApi } from '@/api/content'
 import { modelConfigApi } from '@/api/model-config'
+import { ApiError } from '@/api/http'
 import { generationDraftApi } from '@/api/generation'
 import * as generationApi from '@/api/generation'
 import { useCodexStore } from '@/stores/codex'
@@ -318,6 +319,48 @@ describe('writing reference side panel', () => {
     expect(wrapper.get('.long-generation-fields').text()).toContain('writer-1')
     expect(wrapper.get('.model-billing').text()).toContain('按段计费')
     expect(wrapper.text()).not.toContain('模型档位')
+    wrapper.unmount()
+  })
+
+  it('个人模型预览与下发绑定同一版本，不携带地址和密钥提示', async () => {
+    const config = await modelConfigApi.get()
+    vi.spyOn(modelConfigApi, 'get').mockResolvedValue({
+      ...config, configured: true, enabled: true, configId: 'mine', revision: 3, model: 'writer',
+      keyHint: 'do-not-forward', baseUrl: 'https://service.example.org/v1'
+    })
+    const { wrapper } = await mountPanel()
+    const initial = await generationApi.previewGeneration({
+      chapterId: 'ch87', model: 'basic', useStyleProfile: true, dialogueDensity: 'mid', targetWords: 3000
+    })
+    const provider = { source: 'user' as const, configId: 'mine', revision: 3, modelId: 'writer' }
+    const check = vi.spyOn(generationApi, 'previewGeneration').mockResolvedValue({
+      ...initial, provider, model: { id: 'writer', tier: 'custom' }
+    })
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    await wrapper.get('button[data-primary="true"]').trigger('click')
+    await flushPromises()
+    expect(check.mock.calls[0][0].expectedProvider).toEqual(provider)
+    expect(wrapper.emitted('generate')![0][0]).toMatchObject({ expectedProvider: provider })
+    expect(JSON.stringify(wrapper.emitted('generate'))).not.toMatch(/do-not-forward|service\.example/)
+    wrapper.unmount()
+  })
+
+  it('预览阶段发现模型变化时只刷新配置，不自动按新价格发起生成', async () => {
+    const config = await modelConfigApi.get()
+    const read = vi.spyOn(modelConfigApi, 'get').mockResolvedValueOnce(config).mockResolvedValue({
+      ...config, enabled: true, configured: true, configId: 'new', model: 'new-writer', revision: 4
+    })
+    const { wrapper } = await mountPanel()
+    vi.spyOn(generationApi, 'previewGeneration').mockRejectedValue(
+      new ApiError(409, JSON.stringify({ detail: { code: 'MODEL_CONFIG_CHANGED' } }))
+    )
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    await wrapper.get('button[data-primary="true"]').trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('重新确认模型和计费来源')
+    expect(wrapper.text()).toContain('new-writer')
+    expect(wrapper.emitted('generate')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -712,6 +755,7 @@ describe('writing reference side panel', () => {
     await flushPromises()
 
     expect(queueSegment).toHaveBeenCalledWith('segment-1', expect.objectContaining({
+      expectedProvider: { source: 'platform', configId: null },
       contextMode: 'smart', dialogueDensity: 'high', useStyleProfile: false, instruction: '敌人只通过电台说话。'
     }))
     expect(wrapper.get<HTMLTextAreaElement>('.prose-instruction textarea').element.disabled).toBe(true)

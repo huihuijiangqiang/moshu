@@ -470,6 +470,7 @@ describe('mobile writing workspace', () => {
     await flushPromises()
 
     expect(continuation).toHaveBeenCalledWith('draft-interrupted', {
+      expectedProvider: { source: 'platform', configId: null },
       targetWords: 1200, model: 'advanced', modelId: 'auto', contextMode: 'deep',
       instruction: '收束本章', dialogueDensity: 'low', useStyleProfile: false
     }, expect.any(Object))
