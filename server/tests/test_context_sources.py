@@ -216,3 +216,54 @@ async def test_omitted_scene_and_local_search_counts_reflect_only_the_packed_pro
     notices = {row["id"]: row["message"] for row in result.guidance["inputChecks"]}
     assert result.guidance["storyGuidanceTrimmed"] and "1 项" in notices["story_guidance.trimmed"]
     assert "1 段" in notices["retrieval.incomplete"]
+
+
+async def test_smart_recent_prose_balances_old_clues_but_preserves_unsummarized_chapters_and_deep_mode(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    prior = [f"chapter_{n}" for n in range(6)]
+    await seed_project(chapter_ids=(*prior, "here"))
+    summaries = []
+    for i, chapter_id in enumerate(prior):
+        db.add(ChapterBody(
+            chapter_id=chapter_id, rev=1, content_json={},
+            content_html=f"<p>起点{i}。" + "穿过码头。" * 39 + f"尾声{i}。</p>",
+        ))
+        summaries.append(_summary(chapter_id, f"已确认前情{i}。"))
+    db.add_all(summaries)
+    await db.flush()
+    assembler = ContextAssembler(db, SimpleNamespace(count=len))
+    lookup = AsyncMock(return_value=[{
+        "chunk_id": "old", "chapter_id": prior[0], "source": "local_phrase", "content_text": "旧站里有来信。",
+    }])
+    assembler._retrieve_structured_evidence = lookup
+    smart = ContextBudgetPolicy(max_context_tokens=2080)
+    result = await assembler.build("proj_a", "here", ["旧站来信"], policy=smart)
+    assert lookup.await_args.kwargs["near_window"] == 3
+    assert result.layer4_adjacent.tokens <= 720
+    assert [item["id"] for item in result.layer4_adjacent.items if not item.get("partial")] == prior[-3:]
+    assert "起点4。" in result.layer4_adjacent.content and "起点5。" in result.layer4_adjacent.content
+    assert "旧站里有来信" in result.layer3_summary.content
+    assert "已确认前情0" in result.layer3_summary.content
+    assert result.total_tokens <= result.target_tokens
+
+    lookup.return_value = []
+    deep = await assembler.build(
+        "proj_a", "here", ["旧站来信"], policy=ContextBudgetPolicy(mode="deep", max_context_tokens=2080),
+    )
+    assert lookup.await_args.kwargs["near_window"] == 12
+    assert [item["id"] for item in deep.layer4_adjacent.items] == prior
+    assert deep.layer4_adjacent.tokens > result.layer4_adjacent.tokens
+
+    # Without a usable substitute, do not hide the older chapter or repeat
+    # the full prose as a distant excerpt when unused space is returned.
+    summaries[0].status = "stale"
+    await db.flush()
+    lookup.return_value = [{
+        "chunk_id": "old", "chapter_id": prior[0], "source": "local_phrase", "content_text": "穿过码头。",
+    }]
+    restored = await assembler.build("proj_a", "here", ["旧站来信"], policy=smart)
+    assert [item["id"] for item in restored.layer4_adjacent.items] == prior
+    assert not any(row["kind"] == "chapter_chunk" for row in restored.layer3_summary.items)
+    assert restored.total_tokens <= restored.target_tokens

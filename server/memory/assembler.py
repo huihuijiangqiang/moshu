@@ -192,6 +192,43 @@ class ContextAssembler:
         blocks = [(line, [item]) for line, item in zip(lines, items, strict=True)]
         return ContextLayer(key, content, self.tokenizer.count(content), items, blocks=blocks)
 
+    def _recent_reserve(self, adjacent: ContextLayer, summaries: ContextLayer | None = None) -> int:
+        """Protect the last two chapters and any older prose with no substitute."""
+        if len(adjacent.blocks) <= 2:
+            return adjacent.tokens
+        start = len(adjacent.blocks) - 2
+        if summaries is not None:
+            covered = {
+                (item["kind"], item["id"]) for item in summaries.items
+                if item.get("source") == "document_summary" and not item.get("partial")
+            }
+            for index, item in enumerate(adjacent.items[:start]):
+                if ("chapter", item["id"]) not in covered and ("volume", item.get("volumeId")) not in covered:
+                    start = index
+                    break
+        if not start:
+            return adjacent.tokens
+        # Use the same additive upper estimate as the packer so the chapter
+        # heading and the beginning of the first protected chapter both fit.
+        return (
+            self.tokenizer.count("[前文已截断]\n")
+            + sum(self.tokenizer.count(text) for text, _ in adjacent.blocks[start:])
+            + (len(adjacent.blocks) - start - 1) * self.tokenizer.count("\n")
+        )
+
+    def _without_repeated_chunks(self, summary: ContextLayer, adjacent: ContextLayer) -> ContextLayer:
+        """Expanded adjacent prose can now contain a whole distant hit."""
+        full = {item["id"] for item in adjacent.items if not item.get("partial")}
+        selected = [
+            (text, item)
+            for text, sources in summary.blocks
+            for item in sources
+            if item.get("kind") != "chapter_chunk" or item.get("chapterId") not in full
+        ]
+        if not summary.blocks or len(selected) == len(summary.items):
+            return summary
+        return self._item_layer("summary", [text for text, _ in selected], [item for _, item in selected])
+
     async def build(
         self,
         project_id: str,
@@ -240,13 +277,23 @@ class ContextAssembler:
         positioning_nodes = guidance.pop("positioningNodes", [])
         if not retrieval_nodes and not hint:
             retrieval_nodes = positioning_nodes
+        # A six-chapter window may contain more than 100K tokens. Only exclude
+        # chapters that fit whole from distant search when that window shrinks.
+        layer4 = await self._build_layer4_adjacent(chapter_id, limit=policy.adjacent_chapters)
+        adjacent_floor = policy.layer_budgets(policy.max_context_tokens - handoff_tokens)["adjacent"]
+        balance_recent = policy.mode == "smart" and len(layer4.items) > 2 and layer4.tokens > adjacent_floor
+        near_window = policy.adjacent_chapters
+        initial_recent = None
+        if balance_recent:
+            initial_recent = self._trim_layer(layer4, adjacent_floor, keep_tail=True)
+            near_window = sum(not row.get("partial") for row in initial_recent.items)
         # Local to this call even when a service instance prepares several chapters.
         query_vectors = PromptQueryVectors(settings.generation_retrieval_timeout)
         structured_results = await self._retrieve_structured_evidence(
             project_id,
             chapter_id,
             retrieval_nodes,
-            near_window=policy.adjacent_chapters,
+            near_window=near_window,
             top_k={"fast": 8, "standard": 16, "deep": 24, "smart": 24}[policy.mode],
             query_vectors=query_vectors,
             local_hint=hint,
@@ -268,11 +315,6 @@ class ContextAssembler:
             structured_results=structured_results,
         )
 
-        # Layer 4: 相邻原文（数量随模式扩展，从章末往前截取）
-        layer4 = await self._build_layer4_adjacent(
-            chapter_id, limit=policy.adjacent_chapters
-        )
-
         raw_layers = {
             "resident": layer1,
             "retrieved": layer2,
@@ -284,22 +326,42 @@ class ContextAssembler:
         layer_target = target - handoff_tokens
         budgets = policy.layer_budgets(layer_target)
         packed = {
-            key: self._trim_layer(layer, budgets[key], keep_tail=key == "adjacent")
+            key: (
+                initial_recent if key == "adjacent" and initial_recent and budgets[key] == adjacent_floor
+                else self._trim_layer(layer, budgets[key], keep_tail=key == "adjacent")
+            )
             for key, layer in raw_layers.items()
         }
 
         # Sparse layers lend unused space to the most continuity-sensitive
         # material. Long works grow naturally without padding short prompts.
         remaining = max(0, layer_target - sum(layer.tokens for layer in packed.values()))
-        for key in ("adjacent", "resident", "retrieved", "summary"):
-            if remaining <= 0:
-                break
+
+        def expand(key: str, limit: int) -> None:
+            nonlocal remaining
             raw = raw_layers[key]
             current = packed[key]
-            requested = min(raw.tokens, current.tokens + remaining)
+            requested = min(raw.tokens, current.tokens + remaining, limit)
+            if requested <= current.tokens or (current.trim_reason and requested <= current.budget_tokens):
+                return
             expanded = self._trim_layer(raw, requested, keep_tail=key == "adjacent")
-            remaining -= max(0, expanded.tokens - current.tokens)
-            packed[key] = expanded
+            if expanded.tokens >= current.tokens:
+                remaining -= expanded.tokens - current.tokens
+                packed[key] = expanded
+
+        expand("adjacent", self._recent_reserve(layer4) if balance_recent else layer4.tokens)
+        for key in ("resident", "retrieved", "summary"):
+            expand(key, raw_layers[key].tokens)
+        if balance_recent:
+            # Grow beyond the normal 72K share when there is enough other
+            # material, or when a chapter would disappear without a summary.
+            other = handoff_tokens + sum(packed[key].tokens for key in ("resident", "retrieved", "summary"))
+            limit = max(adjacent_floor, 2 * other, self._recent_reserve(layer4, packed["summary"]))
+            expand("adjacent", limit)
+            unique = self._without_repeated_chunks(layer3, packed["adjacent"])
+            if unique is not layer3:
+                raw_layers["summary"] = unique
+                packed["summary"] = self._trim_layer(unique, packed["summary"].tokens + remaining)
 
         kept = {(item["kind"], item["id"]) for item in packed["resident"].items}
         omitted = sum((item["kind"], item["id"]) not in kept for item in story_guidance.items)
@@ -1292,7 +1354,10 @@ class ContextAssembler:
             if not plain:
                 continue
             lines.append(f"## 第{chapter.idx}章 {chapter.title}\n{plain}")
-            items.append({"id": chapter.id, "name": chapter.title, "kind": "chapter", "bodyRev": body.rev})
+            items.append({
+                "id": chapter.id, "name": chapter.title, "kind": "chapter",
+                "bodyRev": body.rev, "volumeId": chapter.volume_id,
+            })
         return self._item_layer("adjacent", lines, items)
 
     def _trim_layer(self, layer: ContextLayer, target_tokens: int, *, keep_tail: bool = False) -> ContextLayer:
