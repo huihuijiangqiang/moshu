@@ -71,8 +71,11 @@ from services.model_catalog import CODING_PLAN_MODELS
 from services.model_configs import ModelBinding, active_user_generation_route, current_model_binding
 from services.provenance import PROVENANCE_ALGORITHM, generated_paragraph_hashes
 from services.usage import (
+    GenerationPriceChanged,
     InsufficientCreditsError,
+    PlatformQuote,
     UsageReservation,
+    generation_rate_id,
     generation_reservation_quote,
     get_credit_rates,
     record_user_key_generation,
@@ -88,6 +91,7 @@ router = APIRouter()
 class ChapterGenerationRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
+    expected_billing: PlatformQuote | None = Field(None, alias="expectedBilling")
     chapter_id: str = Field(alias="chapterId", min_length=1, max_length=32)
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
     model: Literal["basic", "advanced"] = "basic"
@@ -332,8 +336,11 @@ async def _prepare(
     kwargs.pop("chapter_id")
     provider_model = kwargs.pop("provider_model", None)
     kwargs.pop("expected_provider", None)
+    kwargs.pop("expected_billing", None)
     binding = ModelBinding.for_route(user_route, provider_model)
     _check_expected_provider(request.expected_provider, binding)
+    if request.expected_billing is not None:
+        _check_expected_provider(ModelBinding(source="platform"), binding)
     if continuation_tail:
         kwargs["continuation_tail"] = continuation_tail
     if isinstance(request, InlineGenerationRequest):
@@ -1430,13 +1437,17 @@ async def preview_generation_prompt(
     """Return the exact prompt package without model calls, reservations, or usage writes."""
     package = await _prepare_preview(request, user, db)
     result = _preview_payload(package)
-    held = 0
     if package.billing_mode == "platform":
-        _, held = generation_reservation_quote(
-            await get_credit_rates(db), model_tier=package.model_tier,
+        rates = await get_credit_rates(db)
+        price_class, held = generation_reservation_quote(
+            rates, model_tier=package.model_tier,
             prompt_tokens=package.prompt_tokens, target_words=package.target_words,
         )
-    result["billing"] = {"mode": package.billing_mode, "estimatedReservedCredits": held}
+        result["billing"] = PlatformQuote(
+            rate_id=generation_rate_id(rates, price_class), estimated_reserved_credits=held,
+        ).model_dump(by_alias=True)
+    else:
+        result["billing"] = {"mode": "user_key", "estimatedReservedCredits": 0}
     return result
 
 
@@ -1941,7 +1952,16 @@ async def _reserve(
             model_tier=package.model_tier,
             prompt_tokens=package.prompt_tokens,
             target_words=request.target_words,
+            expected_quote=request.expected_billing,
         )
+    except GenerationPriceChanged as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "GENERATION_QUOTE_CHANGED",
+                "message": "平台费率已变化或本次预留超出预览金额。请重新预览后确认，本次未扣积分。",
+            },
+        ) from exc
     except InsufficientCreditsError as exc:
         raise HTTPException(
             status_code=402,

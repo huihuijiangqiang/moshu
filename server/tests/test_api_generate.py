@@ -14,6 +14,7 @@ from api.generate import (
     generate_chapter,
     get_generation_gateway,
 )
+from db.models_admin import SystemSetting
 from db.models_core import ChapterBody, Project, User
 from db.models_positioning import ProjectPositioning
 from db.models_scene_cards import ChapterScene
@@ -230,6 +231,7 @@ async def test_prompt_preview_returns_exact_package_without_charging(
     assert payload["tokenBudget"]["prompt"] == payload["preflight"]["promptTokens"]
     assert payload["billing"]["mode"] == "platform"
     assert payload["billing"]["estimatedReservedCredits"] > 0
+    assert len(payload["billing"]["rateId"]) == 64
     assert payload["tokenBudget"]["mode"] == "smart"
     assert payload["tokenBudget"]["modelWindow"] == 256000
     assert payload["tokenBudget"]["total"] == 64000
@@ -630,6 +632,48 @@ async def test_prompt_preview_requires_generation_permission(
     )
 
     assert response.status_code == 403
+
+
+async def test_platform_quote_rechecks_rates_and_hold_before_dispatch(
+    app_client, async_db_session, seed_project, auth_headers
+):
+    db = async_db_session
+    await seed_project()
+    headers = auth_headers("user_a")
+    await db.commit()  # Login predates the reservation transaction, including its rollback.
+    data = {"chapterId": "ch_a", "targetWords": 800}
+    preview = (await app_client.post("/generate/preview", headers=headers, json=data)).json()
+    request = {**data, "expectedProvider": preview["provider"], "expectedBilling": preview["billing"]}
+    too_large = await app_client.post(
+        "/generate/chapter", headers=headers, json={**request, "targetWords": 16000},
+    )
+    assert too_large.status_code == 409
+    assert too_large.json()["detail"]["code"] == "GENERATION_QUOTE_CHANGED"
+    # Even if the hold rounds to the same integer, a different cache price
+    # changes the eventual charge and needs a fresh confirmation.
+    db.add(SystemSetting(key="credit_rates", value={"cached_percent": 99}))
+    await db.commit()
+    changed = await app_client.post("/generate/chapter", headers=headers, json=request)
+    assert changed.status_code == 409
+    assert changed.json()["detail"]["code"] == "GENERATION_QUOTE_CHANGED"
+    assert await db.scalar(select(UsageLog)) is None
+    assert await db.scalar(select(GenerationDraft)) is None
+
+    newer = (await app_client.post("/generate/preview", headers=headers, json=data)).json()
+    assert newer["billing"]["rateId"] != preview["billing"]["rateId"]
+    assert newer["billing"]["estimatedReservedCredits"] == preview["billing"]["estimatedReservedCredits"]
+    fake = FakeGenerationGateway()
+    app.dependency_overrides[get_generation_gateway] = lambda: fake
+    try:
+        result = await app_client.post(
+            "/generate/chapter", headers=headers, json={**request, "expectedBilling": newer["billing"]},
+        )
+    finally:
+        app.dependency_overrides.pop(get_generation_gateway, None)
+    assert result.status_code == 200 and len(fake.packages) == 1
+    usage = (await db.scalars(select(UsageLog))).one()
+    assert usage.status == "completed" and usage.detail["quoted"] is True
+    assert usage.reserved_credits == newer["billing"]["estimatedReservedCredits"]
 
 
 async def test_changed_provider_blocks_preview_chapter_inline_and_continuation_before_billing(

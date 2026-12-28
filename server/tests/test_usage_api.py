@@ -7,9 +7,13 @@ from db.models_core import User
 from db.models_usage import CreditGrant, UsageLog
 from services.provider_usage import provider_usage_event, record_platform_usage
 from services.usage import (
+    DEFAULT_CREDIT_RATES,
+    GenerationPriceChanged,
     InsufficientCreditsError,
+    PlatformQuote,
     UsageReservation,
     ensure_current_quota,
+    generation_rate_id,
     release_reservation,
     reserve_fixed_credits,
     reserve_generation,
@@ -138,6 +142,37 @@ async def test_generation_reservation_settles_actual_cost_and_refunds_difference
     assert log is not None and log.status == "completed"
     assert log.cached_tokens == 10
     assert user.quota_remaining == 999
+
+
+async def test_confirmed_platform_ceiling_limits_charges_when_provider_exceeds_token_budget(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    await seed_project()
+    await db.commit()
+    request = dict(user_id="user_a", project_id="proj_a", feature="generate_chapter",
+                   model="model", model_tier="main", prompt_tokens=123, target_words=1200)
+    rate_id = generation_rate_id(DEFAULT_CREDIT_RATES, "basic")
+    with pytest.raises(GenerationPriceChanged):
+        await reserve_generation(db, **request, expected_quote=PlatformQuote(
+            rate_id=rate_id, estimated_reserved_credits=0,
+        ))
+    assert await db.scalar(select(UsageLog)) is None
+    assert (await db.get(User, "user_a")).quota_remaining == 1000
+    reservation = await reserve_generation(db, **request, expected_quote=PlatformQuote(
+        rate_id=rate_id, estimated_reserved_credits=5,
+    ))
+    assert reservation.reserved_credits == 5
+    for _ in range(2):
+        charged = await settle_generation(
+            db, reservation, run_id=None, prompt_tokens=123, cached_tokens=0, completion_tokens=10000,
+        )
+        await db.commit()
+        assert charged == 5
+    assert (await db.get(User, "user_a")).quota_remaining == 995
+    log = await db.get(UsageLog, reservation.log_id)
+    assert log.credits == 5 and log.completion_tokens == 10000
+    assert log.detail["calculated_credits"] == 21 and log.detail["unbilled_credits"] == 16
 
 
 async def test_failed_generation_releases_full_reservation(async_db_session, seed_project):

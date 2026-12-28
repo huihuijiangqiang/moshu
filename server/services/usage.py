@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +30,24 @@ class InsufficientCreditsError(Exception):
         self.required = required
         self.remaining = remaining
         super().__init__(f"requires {required} credits, only {remaining} remaining")
+
+
+class GenerationPriceChanged(Exception):
+    """The current server price or required hold exceeds the author's confirmation."""
+
+
+def generation_rate_id(rates: dict[str, int], price_class: str) -> str:
+    # Equality marker only. All rates and all credit calculations stay server-side.
+    values = (price_class, rates[f"{price_class}_input"], rates[f"{price_class}_output"], rates["cached_percent"])
+    return hashlib.sha256("|".join(map(str, values)).encode()).hexdigest()
+
+
+class PlatformQuote(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid", frozen=True)
+
+    mode: Literal["platform"] = "platform"
+    rate_id: str = Field(alias="rateId", pattern="^[0-9a-f]{64}$")
+    estimated_reserved_credits: int = Field(alias="estimatedReservedCredits", ge=0, strict=True)
 
 
 @dataclass(frozen=True)
@@ -54,14 +75,14 @@ def _validated_rates(value: dict | None) -> dict[str, int]:
     rates = {}
     for key, fallback in DEFAULT_CREDIT_RATES.items():
         candidate = raw.get(key, fallback)
-        rates[key] = candidate if isinstance(candidate, int) and 0 <= candidate <= 100_000 else fallback
+        rates[key] = candidate if type(candidate) is int and 0 <= candidate <= 100_000 else fallback
     rates["cached_percent"] = min(rates["cached_percent"], 100)
     return rates
 
 
 async def get_credit_rates(db: AsyncSession) -> dict[str, int]:
-    row = await db.get(SystemSetting, "credit_rates")
-    return _validated_rates(row.value if row else None)
+    value = await db.scalar(select(SystemSetting.value).where(SystemSetting.key == "credit_rates"))
+    return _validated_rates(value)
 
 
 def calculate_credits(
@@ -214,6 +235,8 @@ async def reserve_generation(
     model_tier: str,
     prompt_tokens: int,
     target_words: int,
+    expected_quote: PlatformQuote | None = None,
+    expected_rate_id: str | None = None,
 ) -> UsageReservation:
     user = await db.scalar(select(User).where(User.id == user_id).with_for_update())
     if user is None:
@@ -225,6 +248,15 @@ async def reserve_generation(
     price_class, reserved = generation_reservation_quote(
         rates, model_tier=model_tier, prompt_tokens=prompt_tokens, target_words=target_words
     )
+    rate_id = generation_rate_id(rates, price_class)
+    if (
+        (expected_rate_id is not None and expected_rate_id != rate_id)
+        or (expected_quote is not None and (
+            expected_quote.rate_id != rate_id or reserved > expected_quote.estimated_reserved_credits
+        ))
+    ):
+        await db.rollback()
+        raise GenerationPriceChanged()
     available = user.quota_remaining + user.purchased_credits_remaining
     if reserved > available:
         remaining = available
@@ -246,6 +278,7 @@ async def reserve_generation(
         detail={
             "price_class": price_class,
             "rates": rates,
+            **({"quoted": True} if expected_quote is not None else {}),
             "reserved_split": {"monthly": monthly_reserved, "purchased": purchased_reserved},
         },
         timestamp=now,
@@ -367,7 +400,10 @@ async def settle_generation(
         cached_tokens=cached_tokens,
         completion_tokens=completion_tokens,
     )
-    charged = await _settle_reserved_balance(db, log, user, actual)
+    # A provider can report more tokens than requested. A confirmed ceiling
+    # applies to the station credits only, never to an external personal key.
+    billable = min(actual, log.reserved_credits) if (log.detail or {}).get("quoted") else actual
+    charged = await _settle_reserved_balance(db, log, user, billable)
     log.run_id = run_id
     log.prompt_tokens = max(0, prompt_tokens)
     log.cached_tokens = min(log.prompt_tokens, max(0, cached_tokens))
