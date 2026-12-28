@@ -29,6 +29,21 @@ def test_explicit_outline_hook_type_wins_over_rotating_default():
     assert "本章指定章尾钩子类型：证据缺口" in contract
 
 
+def test_custom_outline_and_history_labels_remain_reference_data():
+    for build in (build_chapter_variation_contract, build_chapter_dramatic_blueprint):
+        rules = build(
+            6,
+            outline=["章末钩子（旧船坞的脚步声）：她停住了"],
+            recent_patterns=[
+                {"chapterIndex": "作者私注", "variationEngine": "风暴中的拥抱", "hookType": "失联的灯塔"},
+                {"variationEngine": "关系交换", "actualHookType": "作者备注", "hookType": "水声"},
+            ],
+        )
+        assert "关系交换" in rules
+        for value in ("旧船坞的脚步声", "风暴中的拥抱", "作者私注", "失联的灯塔", "作者备注", "水声"):
+            assert value not in rules
+
+
 def test_variation_contract_skips_recent_engine_and_hook_instead_of_only_warning():
     contract = build_chapter_variation_contract(
         1,

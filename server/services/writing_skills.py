@@ -98,6 +98,30 @@ CHAPTER_VARIATION_CATALOG: tuple[dict[str, str], ...] = (
 )
 
 
+_ENGINES = frozenset(item["engine"] for item in CHAPTER_VARIATION_CATALOG)
+_HOOKS = frozenset(item["hook"] for item in CHAPTER_VARIATION_CATALOG)
+
+
+def _outline_hook(outline: list[str] | None) -> str:
+    """Only predefined labels can become instructions. Custom wording stays in the outline."""
+    for node in outline or []:
+        match = re.search(r"章末钩子[（(]([^）)]+)[）)]", str(node))
+        if match:
+            label = match.group(1).strip()
+            return label if label in _HOOKS else "章纲指定的自定义悬念"
+    return ""
+
+
+def _structure_labels(patterns: list[dict[str, Any]] | None) -> list[tuple[str, str]]:
+    """Chapter structure can originate in author text, including edits to previous chapters."""
+    result: list[tuple[str, str]] = []
+    for item in patterns or []:
+        engine = str(item.get("variationEngine") or "").strip()
+        hook = str(item.get("actualHookType") or item.get("hookType") or "").strip()
+        result.append((engine if engine in _ENGINES else "", hook if hook in _HOOKS else ""))
+    return result
+
+
 def _select_variation_profile(
     chapter_index: int,
     *,
@@ -111,17 +135,9 @@ def _select_variation_profile(
     model can satisfy one and accidentally ignore the other.
     """
     start = max(0, chapter_index - 1) % len(CHAPTER_VARIATION_CATALOG)
-    recent = recent_patterns or []
-    recent_engines = [
-        str(item.get("variationEngine") or "").strip()
-        for item in recent
-        if str(item.get("variationEngine") or "").strip()
-    ]
-    recent_hooks = [
-        str(item.get("actualHookType") or item.get("hookType") or "").strip()
-        for item in recent
-        if str(item.get("actualHookType") or item.get("hookType") or "").strip()
-    ]
+    labels = _structure_labels(recent_patterns)
+    recent_engines = [engine for engine, _ in labels if engine]
+    recent_hooks = [hook for _, hook in labels if hook]
     engine_counts = {
         candidate["engine"].casefold(): sum(
             value.casefold() == candidate["engine"].casefold() for value in recent_engines
@@ -178,30 +194,15 @@ def build_chapter_variation_contract(
     This contract gives it a rotating dramatic engine while preserving any
     explicit hook type written by the author.
     """
-    nodes = [str(node).strip() for node in (outline or []) if str(node).strip()]
-    explicit_hook = ""
-    for node in nodes:
-        match = re.search(r"章末钩子[（(]([^）)]+)[）)]", node)
-        if match:
-            explicit_hook = match.group(1).strip()
-            break
     profile = _select_variation_profile(
         chapter_index,
-        explicit_hook=explicit_hook,
+        explicit_hook=_outline_hook(outline),
         recent_patterns=recent_patterns,
     )
     hook = profile["hook"]
-    recent = recent_patterns or []
-    recent_engines = [
-        str(item.get("variationEngine") or "").strip()
-        for item in recent
-        if str(item.get("variationEngine") or "").strip()
-    ]
-    recent_hooks = [
-        str(item.get("actualHookType") or item.get("hookType") or "").strip()
-        for item in recent
-        if str(item.get("actualHookType") or item.get("hookType") or "").strip()
-    ]
+    labels = _structure_labels(recent_patterns)
+    recent_engines = [engine for engine, _ in labels if engine]
+    recent_hooks = [hook for _, hook in labels if hook]
     avoid_lines = []
     if recent_engines:
         avoid_lines.append("近期已用叙事发动机：" + "、".join(recent_engines))
@@ -235,23 +236,14 @@ def build_chapter_dramatic_blueprint(
     a concrete ending action while still allowing the author's outline to
     decide the actual facts.
     """
-    nodes = [str(node).strip() for node in (outline or []) if str(node).strip()]
-    explicit_hook = ""
-    for node in nodes:
-        match = re.search(r"章末钩子[（(]([^）)]+)[）)]", node)
-        if match:
-            explicit_hook = match.group(1).strip()
-            break
     profile = _select_variation_profile(
         chapter_index,
-        explicit_hook=explicit_hook,
+        explicit_hook=_outline_hook(outline),
         recent_patterns=recent_patterns,
     )
-    recent = recent_patterns or []
     recent_summary = "、".join(
-        f"第{item.get('chapterIndex')}章:{item.get('variationEngine') or item.get('hookType') or '未知'}"
-        for item in recent[-4:]
-        if isinstance(item, dict)
+        engine or hook or "自定义结构"
+        for engine, hook in _structure_labels(recent_patterns)[-4:]
     ) or "无"
     # The full outline is already passed through the prompt-security boundary
     # by the generation service. Do not echo raw author text here: a chapter
