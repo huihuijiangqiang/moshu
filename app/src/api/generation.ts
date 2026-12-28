@@ -2,7 +2,7 @@ import { fetchWithSession, request, requestResponse, USE_MOCK } from './http'
 import { mockApi } from './mock'
 import { assertCurrentLogin, getLoginId } from './session'
 import { modelConfigApi, type UserModelConfig } from './model-config'
-import type { ModelBinding } from '@/types'
+import type { HandoffStatus, ManuscriptReview, ManuscriptSource, ModelBinding } from '@/types'
 import type { ContextMode, GenerateOptions, GenerationCoverageReport, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, GenerationMeta, InlineGenerateOptions } from '@/types'
 
 export interface GenerationContextStats {
@@ -64,6 +64,8 @@ export interface GenerationPreview {
   skills: Array<{ id: string; version: string; category: string; priority: number }>
   scene: string
   coverage: GenerationCoverageReport
+  handoffTokens?: number
+  handoffItems?: Array<ManuscriptSource & Partial<HandoffStatus> & { id: string; name: string }>
   sections?: GenerationContextSection[]
   layers: Array<{
     key: string
@@ -210,6 +212,12 @@ export async function previewGeneration(opts: GenerateOptions | InlineGenerateOp
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(opts)
   })
+}
+
+export const manuscriptApi = {
+  review(chapterId: string, signal?: AbortSignal): Promise<ManuscriptReview> {
+    return request<ManuscriptReview>(`/generate/chapters/${encodeURIComponent(chapterId)}/manuscript-review`, { signal })
+  }
 }
 
 export const generationDraftApi = {

@@ -8,7 +8,7 @@ import { storyHooksApi } from '@/api/story-hooks'
 import { contentApi } from '@/api/content'
 import { modelConfigApi } from '@/api/model-config'
 import { ApiError } from '@/api/http'
-import { generationDraftApi } from '@/api/generation'
+import { generationDraftApi, manuscriptApi } from '@/api/generation'
 import * as generationApi from '@/api/generation'
 import { useCodexStore } from '@/stores/codex'
 import { useGuardStore } from '@/stores/guard'
@@ -901,6 +901,68 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('checks the saved manuscript on demand, quotes the sources and invalidates changed outlines', async () => {
+    const { wrapper } = await mountPanel()
+    const chapter = useProjectStore().active!
+    const check = vi.spyOn(manuscriptApi, 'review').mockResolvedValue({
+      chapterId: chapter.id, bodyRev: chapter.rev ?? 2, handoffState: 'failed',
+      extractState: 'succeeded', summaryState: 'failed', scanState: 'pending',
+      checks: [
+        { id: 'continuity.age.body.1', checkType: 'input', sourceType: 'continuity',
+          sourceId: 'ch12', label: '年龄', status: 'attention', severity: 'warning', message: '请核对年龄。',
+          expected: [], evidence: [], sourceRefs: [
+            { source: 'body', chapterId: 'ch12', chapterIndex: 12, sourceAnchor: 'P4', bodyRev: 3,
+              quote: '<b>今年满二十</b>' }
+          ]
+        },
+        { id: 'outline.1', checkType: 'requirement', sourceType: 'outline', sourceId: chapter.id,
+          label: '细纲 1', status: 'author_review', severity: 'info', message: '', matchLevel: 'partial',
+          expected: ['接过来信'], evidence: ['第 2 段 · 她接过信封。'] }
+      ]
+    })
+    wrapper.vm.openTab('ai')
+    await flushPromises()
+    expect(check).not.toHaveBeenCalled()
+    await wrapper.get('.manuscript-check button').trigger('click')
+    await flushPromises()
+    const panel = wrapper.get('.manuscript-check')
+    expect(check).toHaveBeenCalledWith(chapter.id, expect.any(AbortSignal))
+    expect(panel.text()).toContain('摘要失败')
+    expect(panel.text()).toContain('第 12 章 · 第 5 段 · 第 3 版')
+    expect(panel.get('blockquote a').attributes('href')).toContain('chapter=ch12')
+    expect(panel.text()).toContain('部分命中')
+    expect(panel.text()).toContain('她接过信封')
+    expect(panel.find('blockquote b').exists()).toBe(false)
+    chapter.outline = ['新的章纲']
+    await flushPromises()
+    expect(panel.text()).not.toContain('她接过信封')
+    check.mockResolvedValueOnce({ chapterId: 'other', bodyRev: 90, checks: [], handoffState: 'none',
+      extractState: null, summaryState: null, scanState: null })
+    await panel.get('button').trigger('click')
+    await flushPromises()
+    expect(panel.text()).toContain('请同步后再核对')
+    check.mockRejectedValueOnce(new ApiError(422, 'internal'))
+    await panel.get('button').trigger('click')
+    await flushPromises()
+    expect(panel.text()).toContain('请先保存本章正文')
+    wrapper.unmount()
+  })
+
+  it('cancels a pending manuscript check after a switch without displaying the old chapter', async () => {
+    const { wrapper } = await mountPanel()
+    const check = vi.spyOn(manuscriptApi, 'review').mockImplementation(() => new Promise(() => {}))
+    wrapper.vm.openTab('ai')
+    await flushPromises()
+    await wrapper.get('.manuscript-check button').trigger('click')
+    const store = useProjectStore()
+    const signal = check.mock.calls[0][1]!
+    store.activeId = store.chapters.find(item => item.id !== store.activeId)!.id
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.text()).not.toContain('正在核对…')
+    wrapper.unmount()
+  })
+
   it('persists paragraph decisions and inserts only accepted draft text', async () => {
     const summary: GenerationDraftSummary = {
       id: 'draft-review', runId: 'run-review', projectId: 'p1', chapterId: 'ch87', kind: 'chapter',
@@ -915,6 +977,9 @@ describe('writing reference side panel', () => {
         stage: 'draft', blocking: false, status: 'needs_attention',
         summary: { total: 2, confirmed: 0, attention: 2, message: '2 项需要作者复核' },
         checks: [
+          { id: 'outline.first', checkType: 'requirement', sourceType: 'outline', sourceId: 'ch87',
+            label: '细纲 1', status: 'evidence_found', severity: 'info', message: '', matchLevel: 'supported',
+            expected: ['第二段'], paragraphNumbers: [2], evidence: ['第 2 段 · 乙。'] },
           {
             id: 'quality.procedural_density', checkType: 'quality', sourceType: 'quality', sourceId: null,
             label: '戏剧张力', status: 'author_review', severity: 'warning',
@@ -965,6 +1030,10 @@ describe('writing reference side panel', () => {
     expect(wrapper.get('.draft-quality').text()).toContain('戏剧张力')
     expect(wrapper.get('.draft-quality').text()).toContain('每千字流程词约 22.0 次')
     expect(wrapper.get('.draft-quality').text()).toContain('章末钩子')
+    expect(wrapper.get('.evidence-checks').text()).toContain('按生成时章纲核对')
+    await wrapper.get('.evidence-checks blockquote button').trigger('click')
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-segment-id')).toBe('p2')
 
     const firstAccept = wrapper.findAll('.draft-segment')[0]!.findAll('button').find((button) => button.text() === '接受')
     if (!firstAccept) throw new Error('accept paragraph button not found')

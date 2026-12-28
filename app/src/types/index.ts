@@ -632,10 +632,35 @@ export interface InlineGenerateOptions extends GenerateOptions {
 
 export type GenerationControls = Omit<GenerateOptions, 'chapterId'>
 
+export interface ManuscriptSource {
+  source: 'body' | 'codex' | 'candidate' | 'outline' | 'instruction'
+  chapterId?: string | null
+  chapterIndex?: number | null
+  bodyRev?: number | null
+  sourceAnchor?: string | null
+  endAnchor?: string | null
+  entryId?: string | null
+  quote?: string | null
+}
+
+type HandoffPhase = 'pending' | 'running' | 'succeeded' | 'failed' | null
+export interface HandoffStatus {
+  handoffState: 'none' | 'ready' | 'pending' | 'failed'
+  extractState: HandoffPhase
+  summaryState: HandoffPhase
+  scanState: HandoffPhase
+}
+
+export interface ManuscriptReview extends HandoffStatus {
+  chapterId: string
+  bodyRev: number
+  checks: GenerationCoverageCheck[]
+}
+
 export interface GenerationCoverageCheck {
   id: string
   checkType: 'input' | 'requirement' | 'quality'
-  sourceType: 'positioning' | 'scene' | 'plan' | 'quality'
+  sourceType: 'positioning' | 'scene' | 'plan' | 'quality' | 'continuity' | 'outline'
   sourceId: string | null
   label: string
   status: 'included' | 'attention' | 'evidence_found' | 'author_review'
@@ -645,6 +670,11 @@ export interface GenerationCoverageCheck {
   expected: string[]
   expectedTruncated?: boolean
   evidence: string[]
+  sourceRefs?: ManuscriptSource[] | null
+  semanticType?: string
+  outlineOrder?: number
+  matchLevel?: 'supported' | 'partial' | 'not_found'
+  paragraphNumbers?: number[]
 }
 
 export interface GenerationCoverageReport {

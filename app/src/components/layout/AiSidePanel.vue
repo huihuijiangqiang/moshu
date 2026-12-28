@@ -13,6 +13,8 @@ import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { bindingFromConfig, generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import ReviewPanel from '@/components/editor/ReviewPanel.vue'
+import EvidenceChecks from '@/components/editor/EvidenceChecks.vue'
+import ManuscriptCheck from '@/components/editor/ManuscriptCheck.vue'
 import ProseControls from './ProseControls.vue'
 import { chapterGuardState } from './chapter-guard-state'
 import type { ChapterMode, ModelBinding, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, ReviewAnchor, ReviewComment, ReviewRound, ReviewWorkspace } from '@/types'
@@ -1109,8 +1111,22 @@ const acceptedDraftContent = computed(() => selectedDraft.value?.segments
   .join('\n') ?? '')
 
 const selectedDraftWarnings = computed(() => selectedDraft.value?.coverage?.checks.filter(
-  (check) => check.checkType === 'quality' && check.severity === 'warning' && ['attention', 'author_review'].includes(check.status)
+  (check) => !check.id.startsWith('continuity.') && check.checkType === 'quality'
+    && check.severity === 'warning' && ['attention', 'author_review'].includes(check.status)
 ) ?? [])
+
+async function locateCandidateParagraph(number: number) {
+  const draft = selectedDraft.value
+  const target = draft?.segments.filter(row => row.decision !== 'rejected')[number - 1]
+  if (!target) return
+  showPendingOnly.value = false
+  await nextTick()
+  if (draft !== selectedDraft.value) return
+  const node = Array.from(segmentList.value?.querySelectorAll<HTMLElement>('[data-segment-id]') ?? [])
+    .find(element => element.dataset.segmentId === target.id)
+  node?.focus({ preventScroll: true })
+  node?.scrollIntoView({ block: 'center' })
+}
 
 // The API deliberately bounds one review request so an accidental click on
 // a million-character candidate cannot create an oversized JSON payload. A
@@ -1242,6 +1258,21 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 
         <section class="prompt-preview-section">
           <div class="wk-label">本章参考</div>
+          <EvidenceChecks v-if="preview.coverage?.checks" :checks="preview.coverage.checks" mode="prompt" />
+          <details v-if="preview.handoffItems?.length" class="prompt-layer">
+            <summary>
+              <span class="prompt-reference">
+                <span>前情出处 <small>{{ preview.handoffTokens?.toLocaleString() }} tokens</small></span>
+                <span>{{ preview.handoffItems[0].handoffState === 'ready' ? '上一章检查已完成' : '上一章检查未完成，已引用正文' }}</span>
+              </span>
+              <AppIcon name="chevron" :size="14" />
+            </summary>
+            <div v-for="source in preview.handoffItems" :key="source.id" class="handoff-source">
+              <RouterLink v-if="source.chapterId" target="_blank" rel="noopener"
+                :to="{ path: toProject('write'), query: { chapter: source.chapterId } }">{{ source.name }} ↗</RouterLink>
+              <p>{{ source.quote }}</p>
+            </div>
+          </details>
           <details v-for="layer in previewLayers" :key="layer.key" class="prompt-layer">
             <summary>
               <span class="prompt-reference">
@@ -1332,6 +1363,11 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           {{ outlineExpanded ? '收起章纲' : '展开完整章纲' }}
           <AppIcon name="chevron" :size="13" />
         </button>
+        <ManuscriptCheck
+          v-if="project.active && !props.chapterLocked"
+          :chapter-id="project.active.id" :revision="project.active.rev"
+          :outline="project.active.outline" :online="props.online"
+        />
       </section>
 
       <section class="assistant-section assistant-generation" aria-label="AI 助手">
@@ -1544,6 +1580,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           {{ selectedDraft.generatedWords }} 字 · {{ draftTime(selectedDraft.createdAt) }} ·
           {{ selectedDraft.review.accepted }} 接受 / {{ selectedDraft.review.rejected }} 拒绝 / {{ selectedDraft.review.pending }} 待定
         </div>
+        <EvidenceChecks v-if="selectedDraft.coverage?.checks" :key="selectedDraft.id"
+          :checks="selectedDraft.coverage.checks" mode="candidate" @locate="locateCandidateParagraph" />
         <details v-if="selectedDraftWarnings.length" class="draft-quality" aria-label="采纳前质量检查" open>
           <summary class="draft-quality-head">
             <strong>采纳前检查</strong>
@@ -1569,6 +1607,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             v-for="segment in reviewSegments"
             :key="segment.id"
             class="draft-segment"
+            tabindex="-1"
+            :data-segment-id="segment.id"
             :data-decision="segment.decision"
           >
             <p>{{ segment.text }}</p>
@@ -1714,8 +1754,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
       </div>
     </template>
 
+    <template v-else-if="tab === 'review'">
+    <div v-if="project.active && !props.chapterLocked" class="assistant-section">
+      <ManuscriptCheck :chapter-id="project.active.id" :revision="project.active.rev"
+        :outline="project.active.outline" :online="props.online" />
+    </div>
     <ReviewPanel
-      v-else-if="tab === 'review'"
       :workspace="reviewWorkspace"
       :anchor="reviewAnchor"
       :loading="reviewLoading"
@@ -1730,6 +1774,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
       @decide="forwardReviewDecision"
       @locate="emit('locateReviewComment', $event)"
     />
+    </template>
 
     <template v-else>
       <div class="wk-head"><span>灵感速记</span><span class="wk-head-push">仅自己可见</span></div>
@@ -2094,6 +2139,10 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
   border-left: 3px solid var(--line-strong);
 }
 .draft-segment[data-decision='accepted'] { border-left-color: var(--success); }
+.draft-segment:focus { outline: 2px solid var(--primary); outline-offset: -2px; background: var(--primary-soft); }
+.handoff-source { padding: 8px 0; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.handoff-source a { color: var(--primary); font-size: var(--fs-xs); }
+.handoff-source p { margin: 4px 0; font: var(--fs-sm)/1.8 var(--font-serif); }
 .draft-segment[data-decision='rejected'] { color: var(--ink-4); border-left-color: var(--alert); }
 .draft-segment p { margin: 0; font-family: var(--font-serif); font-size: var(--fs); line-height: 1.85; white-space: pre-wrap; }
 .draft-segment[data-decision='rejected'] p { text-decoration: line-through; }
