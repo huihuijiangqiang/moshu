@@ -24,6 +24,7 @@ from api import (
     admin,
     agent,
     auth,
+    browser_auth,
     billing,
     chapter_chunks,
     chapters,
@@ -176,6 +177,7 @@ async def readiness():
 
 # 已实现路由
 app.include_router(auth.router, prefix="/auth", tags=["认证"])
+app.include_router(browser_auth.router, prefix="/auth/browser", tags=["浏览器会话"])
 app.include_router(exports.router, prefix="/projects", tags=["导出与备份"])
 app.include_router(projects.router, prefix="/projects", tags=["项目"])
 app.include_router(chapters.router, prefix="/chapters", tags=["章节"])

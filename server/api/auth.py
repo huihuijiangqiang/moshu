@@ -726,16 +726,21 @@ async def logout(
     payload = _decode_token(request.refresh_token, "refresh")
     if payload.get("sub") != user.id:
         raise _credentials_error()
+    await revoke_refresh_session(payload, db)
+
+
+async def revoke_refresh_session(payload: dict, db: AsyncSession) -> None:
+    """Revoke only the session bound to a validated refresh credential."""
     session_id = payload.get("sid")
     refresh_jti = payload.get("jti")
     if isinstance(session_id, str) and isinstance(refresh_jti, str):
         result = await db.execute(
             select(AuthSession).where(
                 AuthSession.id == session_id,
-                AuthSession.user_id == user.id,
+                AuthSession.user_id == payload["sub"],
                 AuthSession.refresh_jti == refresh_jti,
                 AuthSession.revoked_at.is_(None),
-            )
+            ).with_for_update()
         )
         session = result.scalar_one_or_none()
         if session is not None:
