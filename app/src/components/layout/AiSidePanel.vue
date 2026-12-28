@@ -91,6 +91,7 @@ const contextMode = ref<ContextMode>('smart')
 const loadingContext = ref(false)
 const contextError = ref('')
 const selectedDraft = ref<GenerationDraftDetail | null>(null)
+const segmentList = ref<HTMLElement>()
 const additionalWords = ref(800)
 const continuationNote = ref('')
 const canContinueDraft = computed(() => {
@@ -895,6 +896,12 @@ async function openDraft(draft: Pick<GenerationDraftSummary, 'id'>) {
     const remaining = (original.targetWords ?? 0) - data.generatedWords
     additionalWords.value = remaining > 0 ? Math.min(20000, Math.max(200, remaining)) : 800
     continuationNote.value = original.instruction ?? ''
+    // An interrupted draft opens at the saved seam. Normal reviews start at the top.
+    if (canContinueDraft.value) {
+      await nextTick()
+      const list = segmentList.value
+      if (list && sequence === draftRequest) list.scrollTop = list.scrollHeight
+    }
   } catch {
     if (sequence === draftRequest) draftDetailError.value = '候选内容加载失败，请刷新列表重试。'
   } finally {
@@ -1328,7 +1335,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         </button>
       </div>
 
-      <div v-if="selectedDraft" class="draft-detail" :class="{ 'draft-reading': props.mobileReadOnly }">
+      <div v-if="selectedDraft" class="draft-detail" :class="{ 'draft-reading': props.mobileReadOnly, 'draft-resumable': canContinueDraft }">
         <button class="draft-back" type="button" @click="selectedDraft = null">返回候选列表</button>
         <div class="row-between">
           <strong>{{ draftLabel(selectedDraft) }}</strong>
@@ -1360,7 +1367,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('accepted')">{{ selectedDraft.review.pending === selectedDraft.segments.length ? '全部接受' : '接受待定' }}</button>
           <button class="wk-btn wk-btn-xs" type="button" :disabled="draftReviewBusy || selectedDraft.status === 'streaming'" @click="decideAllDraftSegments('rejected')">{{ selectedDraft.review.pending === selectedDraft.segments.length ? '全部拒绝' : '拒绝待定' }}</button>
         </div>
-        <div v-if="selectedDraft.segments.length" class="draft-segments" aria-label="候选段落审阅">
+        <div v-if="selectedDraft.segments.length" ref="segmentList" class="draft-segments" aria-label="候选段落审阅">
           <article
             v-for="segment in reviewSegments"
             :key="segment.id"
@@ -1394,10 +1401,10 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <div v-else class="draft-prose">{{ selectedDraft.content || '没有可恢复的内容。' }}</div>
         <section v-if="canContinueDraft" class="draft-resume" aria-label="中断续写">
           <label>追加字数
-            <input v-model.number="additionalWords" type="number" min="200" max="20000" required aria-label="追加字数">
+            <input v-model.number="additionalWords" type="number" min="200" max="20000" required :disabled="props.generating" aria-label="追加字数">
           </label>
           <p v-if="!validWordCount" class="draft-warning" role="alert">请填写 200 到 20000 之间的整数。</p>
-          <textarea v-model="continuationNote" rows="2" maxlength="2000" aria-label="续写要求" placeholder="想怎样接下去写？可选填" />
+          <textarea v-model="continuationNote" rows="3" maxlength="2000" :disabled="props.generating" aria-label="续写要求" placeholder="想怎样接下去写？可选填" />
           <small>从已保存的末尾继续，生成一份新候选。原稿和正文会保留，新增请求按模型用量计费。</small>
           <p v-if="props.generationError" class="draft-warning" role="alert">{{ props.generationError }}</p>
         </section>
@@ -1411,8 +1418,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             type="button"
             :disabled="draftReviewBusy || props.generating || !props.online || props.acceptingDraft || !validWordCount"
             @click="resumeDraft"
-          >从末尾继续</button>
-          <button class="wk-btn wk-btn-xs" type="button" :disabled="selectedDraft.status === 'streaming' || draftReviewBusy || props.acceptingDraft" @click="rejectSelected">舍弃</button>
+          >{{ props.generating ? '正在生成…' : '从末尾继续' }}</button>
+          <button class="wk-btn wk-btn-xs" type="button" :disabled="selectedDraft.status === 'streaming' || draftReviewBusy || props.acceptingDraft || props.generating" @click="rejectSelected">舍弃</button>
           <button
             class="wk-btn wk-btn-xs"
             data-primary="true"
@@ -1931,6 +1938,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .draft-resume small { color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.6; }
 .draft-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--u2); position: sticky; bottom: 0; padding: var(--u3) 0; border-top: var(--hair) solid var(--line); background: var(--panel); }
 .draft-actions .wk-btn { min-height: 32px; font-size: var(--fs-sm); }
+.draft-resumable .draft-segments { max-height: clamp(150px, 100dvh - 570px, 450px); }
+.draft-resumable .draft-actions { position: static; }
 .generation-recovery {
   display: grid;
   gap: 7px;
