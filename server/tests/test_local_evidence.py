@@ -5,6 +5,7 @@ import pytest
 
 from db.models_chapter_chunks import ChapterChunk
 from db.models_core import ChapterBody
+from services.distant_text import _terms
 from services.retrieval import ConsistencyRetrieval, PromptQueryVectors
 
 
@@ -83,3 +84,69 @@ async def test_private_hint_has_local_matches_without_any_embedding_or_hint_in_e
     assert "私下查证" not in repr(results) and "query_text" not in results[0]
     provider.embed_batch.assert_not_awaited()
     provider.embed_text.assert_not_awaited()
+
+
+def _semantic(chapter, index, score, text):
+    return {
+        "chapter_id": chapter, "chunk_id": f"chunk_{chapter}_{index}", "kind": "chapter_chunk",
+        "source": "chapter_chunk", "score": score, "similarity": score,
+        "content_text": text, "content_hash": f"hash_{chapter}_{index}", "body_rev": 1,
+    }
+
+
+async def test_healthy_semantic_search_keeps_literal_clues_and_alternate_chapters(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    await seed_project(user_id="one", project_id="story", chapter_ids=("first", "second", "old", "here"))
+    db.add(ChapterBody(chapter_id="old", rev=1, content_html="<p>密信</p>", content_json={}))
+    db.add(chunk("old", 4, "斑驳的船钟里藏着密信。"))
+    await db.flush()
+    provider = AsyncMock()
+    provider.embed_text.return_value = [1.0]
+    retrieval = ConsistencyRetrieval(provider)
+    retrieval.retrieve_chapter_chunks_l3 = AsyncMock(return_value=[
+        *[_semantic("first", i, 0.95 - i / 100, f"开场第{i}段") for i in range(4)],
+        _semantic("second", 1, 0.80, "旧日约定"),
+    ])
+    matches = await retrieval.retrieve_structured_context(
+        db, "story", {"scenes": ["打捞失物"]}, current_chapter_id="here", near_window=0,
+        local_hint="作者核对：斑驳的船钟", top_k=4, query_vectors=PromptQueryVectors(1),
+    )
+    assert [row["chapter_id"] for row in matches] == ["old", "first", "first", "second"]
+    assert matches[0]["source"] == "local_phrase" and "similarity" not in matches[0]
+    assert (matches[0]["chunk_index"], matches[0]["paragraph_start"], matches[0]["paragraph_end"]) == (4, 0, 1)
+    assert "作者核对" not in repr(matches)
+    provider.embed_text.assert_awaited_once_with("打捞失物")
+    retrieval.retrieve_chapter_chunks_l3.assert_awaited_once()
+
+
+async def test_same_chapter_cap_spans_groups_and_literal_and_semantic_matches_keep_both_sources(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    await seed_project(user_id="one", project_id="story", chapter_ids=("old", "here"))
+    db.add(ChapterBody(chapter_id="old", rev=1, content_html="<p>船钟</p>", content_json={}))
+    db.add(chunk("old", 4, "青铜船钟已经修好"))
+    await db.flush()
+    retrieval = ConsistencyRetrieval(AsyncMock())
+    retrieval.retrieve_similar_entities_l3 = AsyncMock(return_value=[])
+    retrieval.retrieve_chapter_chunks_l3 = AsyncMock(side_effect=[
+        [_semantic("old", 0, 0.95, "甲"), _semantic("old", 4, 0.81, "青铜船钟已经修好")],
+        [_semantic("old", 1, 0.90, "乙"), _semantic("old", 2, 0.85, "丙")],
+    ])
+    matches = await retrieval.retrieve_structured_context(
+        db, "story", {"items": ["青铜船钟"], "scenes": ["修钟"]}, current_chapter_id="here",
+        near_window=0, top_k=8,
+    )
+    assert [row["chunk_id"] for row in matches] == ["chunk_old_4", "chunk_old_0"]
+    assert matches[0]["source"] == "chapter_chunk" and matches[0]["local_match"]
+    assert matches[0]["similarity"] == 0.81
+
+
+def test_long_queries_keep_late_two_character_names_and_items_in_bounded_local_search():
+    front = "".join(chr(0x4E00 + i) for i in range(800))
+    terms = _terms({"characters": ["林岚"], "scenes": [front, "烟汀"], "hint": [front + "，霜笺"]})
+    assert 3 <= len(terms) <= 320
+    assert terms["林岚"] > terms["烟汀"] >= 3
+    assert terms["霜笺"] >= 3

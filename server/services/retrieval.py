@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -141,6 +142,56 @@ def deduplicate_retrieval_results(results: Sequence[dict[str, Any]]) -> list[dic
             seen_content.add(normalized_content)
         output.append(result)
     return output
+
+
+def _merge_evidence(
+    candidates: list[dict[str, Any]],
+    local: list[dict[str, Any]],
+    group_limits: dict[str, int],
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """Protect exact aliases and reserve some space for literal clues.
+
+    Local document-frequency scores and cosine similarity have different
+    scales. Merge by rank, keeping vector provenance when both found a chunk.
+    """
+    candidates.sort(
+        key=lambda row: (
+            row.get("source") == "codex_alias",
+            float(row.get("score") or 0.0),
+            row.get("chapter_index") or 0,
+            str(row.get("entry_id") or row.get("chunk_id") or ""),
+        ),
+        reverse=True,
+    )
+    candidates = deduplicate_retrieval_results(candidates)
+    exact = [row for row in candidates if row.get("source") == "codex_alias"]
+    semantic = {row["chunk_id"]: row for row in candidates if row.get("chunk_id")}
+    literal = [
+        {**semantic[row["chunk_id"]], "local_match": True} if row["chunk_id"] in semantic else row
+        for row in local
+    ]
+    reserve = max(1, top_k // 4)
+    ranked = deduplicate_retrieval_results([*exact, *literal[:reserve], *candidates, *literal[reserve:]])
+    results = []
+    groups: Counter[str] = Counter()
+    chapters: Counter[str] = Counter()
+    for row in ranked:
+        # Limits are shared across all query groups and both retrieval paths.
+        chapter = row.get("chapter_id")
+        group = row.get("query_kind")
+        if chapter and chapters[chapter] >= 2:
+            continue
+        if group and groups[group] >= group_limits[group]:
+            continue
+        if group:
+            groups[group] += 1
+        if chapter:
+            chapters[chapter] += 1
+        results.append(row)
+        if len(results) == top_k:
+            break
+    return results
 
 
 def _content_hash(content: str) -> str:
@@ -747,7 +798,8 @@ class ConsistencyRetrieval:
                     or not needed_entity_kinds.isdisjoint(_QUERY_GROUP_CODEX_KINDS[group])
                 ],
             )
-        results: list[dict[str, Any]] = []
+        all_candidates: list[dict[str, Any]] = []
+        group_limits = {}
 
         for position, group in enumerate(active_groups):
             group_budget = base_budget + (1 if position < remainder else 0)
@@ -755,6 +807,7 @@ class ConsistencyRetrieval:
                 # With more active groups than result slots, deterministic group
                 # order decides who gets a slot; no vector call is wasted.
                 continue
+            group_limits[group] = group_budget
             terms = normalized_queries[group]
             query_text = "\n".join(terms)
             codex_kinds = list(_QUERY_GROUP_CODEX_KINDS[group])
@@ -813,7 +866,9 @@ class ConsistencyRetrieval:
                         db,
                         project_id,
                         query_text,
-                        top_k=group_budget,
+                        # A single chapter can occupy every nearest-neighbour
+                        # slot. Fetch substitutes in the same database call.
+                        top_k=group_budget * 3 if group_budget > 1 else 1,
                         threshold=chunk_threshold,
                         chapter_ids=eligible_chapters,
                         query_vectors=query_vectors,
@@ -832,35 +887,17 @@ class ConsistencyRetrieval:
                     # caller can still use exact Codex facts and summary layers.
                     pass
 
-            candidates.sort(
-                key=lambda row: (
-                    float(row.get("score") or 0.0),
-                    row.get("source") == "codex_alias",
-                    str(row.get("entry_id") or row.get("chunk_id") or ""),
-                ),
-                reverse=True,
-            )
-            results.extend(deduplicate_retrieval_results(candidates)[:group_budget])
+            all_candidates.extend(candidates)
 
-        results = deduplicate_retrieval_results(results)
-        results.sort(
-            key=lambda row: (
-                float(row.get("score") or 0.0),
-                row.get("source") == "codex_alias",
-                str(row.get("entry_id") or row.get("chunk_id") or ""),
-            ),
-            reverse=True,
-        )
-        incomplete = isinstance(query_vectors, PromptQueryVectors) and query_vectors.incomplete
-        if eligible_chapters and (incomplete or local_hint) and len(results) < top_k:
+        local = []
+        if eligible_chapters:
             local_queries = dict(normalized_queries)
             if local_hint:
-                local_queries["scenes"] = [local_hint, *normalized_queries.get("scenes", [])]
+                local_queries["hint"] = [local_hint]
             local = await local_distant_evidence(
-                db, project_id, eligible_chapters, local_queries, top_k - len(results),
+                db, project_id, eligible_chapters, local_queries, top_k,
             )
-            results = deduplicate_retrieval_results([*results, *local])
-        return results[:top_k]
+        return _merge_evidence(all_candidates, local, group_limits, top_k)
 
     @staticmethod
     def _cosine_similarity(a: list[float], b: list[float]) -> float:

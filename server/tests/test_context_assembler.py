@@ -208,6 +208,10 @@ async def test_context_build_routes_structured_distant_evidence_into_summary(
                 "chapter_id": "rag_old",
                 "chapter_index": 1024,
                 "body_rev": 3,
+                "chunk_index": 2,
+                "paragraph_start": 25,
+                "paragraph_end": 57,
+                "local_match": True,
                 "similarity": 0.91,
                 "source": "chapter_chunk",
                 "reason": "semantic_chapter:scenes",
@@ -219,7 +223,9 @@ async def test_context_build_routes_structured_distant_evidence_into_summary(
     context = await assembler.build("rag_novel", "rag_target", chapters[1].outline)
 
     assert "她曾在雨夜看见田契上的暗记" in context.layer3_summary.content
-    assert any(item["id"] == "chunk:chunk-old" for item in context.layer3_summary.items)
+    evidence = next(item for item in context.layer3_summary.items if item["id"] == "chunk:chunk-old")
+    assert evidence["chunkIndex"] == 2 and evidence["localMatch"]
+    assert (evidence["paragraphStart"], evidence["paragraphEnd"]) == (25, 57)
     structured.assert_awaited_once()
     assert structured.await_args.kwargs["near_window"] == 6
 

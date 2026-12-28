@@ -1028,6 +1028,10 @@ class ContextAssembler:
                         "reason": row.get("reason"),
                         "chapterId": row.get("chapter_id"),
                         "bodyRev": row.get("body_rev"),
+                        "chunkIndex": row.get("chunk_index"),
+                        "paragraphStart": row.get("paragraph_start"),
+                        "paragraphEnd": row.get("paragraph_end"),
+                        "localMatch": row.get("local_match", row.get("source") == "local_phrase"),
                         "similarity": row.get("similarity"),
                         "contentHash": row.get("content_hash"),
                     }
