@@ -664,15 +664,19 @@ const distantSources = computed(() => {
   if (!layer?.tokens || layer.trimReason || currentPreview.value?.tokenBudget.trimmedLayers.includes('summary')) return []
   const current = project.active?.index ?? 0
   const earlier = new Map(project.chapters.filter(c => c.index < current).map(c => [c.id, c]))
-  const groups = new Map<string, { id: string; title: string; index: number; count: number; revision?: number }>()
+  const groups = new Map<string, { id: string; title: string; index: number; count: number; local: number; revision?: number }>()
   for (const item of layer.items) {
     if (item.kind !== 'chapter_chunk' || typeof item.chapterId !== 'string') continue
     const chapter = earlier.get(item.chapterId)
     if (!chapter) continue
     const group = groups.get(chapter.id)
-    if (group) group.count++
+    const local = item.source === 'local_phrase' ? 1 : 0
+    if (group) {
+      group.count++
+      group.local += local
+    }
     else groups.set(chapter.id, {
-      id: chapter.id, title: chapter.title, index: chapter.index, count: 1,
+      id: chapter.id, title: chapter.title, index: chapter.index, count: 1, local,
       revision: typeof item.bodyRev === 'number' ? item.bodyRev : undefined
     })
   }
@@ -1052,7 +1056,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
                 v-for="source in layer.sources" :key="source.id" target="_blank" rel="noopener"
                 :to="{ path: toProject('write'), query: { chapter: source.id } }"
                 :title="source.title + (source.revision ? ` · 引用正文第 ${source.revision} 版` : '')"
-              >第 {{ source.index }} 章 · {{ source.count }} 段</RouterLink>
+              >第 {{ source.index }} 章 · {{ source.count }} 段{{ source.local ? (source.local === source.count ? ' · 字词匹配' : ` · 含 ${source.local} 段字词匹配`) : '' }}</RouterLink>
             </nav>
             <pre>{{ layer.content || '（这一层为空）' }}</pre>
           </details>

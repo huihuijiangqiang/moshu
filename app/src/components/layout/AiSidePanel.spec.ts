@@ -428,7 +428,7 @@ describe('writing reference side panel', () => {
     result.layers = [{
       key: 'summary', tokens: 96, content: '远距原文与前情摘要',
       items: ['ch86', 'ch85', 'ch86', 'ch87', 'ch88', 'other-book'].map(chapterId => ({
-        kind: 'chapter_chunk', chapterId, bodyRev: 4
+        kind: 'chapter_chunk', chapterId, bodyRev: 4, source: chapterId === 'ch85' ? 'local_phrase' : 'chapter_chunk'
       }))
     }]
     vi.spyOn(generationApi, 'previewGeneration')
@@ -439,7 +439,7 @@ describe('writing reference side panel', () => {
     await flushPromises()
     expect(wrapper.get('.prompt-reference').text()).toContain('2 章的 3 段远距原文')
     const links = wrapper.findAll('.prompt-sources a')
-    expect(links.map(a => a.text())).toEqual(['第 85 章 · 1 段', '第 86 章 · 2 段'])
+    expect(links.map(a => a.text())).toEqual(['第 85 章 · 1 段 · 字词匹配', '第 86 章 · 2 段'])
     expect(links[0].attributes('href')).toBe('/projects/p1/write?chapter=ch85')
     expect(links[0].attributes('target')).toBe('_blank')
     expect(links[0].attributes('title')).toContain('第 4 版')
