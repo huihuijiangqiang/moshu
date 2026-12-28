@@ -67,7 +67,7 @@ describe('usage payment workflow', () => {
     const base = {
       feature: 'generate_chapter', label: '一键成章', model: 'test', credits: 0,
       prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0,
-      billing_mode: 'platform', timestamp: summary.period_start
+      billing_mode: 'platform' as const, timestamp: summary.period_start
     }
     usage.summary.mockResolvedValueOnce({
       ...summary, interrupted: { count: 2, unknown: 1, estimated: 1, prompt_tokens: 160, completion_tokens: 62 },
