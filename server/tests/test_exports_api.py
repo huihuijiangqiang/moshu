@@ -6,7 +6,6 @@ import zipfile
 from xml.etree import ElementTree
 
 import pytest
-
 from sqlalchemy import func, select
 
 from db.models_codex import CodexAlias, CodexEntry
@@ -352,6 +351,36 @@ async def test_backup_restores_a_new_owned_project_with_revisions_and_codex(
     assert restored_note.chapter_id == restored_chapter.id
     assert restored_note.content == "让青禾在雨夜想起旧宅。"
     assert (await async_db_session.get(Project, "export_project")).title == "山河账本"
+
+
+@pytest.mark.parametrize("format_name", ["json", "zip", "outdated"])
+async def test_backup_restores_only_current_outline_decisions(
+    format_name, app_client, async_db_session, make_user, make_project, make_chapter, auth_headers,
+):
+    await _seed_export_project(async_db_session, make_user, make_project, make_chapter)
+    headers = auth_headers("export_owner")
+    review = "/generate/chapters/export_ch1/manuscript-review"
+    basis = (await app_client.get(review, headers=headers)).json()["decisions"]["basis"]
+    saved = await app_client.patch(review + "/outline", headers=headers, json={
+        "basis": basis, "order": 2, "decision": "fulfilled", "baseVersion": 0,
+    })
+    assert saved.status_code == 200
+    backup = "/projects/export_project/backup"
+    if format_name == "zip":
+        archive = await app_client.get(backup + "?format=zip", headers=headers)
+        restored = await app_client.post("/projects/restore-bundle", content=archive.content,
+                                         headers={**headers, "Content-Type": "application/zip"})
+    else:
+        archive = (await app_client.get(backup, headers=headers)).json()
+        if format_name == "outdated":
+            archive["chapters"][0]["outline"] = ["改纲", "新的结局"]
+        restored = await app_client.post("/projects/restore-backup", json=archive, headers=headers)
+    assert restored.status_code == 201
+    new_id = await async_db_session.scalar(
+        select(Chapter.id).where(Chapter.project_id == restored.json()["id"]).order_by(Chapter.idx)
+    )
+    result = await app_client.get(f"/generate/chapters/{new_id}/manuscript-review", headers=headers)
+    assert result.json()["decisions"]["items"] == ({} if format_name == "outdated" else {"2": "fulfilled"})
 
 
 async def test_export_rejects_cross_tenant_access_and_invalid_backup(

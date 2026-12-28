@@ -20,8 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.models_codex import CodexAlias, CodexEntry, CodexRelation
 from db.models_consistency import ChapterOutlineRevision, ChapterOutlineState
 from db.models_core import Chapter, ChapterBody, ChapterVersion, Project, ProjectNote, Volume
-
+from db.models_review import ChapterOutlineReview
 from services.backup_bundle import MAX_JSON_BYTES, BackupLimit, BundleReader, BundleWriter, collect_snapshots
+from services.outline_review import outline_review_basis, validated_decisions
 
 BACKUP_SCHEMA_VERSION = 1
 
@@ -137,6 +138,7 @@ async def collect_project_archive(
     chapter_ids = [chapter.id for chapter in chapters]
     bodies = {}
     states = {}
+    reviews = {}
     revisions: dict[str, list[ChapterOutlineRevision]] = {}
     versions: dict[str, list[Any]] = {}
     if chapter_ids:
@@ -149,6 +151,17 @@ async def collect_project_archive(
                 await db.execute(select(ChapterOutlineState).where(ChapterOutlineState.chapter_id.in_(chapter_ids)))
             ).scalars()
         }
+        by_id = {chapter.id: chapter for chapter in chapters}
+        for review in (await db.scalars(
+            select(ChapterOutlineReview).where(ChapterOutlineReview.chapter_id.in_(chapter_ids))
+        )).all():
+            key = review.chapter_id
+            nodes = by_id[key].outline or []
+            rev = states[key].revision if key in states else 0
+            if key in bodies and review.basis == outline_review_basis(bodies[key], rev, nodes):
+                items = validated_decisions(review.decisions, nodes)
+                if items:
+                    reviews[key] = {"basis": review.basis, "items": items}
         for row in (
             await db.execute(
                 select(ChapterOutlineRevision)
@@ -225,6 +238,7 @@ async def collect_project_archive(
                 "outline": chapter.outline or [],
                 "summary": chapter.summary,
                 "body": {"rev": bodies[chapter.id]} if chapter.id in bodies else None,
+                **({"outline_review": reviews[chapter.id]} if chapter.id in reviews else {}),
                 "outline_state": (
                     {
                         "revision": states[chapter.id].revision,
@@ -511,6 +525,13 @@ async def restore_project_backup(
         state = source.get("outline_state")
         if isinstance(state, dict):
             db.add(ChapterOutlineState(chapter_id=new_id, revision=max(0, int(state.get("revision") or 0)), note=str(state.get("note") or ""), body_needs_revision=bool(state.get("body_needs_revision")), marked_outline_rev=state.get("marked_outline_rev"), marked_body_rev=state.get("marked_body_rev")))
+        review = source.get("outline_review")
+        if isinstance(review, dict) and isinstance(body, dict):
+            rev = max(0, int(state.get("revision") or 0)) if isinstance(state, dict) else 0
+            basis = outline_review_basis(max(1, int(body.get("rev") or 1)), rev, chapter.outline)
+            decisions = validated_decisions(review.get("items"), chapter.outline)
+            if review.get("basis") == basis and decisions:
+                db.add(ChapterOutlineReview(chapter_id=new_id, basis=basis, version=1, decisions=decisions))
         for revision in source.get("outline_revisions") or []:
             db.add(ChapterOutlineRevision(chapter_id=new_id, revision=max(1, int(revision.get("revision") or 1)), title=str(revision.get("title") or chapter.title)[:200], nodes=revision.get("nodes") or [], note=str(revision.get("note") or ""), body_policy=revision.get("body_policy") if revision.get("body_policy") in {"plan_only", "mark_body_for_revision"} else "plan_only", body_rev_at_change=revision.get("body_rev_at_change"), created_by=owner_id))
         for position, version in enumerate((source.get("versions") or [])[-50:]):
