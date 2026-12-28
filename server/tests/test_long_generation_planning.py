@@ -16,6 +16,27 @@ def test_split_million_words_preserves_total_and_minimum_tail():
     assert max(parts) <= 32_000
 
 
+def test_full_size_segments_leave_room_for_a_small_tail():
+    assert split_target_words(32_001, segment_words=32_000) == [31_201, 800]
+    assert split_target_words(63_999, segment_words=32_000) == [32_000, 31_999]
+
+
+def test_dense_outline_retains_every_node_once_in_order_including_the_ending():
+    nodes = ["清点物资", "失去联络", "弃船", "点名", "与家人团聚"]
+    for count in (1, 2, 3, 4, 5):
+        plan = make_segment_plan(800 * count, scene_purposes=nodes, segment_words=800)
+        assert [node for part in plan for node in part.purpose.split("；")] == nodes
+        assert plan[-1].purpose.endswith(nodes[-1])
+
+
+def test_last_segment_does_not_require_a_new_scene_or_artificial_hook():
+    for nodes in ([], ["回家"], ["告别", "回家"]):
+        plan = make_segment_plan(4_000, scene_purposes=nodes, segment_words=800)
+        assert "下一个节点" not in plan[-1].purpose
+        assert "钩子" not in plan[-1].purpose
+    assert "收束" in make_segment_plan(800)[0].purpose
+
+
 def test_plan_distributes_beats_and_keeps_scene_purpose():
     plan = make_segment_plan(
         5_000,

@@ -46,7 +46,12 @@ def split_target_words(target_words: int, *, segment_words: int = DEFAULT_SEGMEN
     sizes = [segment_words] * count
     if remainder:
         if remainder < MIN_SEGMENT_WORDS and sizes:
-            sizes[-1] += remainder
+            if sizes[-1] + remainder <= MAX_SEGMENT_WORDS:
+                sizes[-1] += remainder
+            else:
+                # A full-size segment has no room for the short tail.
+                sizes[-1] -= MIN_SEGMENT_WORDS - remainder
+                sizes.append(MIN_SEGMENT_WORDS)
         else:
             sizes.append(remainder)
     return sizes or [target_words]
@@ -76,22 +81,28 @@ def make_segment_plan(
             stage = index - start
             stage_count = end - start
             if stage_count == 1:
-                phase = "完成本节点目标并引出下一个节点"
+                phase = "完成本节点目标"
             elif stage == 0:
                 phase = "建立目标和新的障碍"
             elif stage == stage_count - 1:
-                phase = "兑现本节点结果并引出下一个节点"
+                phase = "兑现本节点结果"
             elif stage >= stage_count * 2 // 3:
                 phase = "让对手反制并改变代价或信息"
             else:
                 phase = "用不可重复的行动推进局面"
             purpose = f"{purposes[purpose_index]}；第{stage + 1}/{stage_count}段：{phase}"
         elif purposes:
-            purpose = purposes[index] if index < len(purposes) else (
-                "收束本段并留下自然钩子" if index == count - 1 else "推进冲突并完成转折"
-            )
+            # A short plan still needs the ending. Partition all outline
+            # nodes in order, including when the whole chapter fits one call.
+            start = index * len(purposes) // count
+            end = (index + 1) * len(purposes) // count
+            purpose = "；".join(purposes[start:end])
+        elif count == 1:
+            purpose = "按本章目标完成情节并自然收束"
+        elif index == count - 1:
+            purpose = "承接已有行动的后果，按本章安排收束"
         else:
-            purpose = "开场与目标" if index == 0 else "推进冲突并完成转折" if index < count - 1 else "收束本段并留下自然钩子"
+            purpose = "开场与目标" if index == 0 else "承接前一段，推进当前场景"
         assigned = tuple(beat_targets.get(index, ()))
         result.append(SegmentPlan(index=index, target_words=size, purpose=purpose, required_beats=assigned))
     return result
