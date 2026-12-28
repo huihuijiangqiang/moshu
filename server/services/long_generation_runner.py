@@ -35,7 +35,7 @@ from services.long_generation_executor import (
     validate_claimed_segment,
 )
 from services.model_catalog import CODING_PLAN_MODELS
-from services.model_configs import active_user_generation_route
+from services.model_configs import ModelBinding, active_user_generation_route, current_model_binding
 from services.project_permissions import ProjectPermission, job_permitted
 from services.prompt_security import untrusted_json_block, untrusted_text_block
 from services.provenance import PROVENANCE_ALGORITHM, generated_paragraph_hashes
@@ -108,29 +108,28 @@ async def execute_long_segment(
     if segment.status != "running" or segment.revision != lease_revision or segment.lease_owner != lease_owner:
         raise SegmentLeaseLostError("segment lease is no longer active")
 
-    async def permission_lost(reservation: UsageReservation | None = None) -> bool:
-        if await job_permitted(
+    async def stop(code: str, reservation: UsageReservation | None = None) -> dict[str, Any]:
+        if reservation is not None:
+            await release_reservation(db, reservation, reason=code)
+        await fail_segment(
+            db, segment_id, lease_revision=lease_revision, lease_owner=lease_owner, error_code=code,
+        )
+        await db.commit()
+        return {"status": "failed", "errorCode": code, "credits": 0}
+
+    async def permitted() -> bool:
+        return await job_permitted(
             db,
             user_id=user_id,
             project_id=segment.project_id,
             permission=ProjectPermission.GENERATE,
             chapter_id=segment.chapter_id,
-        ):
-            return False
-        if reservation is not None:
-            await release_reservation(db, reservation, reason="generation_access_revoked")
-        await fail_segment(
-            db, segment_id, lease_revision=lease_revision, lease_owner=lease_owner,
-            error_code="generation_access_revoked",
         )
-        await db.commit()
-        return True
 
     # Preparation may itself call an embedding service. Authorize both sides
     # of that potentially slow operation, including personal-key requests.
-    denied = {"status": "failed", "errorCode": "generation_access_revoked", "credits": 0}
-    if await permission_lost():
-        return denied
+    if not await permitted():
+        return await stop("generation_access_revoked")
 
     manifest = dict(segment.context_manifest or {})
     previous_rows = list(
@@ -212,37 +211,43 @@ async def execute_long_segment(
             "resumedWithoutGeneration": True,
         }
 
-    user_route = await active_user_generation_route(db, user_id=user_id)
-    route = None
-    if user_route is not None:
-        route = GenerationRoute(
-            source="user",
-            endpoint=user_route.endpoint,
-            api_key=user_route.api_key,
-            model_id=user_route.model,
-            model_tier="custom",
-            config_id=user_route.config_id,
-            context_window_tokens=user_route.context_window_tokens,
-            max_output_tokens=user_route.max_output_tokens,
-            context_safety_margin_tokens=user_route.context_safety_margin_tokens,
+    original = manifest.get("generationRequest") or {}
+    expected = original.get("expectedProvider") if isinstance(original, dict) else None
+    try:
+        binding = await current_model_binding(db, user_id=user_id, provider_model=options.provider_model)
+        if expected is not None and not ModelBinding.model_validate(expected).matches(binding):
+            return await stop("model_config_changed")
+        if options.provider_model and (
+            binding.source == "user" or options.provider_model not in {str(item["id"]) for item in CODING_PLAN_MODELS}
+        ):
+            return await stop("model_config_changed")
+        user_route = await active_user_generation_route(db, user_id=user_id)
+        if not binding.matches(ModelBinding.for_route(user_route, options.provider_model)):
+            return await stop("model_config_changed")
+        package = await GenerationService(db).prepare(
+            chapter=chapter,
+            project=project,
+            target_words=remaining_target_words,
+            model=options.model,
+            use_style_profile=options.use_style_profile,
+            dialogue_density=options.dialogue_density,
+            instruction=segment_instruction,
+            route=GenerationRoute.personal(user_route) if user_route is not None else None,
+            provider_model=options.provider_model,
+            context_mode=options.context_mode,  # type: ignore[arg-type]
+            generation_scope="segment",
         )
-    if options.provider_model and options.provider_model not in {str(item["id"]) for item in CODING_PLAN_MODELS}:
-        raise ValueError("model is not in the verified model catalogue")
-
-    package = await GenerationService(db).prepare(
-        chapter=chapter,
-        project=project,
-        target_words=remaining_target_words,
-        model=options.model,
-        use_style_profile=options.use_style_profile,
-        dialogue_density=options.dialogue_density,
-        instruction=segment_instruction,
-        route=route,
-        provider_model=options.provider_model,
-        context_mode=options.context_mode,  # type: ignore[arg-type]
-        generation_scope="segment",
-    )
+        if not binding.matches(await current_model_binding(db, user_id=user_id, provider_model=options.provider_model)):
+            return await stop("model_config_changed")
+    except SegmentLeaseLostError:
+        raise
+    except Exception:
+        # A credential/assembly error occurs before the streaming recovery
+        # block. Close this lease now without persisting provider exception text.
+        await db.rollback()
+        return await stop("generation_preparation_failed")
     manifest["generationRequest"] = {
+        "expectedProvider": binding.model_dump(by_alias=True),
         "model": options.model,
         "providerModel": options.provider_model,
         "contextMode": options.context_mode,
@@ -282,8 +287,10 @@ async def execute_long_segment(
                 target_words=remaining_target_words,
             )
 
-        if await permission_lost(reservation):
-            return denied
+        if not await permitted():
+            return await stop("generation_access_revoked", reservation)
+        if not binding.matches(await current_model_binding(db, user_id=user_id, provider_model=options.provider_model)):
+            return await stop("model_config_changed", reservation)
         async for event in retryable_stream(GenerationGateway(), package):
             if event.type == "chunk":
                 content = _append_stream(content, event.text)

@@ -9,6 +9,7 @@ from db.models_long_generation import GenerationSegment
 from db.models_usage import GenerationRun
 from services.generation import count_generated_words
 from services.long_generation_runner import LongSegmentOptions, _append_stream, execute_long_segment
+from services.model_configs import ModelBinding
 from services.usage import UsageReservation
 
 
@@ -302,4 +303,63 @@ async def test_worker_rechecks_authorization_and_preserves_existing_prose(
         release.assert_awaited_once_with(db, reservation, reason="generation_access_revoked")
     else:
         prepare.assert_not_awaited()
+        release.assert_not_awaited()
+
+
+@pytest.mark.parametrize("when", ["queued", "preparing", "reserved", "prepare_error"])
+async def test_worker_preserves_checkpoint_and_releases_lease_if_model_changes(
+    async_db_session, seed_project, monkeypatch, when,
+):
+    from unittest.mock import AsyncMock
+
+    db = async_db_session
+    await seed_project(user_id="author", project_id="novel", chapter_ids=("chapter",))
+    expected = ModelBinding(source="user", config_id="old-personal", revision=1) if when == "queued" else ModelBinding(source="platform")
+    segment = GenerationSegment(
+        id="piece", project_id="novel", chapter_id="chapter", segment_index=0,
+        target_words=800, content_text="已有正文。", revision=2, status="running",
+        lease_owner="writer-2", lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        heartbeat_at=datetime.now(UTC), context_manifest={
+            "generationRequest": {"expectedProvider": expected.model_dump(by_alias=True)}
+        },
+    )
+    db.add(segment)
+    await db.commit()
+
+    current = ModelBinding.for_route(None, None)
+    changed = ModelBinding(source="user", config_id="another", revision=3, model_id="another-model")
+    reads = AsyncMock(side_effect=[current, changed if when == "preparing" else current, changed])
+    prepare = AsyncMock(return_value=SimpleNamespace(
+        route=SimpleNamespace(source="platform"), model_id="story", model_tier="main",
+        prompt_tokens=500, messages=[{"role": "user", "content": "test"}], preflight={"blocking": False},
+    ))
+    if when == "prepare_error":
+        prepare.side_effect = RuntimeError("never-store-this-private-upstream-response")
+    reservation = UsageReservation(log_id=2, reserved_credits=10)
+    reserve = AsyncMock(return_value=reservation)
+    release = AsyncMock()
+    monkeypatch.setattr("services.long_generation_runner.current_model_binding", reads)
+    monkeypatch.setattr("services.long_generation_runner.GenerationService.prepare", prepare)
+    monkeypatch.setattr("services.long_generation_runner.reserve_generation", reserve)
+    monkeypatch.setattr("services.long_generation_runner.release_reservation", release)
+    monkeypatch.setattr(
+        "services.long_generation_runner.retryable_stream",
+        lambda *_: pytest.fail("must not contact the model after the route changes"),
+    )
+    result = await execute_long_segment(
+        db, segment_id="piece", user_id="author", lease_owner="writer-2",
+        lease_revision=2, options=LongSegmentOptions(),
+    )
+    error = "generation_preparation_failed" if when == "prepare_error" else "model_config_changed"
+    assert result == {"status": "failed", "errorCode": error, "credits": 0}
+    await db.refresh(segment)
+    assert segment.error_code == error and segment.lease_owner is None
+    assert segment.status == "failed" and segment.content_text == "已有正文。"
+    assert await db.scalar(select(GenerationRun)) is None
+    if when == "queued":
+        prepare.assert_not_awaited()
+    if when == "reserved":
+        release.assert_awaited_once_with(db, reservation, reason=error)
+    else:
+        reserve.assert_not_awaited()
         release.assert_not_awaited()
