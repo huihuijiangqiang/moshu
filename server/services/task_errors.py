@@ -6,6 +6,7 @@ UNAVAILABLE = "上游服务暂时不可用，请稍后重试。"
 UNKNOWN = "任务未能完成，请稍后重试。若反复出现，请联系管理员查看任务记录。"
 _FORMAT = "模型返回格式错误或结构不完整，请重试。若反复出现，请检查模型兼容性。"
 _CATEGORIES = (
+    (r"summary_language_mismatch", "摘要为空或与正文语言不符，未替换原摘要。请检查摘要模型后再重试。"),
     (r"malformed claims|invalid json|invalid payload|missing claims|schema|model response omitted|返回格式错误|维度.*缺少|模型没有返回|风格指纹", _FORMAT),
     (r"\b(401|403)\b|unauthorized|invalid api key", "模型服务拒绝访问，请管理员检查授权和模型权限。"),
     (r"\b429\b|rate limit", "模型服务请求过多，请稍后再试。"),

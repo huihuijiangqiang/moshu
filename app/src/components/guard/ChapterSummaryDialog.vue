@@ -122,6 +122,7 @@ onBeforeUnmount(stop)
     </select>
     <template v-if="view">
       <p class="summary-meta">正文版本 {{ view.body_rev }} · 当前生效的摘要</p>
+      <p v-if="view.language_warning" class="summary-warning">摘要可能为空或与正文语言不符。请对照原文核对人名、地名和称谓。</p>
       <div class="summary-text">{{ view.summary }}</div>
       <p v-if="pending" role="status">
         {{ view.state === 'queued' ? '摘要已排队' : '正在生成新摘要' }}，完成前仍使用原摘要。可以关闭窗口。
@@ -144,6 +145,7 @@ onBeforeUnmount(stop)
 </template>
 
 <style scoped>
+.summary-warning { color: var(--alert); line-height: 1.7; }
 .chapter-summary { width: min(36rem, calc(100vw - 2rem)); max-height: 86dvh; margin: auto; padding: 22px; box-sizing: border-box;
   overflow: auto; color: var(--ink); background: var(--panel); border: 1px solid var(--line-strong); border-radius: 14px; }
 .chapter-summary::backdrop { background: rgb(12 24 34 / 38%); }

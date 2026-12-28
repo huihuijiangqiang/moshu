@@ -1571,10 +1571,33 @@ async def test_new_revision_supersedes_older_active_summary(
     ]
 
 
+@pytest.mark.parametrize("invalid", ["", "The ship leaves the harbour."])
+async def test_initial_summary_refuses_wrong_language_without_replacing_the_previous_version(
+    invalid, use_test_session, async_db_session, pipeline_setup, fake_provider, make_run
+):
+    db = async_db_session
+    fake_provider.summary = ("船驶入港口。", 11)
+    await tasks._generate_summary_async("publish", pipeline_setup.id)
+    await add_version(db, rev=2, html="<p>船离开港口，雾里响起两声汽笛。</p>")
+    later = make_run(project_id="proj_a", chapter_id="ch_a", body_rev=2)
+    db.add(later)
+    await db.commit()
+    run_id = later.id
+    fake_provider.summary = (invalid, 9)
+    with pytest.raises(tasks.summary_refresh.SummaryUnavailableError):
+        await tasks._generate_summary_async("next", run_id)
+    db.expunge_all()
+    run = await tasks.load_run(db, run_id)
+    assert run.summary_state == "failed" and run.error_code == "summary_language_mismatch"
+    assert "语言不符" in run.error_detail and "harbour" not in run.error_detail
+    original, = (await db.scalars(select(DocumentSummary))).all()
+    assert original.status == "active" and original.source_rev == 1 and original.content == "船驶入港口。"
+
+
 async def test_only_one_active_summary_per_chapter(
     use_test_session, async_db_session, pipeline_setup, fake_provider, make_run
 ):
-    fake_provider.summary = ("v1", 1)
+    fake_provider.summary = ("第一版摘要", 1)
     await tasks._generate_summary_async("task-2", pipeline_setup.id)
     await add_version(async_db_session, rev=2, html="<p>v2</p>")
     run2 = make_run(project_id="proj_a", chapter_id="ch_a", body_rev=2)
@@ -2780,8 +2803,8 @@ async def test_dispatch_outbox_routes_manual_scan_to_existing_run(
 async def test_initial_index_dispatch_skips_an_already_published_job(
     use_test_session, monkeypatch, seed_project,
 ):
-    from services.embedding_jobs import queue_job
     import tasks.codex as codex_tasks
+    from services.embedding_jobs import queue_job
 
     await seed_project()
     job = await queue_job(use_test_session, "proj_a", 2)

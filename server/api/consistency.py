@@ -95,6 +95,7 @@ class SummaryRefreshResponse(BaseModel):
     state: Literal["ready", "queued", "running", "failed", "succeeded"]
     summary_revision: str
     summary: str
+    language_warning: bool
     model: str
     queued: bool = False
 
@@ -511,6 +512,7 @@ async def get_chapter_summary(
         await db.refresh(target.summary)
     return SummaryRefreshResponse(
         body_rev=body_rev, state=summary_refresh.state(event), summary_revision=target.revision,
+        language_warning=not summary_refresh.usable_summary(target.content_html, target.summary.content),
         summary=target.summary.content, model=settings.consistency_summary_model,
     )
 
@@ -536,6 +538,7 @@ async def refresh_chapter_summary(
         raise HTTPException(status_code=409, detail="上次任务正在结束，请刷新后重试。") from None
     result = SummaryRefreshResponse(
         body_rev=request.body_rev, state=state, summary_revision=target.revision,
+        language_warning=not summary_refresh.usable_summary(target.content_html, target.summary.content),
         summary=target.summary.content, model=settings.consistency_summary_model, queued=queued,
     )
     await db.commit()

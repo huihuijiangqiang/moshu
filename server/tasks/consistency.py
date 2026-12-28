@@ -810,6 +810,10 @@ async def _generate_summary_async(task_id: str, run_id: int):
                 content_html=snapshot.content_html,
                 summary_type="chapter",
             )
+            # The initial scan and an explicit refresh must apply the same
+            # language gate before any active summary can be replaced.
+            if not summary_refresh.usable_summary(snapshot.content_html, summary_text):
+                raise summary_refresh.SummaryUnavailableError("summary_language_mismatch")
 
             # 先看当前有效摘要是哪一版：迟到的旧版本任务不能覆盖新版本摘要，
             # 也不该留下任何半成品行，所以在写入之前就判掉。
@@ -894,9 +898,8 @@ async def _generate_summary_async(task_id: str, run_id: int):
             )
             raise
         except Exception as exc:
-            await fail_run(
-                db, run_id, phase="summary", error_code="summary_error", error_detail=_failure_message(exc)
-            )
+            code = "summary_language_mismatch" if isinstance(exc, summary_refresh.SummaryUnavailableError) else "summary_error"
+            await fail_run(db, run_id, phase="summary", error_code=code, error_detail=_failure_message(exc))
             await persist_task_usage(
                 project_id=project_id,
                 feature="consistency_summary",

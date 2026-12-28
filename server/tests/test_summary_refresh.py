@@ -115,6 +115,7 @@ async def assert_unchanged(book, *, summary=OLD):
 async def test_current_summary_refresh_requires_confirmation_and_compares_version(book, monkeypatch):
     view = await preview(book)
     assert view["summary"] == OLD and view["state"] == "ready"
+    assert view["language_warning"]
     for flag in (False, "true", 1, None):
         assert (await submit(book, view, confirm_model_usage=flag)).status_code == 422
     assert (await submit(book, view, body_rev=2)).status_code == 409
@@ -162,6 +163,7 @@ async def test_summary_duplicate_submissions_and_duplicate_delivery_only_pay_onc
     assert [r["feature"] for r in book.usage] == ["consistency_summary"]
     after = await preview(book)
     assert after["summary"] == NEW and after["state"] == "succeeded"
+    assert not after["language_warning"]
     assert after["summary_revision"] != before["summary_revision"]
     assert (await submit(book, before)).status_code == 409
     assert (await book.db.get(ChapterBody, "ch_a")).content_html == SOURCE

@@ -4,6 +4,7 @@ export interface ChapterSummary {
   body_rev: number
   summary_revision: string
   summary: string
+  language_warning?: boolean
   model: string
   state: 'ready' | 'queued' | 'running' | 'failed' | 'succeeded'
   queued: boolean

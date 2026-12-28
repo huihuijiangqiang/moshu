@@ -70,7 +70,7 @@ describe('单章摘要维护', () => {
   })
 
   it('只对已完成的章节开放，打开和取消不生成', async () => {
-    const read = vi.spyOn(chapterSummaryApi, 'read').mockResolvedValue(preview)
+    const read = vi.spyOn(chapterSummaryApi, 'read').mockResolvedValue({ ...preview, language_warning: true })
     const refresh = vi.spyOn(chapterSummaryApi, 'refresh')
     const confirm = vi.fn().mockReturnValue(false)
     vi.stubGlobal('confirm', confirm)
@@ -80,6 +80,7 @@ describe('单章摘要维护', () => {
     await flushPromises()
     expect(read).toHaveBeenCalledWith('project', 'c3', 4, expect.any(AbortSignal))
     expect(wrapper.get('.summary-text').text()).toBe(preview.summary)
+    expect(wrapper.get('.summary-warning').text()).toContain('核对人名')
     expect(wrapper.findAll('option')).toHaveLength(1)
     await wrapper.get('footer button').trigger('click')
     const message = confirm.mock.calls[0][0]
