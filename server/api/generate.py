@@ -7,14 +7,17 @@ import hashlib
 import json
 import re
 import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import AsyncIterator, Literal
+from typing import Literal
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.types import Receive, Scope, Send
 
 from api.auth import (
     ProjectPermission,
@@ -463,6 +466,31 @@ def _preview_payload(package: PromptPackage) -> dict:
     }
 
 
+class _GenerationResponse(StreamingResponse):
+    """Close a suspended iterator even if the disconnect happens inside ASGI send."""
+
+    def __init__(self, stream: AsyncGenerator[str, None], cleanup: Callable[[], Awaitable[None]]):
+        super().__init__(
+            stream,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self._stream = stream
+        self._cleanup = cleanup
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette can be cancelled before the first __anext__, or while
+            # sending a yielded frame. Neither path runs generator cleanup by itself.
+            with CancelScope(shield=True):
+                try:
+                    await self._stream.aclose()
+                finally:
+                    await self._cleanup()
+
+
 def _generation_response(
     package: PromptPackage,
     user: User,
@@ -475,22 +503,89 @@ def _generation_response(
 ) -> StreamingResponse:
     draft_id = uuid.uuid4().hex
 
-    async def event_stream() -> AsyncIterator[str]:
-        usage: dict = {}
-        chunks: list[str] = []
-        finalized = False
+    # Rollback expires ORM instances; cleanup must not lazily access them.
+    user_id, project_id, chapter_id = user.id, package.project.id, package.chapter.id
+    usage: dict = {}
+    chunks: list[str] = []
+    finalized = False
+
+    async def persist_failed_draft(session: AsyncSession, error_code: str) -> None:
+        """Persist a recoverable draft using the supplied session.
+
+        The request session is fine while the client is connected. A
+        cancelled ASGI stream can invalidate that connection, though, so
+        disconnect cleanup passes a fresh session here.
+        """
+        await session.rollback()
+        failed_draft = await session.scalar(
+            select(GenerationDraft).where(GenerationDraft.id == draft_id).with_for_update()
+        )
+        if failed_draft is None or failed_draft.status != "streaming":
+            return
+        generated_prose = "".join(chunks)
+        prose = _merge_continuation_content(initial_content, generated_prose)
+        if generated_prose and failed_draft.run_id is None:
+            cached = usage.get("prompt_tokens_details") or {}
+            run = GenerationRun(
+                id=uuid.uuid4().hex,
+                user_id=user_id,
+                project_id=project_id,
+                chapter_id=chapter_id,
+                task_type="chapter" if package.task == "chapter" else "inline",
+                model_tier=package.model_tier,
+                prompt_tokens=int(usage.get("prompt_tokens") or package.prompt_tokens),
+                cached_tokens=int(cached.get("cached_tokens") or 0),
+                completion_tokens=int(usage.get("completion_tokens") or tokenizer.count(generated_prose)),
+                generated_words=count_generated_words(generated_prose),
+                accepted_words=0,
+                layer_report={
+                    **package.layer_report,
+                    "provenance": {
+                        "algorithm": PROVENANCE_ALGORITHM,
+                        "paragraph_hashes": generated_paragraph_hashes(prose),
+                    },
+                    "incomplete": True,
+                },
+            )
+            session.add(run)
+            await session.flush()
+            failed_draft.run_id = run.id
+        failed_draft.status = "failed"
+        failed_draft.content_text = prose
+        failed_draft.generated_words = count_generated_words(prose)
+        failed_draft.error_code = error_code
+
+    async def cleanup_interrupted_stream() -> None:
+        nonlocal finalized
+        if finalized:
+            return
+        # An AnyIO task group repeats cancellation at *each* await. Protect
+        # only the short transaction, never the actual provider stream.
+        with CancelScope(shield=True):
+            # Release any in-flight checkpoint/settlement locks before the
+            # independent recovery session takes the same locks.
+            await db.rollback()
+            async with AsyncSessionLocal() as cleanup_db:
+                await persist_failed_draft(cleanup_db, "stream_interrupted")
+                if reservation is not None:
+                    await release_reservation(cleanup_db, reservation, reason="stream_interrupted")
+                await cleanup_db.commit()
+            finalized = True
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        nonlocal finalized, usage
         generated_length = 0
         checkpoint_length = 0
-        source_body = await db.scalar(select(ChapterBody).where(ChapterBody.chapter_id == package.chapter.id))
+        source_body = await db.scalar(select(ChapterBody).where(ChapterBody.chapter_id == chapter_id))
         draft_summary = dict(request_summary)
         # ``0`` is the immutable empty-body revision. It lets continuation
         # detect a body created after the candidate started.
         draft_summary.setdefault("sourceBodyRev", source_body.rev if source_body is not None else 0)
         draft = GenerationDraft(
             id=draft_id,
-            user_id=user.id,
-            project_id=package.project.id,
-            chapter_id=package.chapter.id,
+            user_id=user_id,
+            project_id=project_id,
+            chapter_id=chapter_id,
             kind="chapter" if package.task == "chapter" else "inline",
             status="streaming",
             content_text=initial_content,
@@ -515,65 +610,22 @@ def _generation_response(
             )
             return
 
-        async def persist_failed_draft(session: AsyncSession, error_code: str) -> None:
-            """Persist a recoverable draft using the supplied session.
-
-            The request session is fine while the client is connected. A
-            cancelled ASGI stream can invalidate that connection, though, so
-            disconnect cleanup passes a fresh session here.
-            """
-            await session.rollback()
-            failed_draft = await session.get(GenerationDraft, draft_id)
-            if failed_draft is None:
-                return
-            generated_prose = "".join(chunks)
-            prose = _merge_continuation_content(initial_content, generated_prose)
-            if generated_prose and failed_draft.run_id is None:
-                cached = usage.get("prompt_tokens_details") or {}
-                run = GenerationRun(
-                    id=uuid.uuid4().hex,
-                    user_id=user.id,
-                    project_id=package.project.id,
-                    chapter_id=package.chapter.id,
-                    task_type="chapter" if package.task == "chapter" else "inline",
-                    model_tier=package.model_tier,
-                    prompt_tokens=int(usage.get("prompt_tokens") or package.prompt_tokens),
-                    cached_tokens=int(cached.get("cached_tokens") or 0),
-                    completion_tokens=int(usage.get("completion_tokens") or tokenizer.count(generated_prose)),
-                    generated_words=count_generated_words(generated_prose),
-                    accepted_words=0,
-                    layer_report={
-                        **package.layer_report,
-                        "provenance": {
-                            "algorithm": PROVENANCE_ALGORITHM,
-                            "paragraph_hashes": generated_paragraph_hashes(prose),
-                        },
-                        "incomplete": True,
-                    },
-                )
-                session.add(run)
-                await session.flush()
-                failed_draft.run_id = run.id
-            failed_draft.status = "failed"
-            failed_draft.content_text = prose
-            failed_draft.generated_words = count_generated_words(prose)
-            failed_draft.error_code = error_code
-        yield _sse(
-            {
-                "type": "meta",
-                "draftId": draft_id,
-                "skills": package.skills.ids,
-                "scene": package.skills.scene,
-                "layers": package.layer_report,
-                "promptTokens": package.prompt_tokens,
-                "model": package.model_id,
-                "provider": package.route.source,
-                "coverage": package.coverage,
-                "preflight": package.preflight,
-                "contextStats": package.layer_report.get("context", {}),
-            }
-        )
         try:
+            yield _sse(
+                {
+                    "type": "meta",
+                    "draftId": draft_id,
+                    "skills": package.skills.ids,
+                    "scene": package.skills.scene,
+                    "layers": package.layer_report,
+                    "promptTokens": package.prompt_tokens,
+                    "model": package.model_id,
+                    "provider": package.route.source,
+                    "coverage": package.coverage,
+                    "preflight": package.preflight,
+                    "contextStats": package.layer_report.get("context", {}),
+                }
+            )
             async for event in retryable_stream(gateway, package):
                 if event.type == "chunk":
                     chunks.append(event.text)
@@ -596,9 +648,9 @@ def _generation_response(
             cached = usage.get("prompt_tokens_details") or {}
             run = GenerationRun(
                 id=uuid.uuid4().hex,
-                user_id=user.id,
-                project_id=package.project.id,
-                chapter_id=package.chapter.id,
+                user_id=user_id,
+                project_id=project_id,
+                chapter_id=chapter_id,
                 task_type="chapter" if package.task == "chapter" else "inline",
                 model_tier=package.model_tier,
                 prompt_tokens=prompt_tokens,
@@ -633,8 +685,8 @@ def _generation_response(
             else:
                 await record_user_key_generation(
                     db,
-                    user_id=user.id,
-                    project_id=package.project.id,
+                    user_id=user_id,
+                    project_id=project_id,
                     feature="generate_chapter" if package.task == "chapter" else "generate_inline",
                     model=package.model_id,
                     run_id=run.id,
@@ -704,40 +756,9 @@ def _generation_response(
                 }
             )
         finally:
-            if not finalized:
-                async def persist_cancelled_generation() -> None:
-                    """Finish cancellation cleanup outside the request session."""
-                    async with AsyncSessionLocal() as cleanup_db:
-                        try:
-                            await persist_failed_draft(cleanup_db, "stream_interrupted")
-                            if reservation is not None:
-                                await release_reservation(
-                                    cleanup_db, reservation, reason="stream_interrupted"
-                                )
-                            await cleanup_db.commit()
-                        except BaseException:
-                            await cleanup_db.rollback()
-                            raise
+            await cleanup_interrupted_stream()
 
-                cleanup_task = asyncio.create_task(persist_cancelled_generation())
-                try:
-                    await asyncio.shield(cleanup_task)
-                except asyncio.CancelledError:
-                    # The first cancellation interrupts the response task;
-                    # shield the already-running DB task and wait once more so
-                    # the candidate and reservation cannot be left half-open.
-                    try:
-                        await asyncio.shield(cleanup_task)
-                    except asyncio.CancelledError:
-                        cleanup_task.cancel()
-                        await asyncio.gather(cleanup_task, return_exceptions=True)
-                        raise
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return _GenerationResponse(event_stream(), cleanup_interrupted_stream)
 
 
 @router.get("/models")
