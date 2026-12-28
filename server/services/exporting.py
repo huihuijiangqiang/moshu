@@ -499,11 +499,36 @@ async def restore_project_backup(
     await db.flush()
 
     volume_ids: dict[str, str] = {}
+    volumes: list[Volume] = []
     for index, source in enumerate(payload["volumes"], start=1):
+        if not isinstance(source, dict):
+            raise ValueError("invalid_volume")
         old_id = str(source.get("id", index))
         new_id = f"v_{secrets.token_hex(12)}"
         volume_ids[old_id] = new_id
-        db.add(Volume(id=new_id, project_id=project.id, title=str(source.get("title") or f"第{index}卷")[:200], idx=int(source.get("idx") or index * 1024), summary=source.get("summary")))
+        volumes.append(Volume(
+            id=new_id, project_id=project.id, title=str(source.get("title") or f"第{index}卷")[:200],
+            idx=int(source.get("idx") or index * 1024), summary=source.get("summary"),
+        ))
+
+    # Early backups could omit volumes or contain stale volume identifiers.
+    # Every restored chapter must be reachable from the volume-based editor.
+    fallback_id = None
+    if not volumes or any(
+        isinstance(row, dict) and (row.get("volume_id") is None or str(row["volume_id"]) not in volume_ids)
+        for row in payload["chapters"]
+    ):
+        last = max(volumes, key=lambda row: row.idx, default=None)
+        if len(volumes) == 100 and last is not None:
+            # Keep the result within the importer's volume count limit.
+            fallback_id = last.id
+        else:
+            fallback_id = f"v_{secrets.token_hex(12)}"
+            volumes.append(Volume(
+                id=fallback_id, project_id=project.id, title="未分卷" if volumes else "正文",
+                idx=min(last.idx + 1024, 2_147_483_647) if last else 1024,
+            ))
+    db.add_all(volumes)
     await db.flush()
 
     chapter_ids: dict[str, str] = {}
@@ -513,7 +538,7 @@ async def restore_project_backup(
         old_id = str(source.get("id", index))
         new_id = f"ch_{secrets.token_hex(12)}"
         chapter_ids[old_id] = new_id
-        volume_id = volume_ids.get(str(source.get("volume_id")))
+        volume_id = volume_ids.get(str(source["volume_id"]), fallback_id) if source.get("volume_id") is not None else fallback_id
         chapter = Chapter(id=new_id, project_id=project.id, volume_id=volume_id, title=str(source.get("title") or f"第{index}章")[:200], idx=int(source.get("idx") or index), words=max(0, int(source.get("words") or 0)), outline=source.get("outline") or [], summary=source.get("summary"))
         db.add(chapter)
         await db.flush()

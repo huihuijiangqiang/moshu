@@ -400,3 +400,33 @@ async def test_export_rejects_cross_tenant_access_and_invalid_backup(
     assert forbidden.status_code == 403
     assert invalid.status_code == 422
     assert invalid.json()["detail"]["code"] == "INVALID_BACKUP"
+
+
+@pytest.mark.parametrize("volume_count", [0, 1, 100])
+async def test_legacy_restore_keeps_every_chapter_in_a_navigable_volume(
+    volume_count, app_client, async_db_session, make_user, auth_headers,
+):
+    db = async_db_session
+    db.add(make_user("restorer"))
+    await db.commit()
+    data = {
+        "schema_version": 1, "project": {"title": "渡口"}, "codex_entries": [],
+        "volumes": [{"id": f"old-{i}", "title": f"卷{i}"} for i in range(volume_count)],
+        "chapters": [
+            {"id": "a", "title": "归航", "volume_id": "old-0"},
+            {"id": "b", "title": "启程", "volume_id": "missing"},
+            {"id": "c", "title": "重逢"},
+        ],
+    }
+    headers = auth_headers("restorer")
+    restored = await app_client.post("/projects/restore-backup", json=data, headers=headers)
+    assert restored.status_code == 201
+    project = restored.json()
+    volumes = project["volumes"]
+    assert len(volumes) == min(100, volume_count + 1)
+    chapters = (await db.scalars(
+        select(Chapter).where(Chapter.project_id == project["id"]).order_by(Chapter.idx)
+    )).all()
+    assert [row.title for row in chapters] == ["归航", "启程", "重逢"]
+    assert [row.volume_id for row in chapters] == [volumes[i]["id"] for i in (0, -1, -1)]
+    assert all(row.volume_id and not row.volume_id.startswith("old-") for row in chapters)
