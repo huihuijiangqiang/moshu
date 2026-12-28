@@ -1,9 +1,13 @@
 """Generation must distinguish authored plans from evidence grounded in earlier prose."""
 
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
+from db.models_codex import CodexAlias, CodexEntry
 from db.models_consistency_extended import DocumentSummary
 from db.models_core import ChapterBody, Volume
+from db.models_positioning import ProjectPositioning
+from db.models_scene_cards import ChapterScene
 from memory.assembler import ContextAssembler
 from memory.tokenizer import tokenizer
 
@@ -81,3 +85,40 @@ async def test_author_time_decisions_respect_chapter_and_body_revision(
     result = await ContextAssembler(db, tokenizer).build("proj_a", "here", [])
     assert "启程" in result.layer1_resident.content
     assert [item["name"] for item in result.layer1_resident.items] == ["启程"]
+
+
+async def test_local_chapter_sources_outrank_book_wide_synopsis_and_keep_author_hint_private(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    await seed_project(chapter_ids=("current",))
+    db.add_all([
+        ProjectPositioning(
+            id="pitch", project_id="proj_a", platform="general", selling_point="沉船之谜",
+            synopsis="序章商人现身", tags=[], revision=1, status="active",
+        ),
+        ChapterScene(
+            id="scene", chapter_id="current", order=1, goal="寻找城楼哨兵",
+            status="ready", rev=1, outline_rev=0,
+        ),
+    ])
+    for key, name in (("opening", "序章商人"), ("watch", "城楼哨兵"), ("captain", "郑先"), ("late", "戴掌柜")):
+        db.add(CodexEntry(
+            id=key, project_id="proj_a", kind="character", name=name, description="有名字的角色",
+            attrs={}, resident=False, status="confirmed", ref_chapters=[], conflicts=[],
+        ))
+    await db.flush()
+    db.add(CodexAlias(entry_id="captain", alias="小郑"))
+    await db.flush()
+
+    assembler = ContextAssembler(db, tokenizer)
+    recorded = AsyncMock(return_value=[])
+    assembler._retrieve_structured_evidence = recorded  # type: ignore[method-assign]
+    result = await assembler.build(
+        "proj_a", "current", ["翻看船册"], retrieval_hint="私下查小郑" + " " * 1200 + "戴掌柜"
+    )
+    assert "序章商人" in result.layer1_resident.content
+    assert [i["id"] for i in result.layer2_retrieved.items] == ["watch", "captain"]
+    assert recorded.await_args.args[2] == ["翻看船册", "寻找城楼哨兵"]
+    assert recorded.await_args.kwargs["local_hint"] == "私下查小郑"
+    assert "私下查" not in repr(result)

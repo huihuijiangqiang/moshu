@@ -691,6 +691,7 @@ class ConsistencyRetrieval:
         statuses: list[str] | None = None,
         needed_entity_kinds: set[str] | None = None,
         query_vectors: dict[str, list[float]] | None = None,
+        local_hint: str = "",
     ) -> list[dict[str, Any]]:
         """Retrieve explainable Codex and distant-body evidence by semantic group.
 
@@ -714,7 +715,10 @@ class ConsistencyRetrieval:
         # the same author-confirmed authority boundary.
         resolve_codex_statuses(statuses)
         normalized_queries = normalize_structured_queries(queries)
-        if not normalized_queries:
+        # The hint may contain private instructions. It must never be sent to
+        # an embedding provider or serialized as part of retrieval metadata.
+        local_hint = local_hint[:1200].strip()
+        if not normalized_queries and not local_hint:
             return []
 
         eligible_chapters = await self._eligible_distant_chapter_ids(
@@ -725,6 +729,10 @@ class ConsistencyRetrieval:
             chapter_ids=chapter_ids,
         )
         active_groups = [group for group in STRUCTURED_QUERY_GROUPS if group in normalized_queries]
+        if not active_groups:
+            return await local_distant_evidence(
+                db, project_id, eligible_chapters, {"scenes": [local_hint]}, top_k,
+            )
         base_budget, remainder = divmod(top_k, len(active_groups))
         if query_vectors is None:
             query_vectors = {}
@@ -843,14 +851,13 @@ class ConsistencyRetrieval:
             ),
             reverse=True,
         )
-        if (
-            isinstance(query_vectors, PromptQueryVectors)
-            and query_vectors.incomplete
-            and eligible_chapters
-            and len(results) < top_k
-        ):
+        incomplete = isinstance(query_vectors, PromptQueryVectors) and query_vectors.incomplete
+        if eligible_chapters and (incomplete or local_hint) and len(results) < top_k:
+            local_queries = dict(normalized_queries)
+            if local_hint:
+                local_queries["scenes"] = [local_hint, *normalized_queries.get("scenes", [])]
             local = await local_distant_evidence(
-                db, project_id, eligible_chapters, normalized_queries, top_k - len(results),
+                db, project_id, eligible_chapters, local_queries, top_k - len(results),
             )
             results = deduplicate_retrieval_results([*results, *local])
         return results[:top_k]

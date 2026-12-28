@@ -63,3 +63,23 @@ async def test_local_matches_are_bounded_and_deduplicated(async_db_session, seed
     )
     assert len(rows) == min(2, top_k)
     assert len({row["chunk_id"] for row in rows}) == len(rows)
+
+
+async def test_private_hint_has_local_matches_without_any_embedding_or_hint_in_evidence(
+    async_db_session, seed_project,
+):
+    db = async_db_session
+    await seed_project(user_id="one", project_id="story", chapter_ids=("past", "here", "future"))
+    for chapter in ("past", "future"):
+        db.add(ChapterBody(chapter_id=chapter, rev=1, content_html="<p>船票</p>", content_json={}))
+        db.add(chunk(chapter, 0, "北城的船票压在铜盘下。"))
+    await db.flush()
+    provider = AsyncMock()
+    results = await ConsistencyRetrieval(provider).retrieve_structured_context(
+        db, "story", {}, current_chapter_id="here", near_window=0,
+        query_vectors=PromptQueryVectors(1), local_hint="私下查证北城的船票，后续由作者决定",
+    )
+    assert [r["chapter_id"] for r in results] == ["past"]
+    assert "私下查证" not in repr(results) and "query_text" not in results[0]
+    provider.embed_batch.assert_not_awaited()
+    provider.embed_text.assert_not_awaited()

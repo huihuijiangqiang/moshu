@@ -185,6 +185,7 @@ class ContextAssembler:
         outline_nodes: list[str],
         *,
         policy: ContextBudgetPolicy | None = None,
+        retrieval_hint: str = "",
     ) -> AssembledContext:
         """
         装配四层上下文
@@ -193,6 +194,7 @@ class ContextAssembler:
             project_id: 项目ID
             chapter_id: 当前章节ID（用于获取前文）
             outline_nodes: 章纲节点，用于实体抽取和检索
+            retrieval_hint: 本次作者备注，仅用于本地查找，不作事实或向量查询
 
         Returns:
             装配完成的四层上下文
@@ -212,9 +214,15 @@ class ContextAssembler:
             story_guidance=trimmed_story_guidance,
         )
 
-        # Scene/positioning text participates in the existing exact/vector
-        # retrieval route instead of creating a second RAG implementation.
-        retrieval_nodes = [*outline_nodes, *guidance.pop("retrievalNodes", [])]
+        # Keep the book-wide premise in layer 1. Repeating it in every semantic
+        # query disproportionately retrieves the opening chapter and its cast.
+        hint = retrieval_hint[:1200].strip()
+        retrieval_nodes = [
+            node for node in (*outline_nodes, *guidance.pop("retrievalNodes", [])) if node.strip()
+        ]
+        positioning_nodes = guidance.pop("positioningNodes", [])
+        if not retrieval_nodes and not hint:
+            retrieval_nodes = positioning_nodes
         # Local to this call even when a service instance prepares several chapters.
         query_vectors = PromptQueryVectors(settings.generation_retrieval_timeout)
         structured_results = await self._retrieve_structured_evidence(
@@ -224,6 +232,7 @@ class ContextAssembler:
             near_window=policy.adjacent_chapters,
             top_k={"fast": 8, "standard": 16, "deep": 24, "smart": 24}[policy.mode],
             query_vectors=query_vectors,
+            local_hint=hint,
         )
         layer2 = await self._build_layer2_retrieved(
             project_id,
@@ -231,6 +240,7 @@ class ContextAssembler:
             retrieval_nodes,
             structured_results=structured_results,
             query_vectors=query_vectors,
+            local_hint=hint,
         )
         if query_vectors.incomplete:
             local_count = sum(row.get("source") == "local_phrase" for row in structured_results or [])
@@ -375,7 +385,7 @@ class ContextAssembler:
         requirements: list[dict] = []
         input_checks: list[dict] = []
         retrieval_nodes: list[str] = []
-        # Series-wide positioning informs retrieval, not the scene type of every chapter.
+        positioning_nodes: list[str] = []
         scene_nodes: list[str] = []
 
         if positioning is None:
@@ -419,7 +429,7 @@ class ContextAssembler:
                 if not value:
                     continue
                 lines.append(f"- {label}：{value}")
-                retrieval_nodes.append(value[:800])
+                positioning_nodes.append(value[:800])
                 requirements.append(
                     {
                         "id": f"positioning.{field_name}",
@@ -664,6 +674,7 @@ class ContextAssembler:
                 "inputChecks": input_checks,
                 "requirements": requirements,
                 "retrievalNodes": bounded_nodes,
+                "positioningNodes": positioning_nodes,
                 "skillNodes": ["\n".join(scene_nodes)[:6000]] if scene_nodes else [],
             },
         )
@@ -846,12 +857,13 @@ class ContextAssembler:
         *,
         structured_results: list[dict] | None = None,
         query_vectors: dict[str, list[float]] | None = None,
+        local_hint: str = "",
     ) -> ContextLayer:
         """
         Layer 2: 章纲精确命中设定名/别名，向量检索补足语义相关条目。
         """
         query_text = "\n".join(node.strip() for node in outline_nodes if node.strip())
-        if not query_text:
+        if not query_text and not local_hint:
             return ContextLayer(key="retrieved", content="", tokens=0, items=[])
 
         result = await self.db.execute(
@@ -866,11 +878,13 @@ class ContextAssembler:
         )
         entries = list(result.scalars().unique().all())
         entries_by_id = {entry.id: entry for entry in entries}
-        matched = {
-            entry.id: entry
-            for entry in entries
-            if entry.name in query_text or any(alias.alias and alias.alias in query_text for alias in entry.aliases)
-        }
+        matched = {}
+        for text in (query_text, local_hint):
+            if not text:
+                continue
+            for entry in entries:
+                if entry.name in text or any(alias.alias and alias.alias in text for alias in entry.aliases):
+                    matched[entry.id] = entry
 
         bind = self.db.get_bind()
         supports_vector = bind is not None and bind.dialect.name == "postgresql"
@@ -891,7 +905,7 @@ class ContextAssembler:
             }
         # Every confirmed non-resident entry is already known here. A vector
         # query cannot add anything once all of them have been matched.
-        if self.retrieval is not None and supports_vector and len(matched) < len(entries):
+        if query_text and self.retrieval is not None and supports_vector and len(matched) < len(entries):
             try:
                 resident_result = await self.db.execute(
                     select(CodexEntry.id).where(
@@ -1134,6 +1148,7 @@ class ContextAssembler:
         near_window: int,
         top_k: int,
         query_vectors: dict[str, list[float]] | None = None,
+        local_hint: str = "",
     ) -> list[dict] | None:
         """Build bounded semantic groups and retrieve distant evidence once."""
         if self.retrieval is None:
@@ -1142,7 +1157,7 @@ class ContextAssembler:
         if bind is None or bind.dialect.name != "postgresql":
             return None
         query_text = "\n".join(node.strip() for node in retrieval_nodes if node.strip())
-        if not query_text:
+        if not query_text and not local_hint:
             return []
 
         entries = list(
@@ -1196,11 +1211,15 @@ class ContextAssembler:
                 near_window=near_window,
                 needed_entity_kinds={entry.kind for entry in entries if not entry.resident},
                 query_vectors=query_vectors,
+                local_hint=local_hint,
             )
         except Exception:
             # Summaries, exact in-process matching and adjacent prose remain
             # available when embeddings or pgvector are temporarily unavailable.
-            return None
+            if isinstance(query_vectors, PromptQueryVectors):
+                query_vectors.incomplete = True
+            # Don't run a second query outside the bounded near-window policy.
+            return []
 
     async def _build_layer4_adjacent(self, chapter_id: str, *, limit: int = 2) -> ContextLayer:
         """
