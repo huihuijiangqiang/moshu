@@ -361,8 +361,30 @@ def test_decreasing_clock_with_an_unresolved_consequence_is_a_live_hook():
         assert extract_dramatic_fingerprint(text)["hookType"] == "倒计时"
 
 
+def test_active_danger_and_spoken_countdowns_are_visible_without_question_marks():
+    for ending in [
+        "距封港还剩一分钟。六十秒。五十九秒。",
+        "舱内断氧倒计时。两分零一秒。两分零秒。",
+        "紧急拘捕令已经生效。两行数字同时往下一跳。三分五十九秒。八十九秒。",
+    ]:
+        text = "门口的装卸架朝她砸了下来。" + "耳机里一片杂音。" * 67 + ending
+        report = assess_draft_coverage({"task": "chapter", "checks": []}, text)
+        checks = {item["id"]: item for item in report["checks"]}
+        assert checks["quality.opening_pressure"]["status"] == "evidence_found"
+        assert "危险动作：砸了下来" in checks["quality.opening_pressure"]["evidence"]
+        assert checks["quality.chapter_hook_presence"]["status"] == "evidence_found", ending
+        assert extract_dramatic_fingerprint(text)["hookType"] == "倒计时"
+
+
 def test_neutral_or_inactive_clocks_do_not_dismiss_a_hook_warning():
     for ending in [
+        "演练里播放自毁倒计时。五秒。四秒。",
+        "临时封港。两行数字同时出现。三十秒。二十九秒。",
+        "距停航还剩二十秒。二十一秒。",
+        "距停航还剩二十秒。十九秒。舱门正常打开了。",
+        "自毁倒数。一秒。零秒。",
+        "距封港三分钟。三分六十秒。三分五十九秒。",
+        "日出倒计时。五十九秒。五十八秒。",
         "墙上挂着两只钟。14:00:00，13:59:59。",
         "下一次日出倒计时。03:50，03:49。",
         "计划模拟自毁倒计时。00:08，00:07。",

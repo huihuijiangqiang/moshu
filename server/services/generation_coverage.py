@@ -388,8 +388,60 @@ def _narrative_vitality_checks(content: str) -> list[dict[str, Any]]:
 _COUNTDOWN_CLOCK = re.compile(r"(?<!\d)(?<!\d[:：])(?:\d{1,2}[:：])?[0-5]\d[:：][0-5]\d(?!\d|[:：]\d)")
 _COUNTDOWN_STAKES = re.compile(
     r"停航|封港|封锁|冻结|吊销|作废|驱逐|断电|断氧|耗尽|归零|坠毁|爆炸|引爆|自毁|"
-    r"处决|行刑|失效|清除|销毁|崩塌|关闭|淹没|撤离|轰炸|开火|发射|撞击|窒息|死亡"
+    r"处决|行刑|失效|清除|销毁|崩塌|关闭|淹没|撤离|轰炸|开火|发射|撞击|窒息|死亡|拘捕|处刑"
 )
+_INACTIVE_CLOCK = re.compile(
+    r"准备|计划|打算|假如|如果|模拟|演示|演练|回放|录像|录屏|未启动|暂停|取消|停止|解除|"
+    r"时间戳|时钟|假设|预览"
+)
+_DURATION_NUMBER = r"(?:\d{1,3}|[一二三四五六七八九两]?十[一二三四五六七八九]?|[零〇]?[一二三四五六七八九两]|[零〇])"
+_DURATION = re.compile(
+    rf"(?<![\d百千万零〇一二三四五六七八九十两])(?:(?P<minutes>{_DURATION_NUMBER})分钟?)?"
+    rf"(?P<seconds>{_DURATION_NUMBER})秒"
+)
+
+
+def _read_number(value: str) -> int:
+    if value.isdecimal():
+        return int(value)
+    digits = "零一二三四五六七八九"
+    value = value.replace("两", "二").replace("〇", "零")
+    if "十" in value:
+        tens, ones = value.split("十")
+        return (digits.index(tens) if tens else 1) * 10 + (digits.index(ones) if ones else 0)
+    return digits.index(value[-1])
+
+
+def _spoken_countdown(beat: str) -> str | None:
+    """识别中文读秒。并排计时器须有明确的同步递减动作，两个读数本身不能互比。"""
+    readings = list(_DURATION.finditer(beat))
+    if len(readings) < 2:
+        return None
+    left, right = readings[-2:]
+    if right.start() - left.end() > 20 or re.search(r"\w", beat[right.end():]):
+        return None
+    context = beat[max(0, left.start() - 130):left.start()]
+    stakes = _COUNTDOWN_STAKES.findall(context)
+    if not stakes or _INACTIVE_CLOCK.search(beat[-150:]):
+        return None
+    values = []
+    for match in (left, right):
+        seconds = _read_number(match["seconds"])
+        if match["minutes"] and seconds > 59:
+            return None
+        values.append(seconds + 60 * _read_number(match["minutes"] or "0"))
+    if min(values) <= 0:
+        return None
+    parallel = re.search(r"(?:两|双)[^。！？]{0,8}(?:数字|读数|计时)[^。！？]{0,8}(?:同时|一起|同步)", context)
+    if parallel:
+        if not re.search(r"(?:往下跳|往下一跳|递减|减少|倒数|减了)", context[parallel.end():]):
+            return None
+        return f"{stakes[-1]}双倒计时 {left.group()} / {right.group()}"
+    if not re.search(r"倒计时|倒数|距(?:离)?|还剩|只剩|剩余|限时|剩下", context):
+        return None
+    if not 0 < values[0] - values[1] <= 5:
+        return None
+    return f"{stakes[-1]}倒计时 {left.group()} → {right.group()}"
 
 
 def _running_countdown(ending: str) -> str | None:
@@ -397,7 +449,7 @@ def _running_countdown(ending: str) -> str | None:
     beat = re.sub(r"\s+", "", ending)[-200:]
     clocks = list(_COUNTDOWN_CLOCK.finditer(beat))
     if len(clocks) < 2:
-        return None
+        return _spoken_countdown(beat)
     before, after = clocks[-2:]
     if after.start() - before.end() > 28:
         return None
@@ -407,10 +459,7 @@ def _running_countdown(ending: str) -> str | None:
     if not re.search(r"倒计时|倒数|距(?:离)?|还剩|只剩|剩余|限时|剩下", context):
         return None
     consequences = _COUNTDOWN_STAKES.findall(context)
-    if not consequences or re.search(
-        r"准备|计划|打算|假如|如果|模拟|演示|演练|回放|录像|录屏|未启动|暂停|取消|停止|解除|"
-        r"时间戳|时钟|假设|预览", beat[max(0, before.start() - 48):after.start()]
-    ):
+    if not consequences or _INACTIVE_CLOCK.search(beat[max(0, before.start() - 48):after.start()]):
         return None
 
     def seconds(value: str) -> int:
@@ -662,7 +711,11 @@ def _structural_quality_checks(text: str, *, is_chapter: bool) -> list[dict[str,
         return []
     visible = re.sub(r"\s+", "", text)
     opening = visible[:300]
-    opening_pressure = any(marker in opening for marker in (*_HOOK_PRESSURE_MARKERS, *_TURN_MARKERS))
+    danger = re.search(
+        r"(?<![没未不])(?:开了炮|遭到炮击|炸开了|砸下来|砸了下来|塌了下来|撞了上来|扑了上来|"
+        r"中了一枪|倒在血泊|被[^。！？]{0,12}(?:压住|扼住|击中|拖走|卷走))", opening
+    )
+    opening_pressure = bool(danger) or any(marker in opening for marker in (*_HOOK_PRESSURE_MARKERS, *_TURN_MARKERS))
     midpoint = visible[len(visible) // 2 :]
     sentences = [item for item in re.split(r"[。！？!?；]", midpoint) if item.strip()]
     decision_sentences = [
@@ -699,7 +752,8 @@ def _structural_quality_checks(text: str, *, is_chapter: bool) -> list[dict[str,
                 else "前300字缺少可见压力或行动，开场可能在复述背景。"
             ),
             "expected": [],
-            "evidence": ["开场压力：" + ("是" if opening_pressure else "否")],
+            "evidence": ["开场压力：" + ("是" if opening_pressure else "否")]
+            + (["危险动作：" + danger.group()] if danger else []),
         },
         {
             "id": "quality.irreversible_choice",
