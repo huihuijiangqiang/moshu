@@ -488,3 +488,24 @@ async def test_context_uses_latest_author_state_without_leaking_future_changes(
     assert "持有人=周地主" in before.layer2_retrieved.content
     assert "村东新宅" in after.layer1_resident.content
     assert "周家旧屋" not in after.layer1_resident.content
+
+
+def test_long_dialogue_keeps_paragraphs_and_uses_logarithmic_counts():
+    class Meter:
+        calls = 0
+
+        def count(self, value):
+            self.calls += 1
+            return len(value)
+
+    meter = Meter()
+    assembler = ContextAssembler(None, meter)
+    content = "## 旧章\n" + "不能挤掉后文。" * 4000 + "\n## 近章\n" + "“水退了吗？”\n\n“再等等。”\n" * 4000 + "她放下了船桨。"
+    layer = ContextLayer("adjacent", content, len(content), [])
+    selected = assembler._trim_layer(layer, 16_000, keep_tail=True)
+    assert "旧章" not in selected.content
+    assert "## 近章\n“" in selected.content
+    assert "“水退了吗？”\n\n“再等等。”" in selected.content
+    assert selected.content.endswith("她放下了船桨。")
+    assert 15_940 <= selected.tokens <= 16_000
+    assert meter.calls < 32

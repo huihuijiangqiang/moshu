@@ -1248,35 +1248,19 @@ class ContextAssembler:
             if layer.key not in {"summary", "adjacent"}:
                 continue
             heading, body = self._split_heading(unit)
-            sentences = [part.strip() for part in re.split(r"(?<=[。！？!?；;])", body) if part.strip()]
-            if len(sentences) <= 1:
-                if layer.key == "adjacent" and remaining_tokens > 0:
-                    fragment = self._fit_text_boundary(
-                        body,
-                        remaining_tokens - (separator_tokens if chosen else 0),
-                        keep_tail=keep_tail,
-                    )
-                    if fragment:
-                        chosen = [fragment, *chosen] if keep_tail else [*chosen, fragment]
-                continue
-            iterable = reversed(sentences) if keep_tail else sentences
-            sentence_choice: list[str] = []
-            for sentence in iterable:
-                next_choice = [sentence, *sentence_choice] if keep_tail else [*sentence_choice, sentence]
-                fragment = "".join(next_choice)
-                if heading:
-                    fragment = f"{heading}\n{fragment}"
-                fragment_tokens = self.tokenizer.count(fragment) + (
-                    separator_tokens if chosen else 0
-                )
-                if fragment_tokens > remaining_tokens:
-                    break
-                sentence_choice = next_choice
-            if sentence_choice:
-                fragment = "".join(sentence_choice)
-                if heading:
-                    fragment = f"{heading}\n{fragment}"
+            available = remaining_tokens - (separator_tokens if chosen else 0)
+            if available <= 0:
+                break
+            fragment = self._fit_sentences(heading, body, available, keep_tail=keep_tail)
+            if not fragment and layer.key == "adjacent":
+                # A single very long sentence must not displace the most
+                # recent prose. Preserve a Unicode boundary as a last resort.
+                fragment = self._fit_text_boundary(body, available, keep_tail=keep_tail)
+            if fragment:
                 chosen = [fragment, *chosen] if keep_tail else [*chosen, fragment]
+                # The remaining budget was consumed here. Do not fill it
+                # again from older chapters and then evict the fragment.
+                break
 
         selected_content = "\n".join(chosen)
         trimmed_content = marker + selected_content if keep_tail else selected_content + marker
@@ -1321,6 +1305,26 @@ class ContextAssembler:
     def _split_heading(unit: str) -> tuple[str, str]:
         first, separator, rest = unit.partition("\n")
         return (first, rest) if separator and first.startswith("#") else ("", unit)
+
+    def _fit_sentences(self, heading: str, body: str, budget: int, *, keep_tail: bool) -> str:
+        """Fit a contiguous run with O(log n) token counts and intact dialogue."""
+        cuts = [0]
+        cuts.extend(match.end() for match in re.finditer(r"[。！？!?；;]+[”’」』】》]*\s*", body))
+        if cuts[-1] < len(body):
+            cuts.append(len(body))
+        prefix = f"{heading}\n" if heading else ""
+        low, high = 1, len(cuts) - 1
+        best = ""
+        while low <= high:
+            size = (low + high) // 2
+            text = body[cuts[-size - 1]:] if keep_tail else body[:cuts[size]]
+            candidate = prefix + text.strip()
+            if self.tokenizer.count(candidate) <= budget:
+                best = candidate
+                low = size + 1
+            else:
+                high = size - 1
+        return best
 
     def _fit_text_boundary(self, content: str, budget: int, *, keep_tail: bool) -> str:
         """Fit an unpunctuated prose fallback at Unicode character boundaries."""
