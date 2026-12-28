@@ -1325,6 +1325,12 @@ const realApi = {
     const dto = await request<TimelineReflowDto>(`/consistency/projects/${projectId}/timeline/reflow`, { method: 'POST' })
     return timelineReflowFromDto(dto)
   },
+  async relinkCodex(projectId: string) {
+    return request<{
+      claims_examined: number; claims_changed: number; subjects_linked: number
+      objects_linked: number; chapters_changed: number; rescans_queued: number
+    }>(`/consistency/projects/${encodeURIComponent(projectId)}/codex/relink`, { method: 'POST' })
+  },
   async getTimelineBoard(projectId: string): Promise<TimelineBoard> {
     return timelineBoardFromDto(await request<TimelineBoardDto>(`/consistency/projects/${projectId}/timeline/board`))
   },

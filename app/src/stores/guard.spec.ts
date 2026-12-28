@@ -28,6 +28,26 @@ describe('guard store', () => {
     vi.restoreAllMocks()
   })
 
+  it('repairs only missing links without submitting a paid extraction or changing a read-only project', async () => {
+    vi.spyOn(contentApi, 'listGuardIssues').mockResolvedValue([])
+    vi.spyOn(contentApi, 'getGuardOverview').mockResolvedValue({ ...overview('completed', 0), canRunGuard: true })
+    const relink = vi.spyOn(contentApi, 'relinkCodex').mockResolvedValue({
+      claims_examined: 10, claims_changed: 6, subjects_linked: 6, objects_linked: 1,
+      chapters_changed: 3, rescans_queued: 2
+    })
+    const full = vi.spyOn(contentApi, 'scanProject')
+    const store = useGuardStore()
+    await store.load('p1')
+    await store.rescan({ relink: true })
+    expect(relink).toHaveBeenCalledWith('p1')
+    expect(store.scanNotice).toContain('3 章的 6 条事实')
+    expect(store.scanNotice).toContain('2 章进行本地规则检查')
+    store.overview.canRunGuard = false
+    await store.rescan({ relink: true })
+    expect(relink).toHaveBeenCalledTimes(1)
+    expect(full).not.toHaveBeenCalled()
+  })
+
   it('resumes polling when an existing project scan is active', async () => {
     vi.useFakeTimers()
     vi.spyOn(contentApi, 'listGuardIssues').mockResolvedValue([])

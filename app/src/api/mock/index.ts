@@ -1131,6 +1131,9 @@ export const mockApi = {
       outboxPending: 0, outboxDeadLetter: 0, latestActivityAt: new Date().toISOString(), runs: []
     }
   },
+  async relinkCodex(_projectId: string): Promise<never> {
+    throw new Error('补齐设定关联需要连接工作台服务')
+  },
   async reflowProjectTimeline(_projectId = 'p1'): Promise<TimelineReflowResult> {
     return {
       claimsExamined: 38,

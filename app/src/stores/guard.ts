@@ -47,7 +47,7 @@ const EMPTY_OVERVIEW: GuardOverview = {
   outboxPending: 0, outboxDeadLetter: 0, runs: []
 }
 
-type ScanTarget = { chapterId: string; rev: number; retry: boolean } | { failed: Record<string, number> }
+type ScanTarget = { chapterId: string; rev: number; retry: boolean } | { failed: Record<string, number> } | { relink: true }
 
 export const useGuardStore = defineStore('guard', () => {
   const issues = ref<GuardIssue[]>([])
@@ -197,7 +197,16 @@ export const useGuardStore = defineStore('guard', () => {
     scanNotice.value = ''
     scanError.value = ''
     try {
-      if (target && 'chapterId' in target) {
+      if (target && 'relink' in target) {
+        const result = await contentApi.relinkCodex(projectId)
+        if (version !== scanGeneration) return
+        scanNotice.value = result.claims_changed
+          ? `已为 ${result.chapters_changed} 章的 ${result.claims_changed} 条事实补齐设定关联。` +
+            (result.rescans_queued ? `已安排 ${result.rescans_queued} 章进行本地规则检查。` : '')
+          : result.claims_examined
+            ? '没有新的唯一匹配。请确认设定名称和别名，重名条目不会自动关联。'
+            : '当前没有待关联的正文事实。'
+      } else if (target && 'chapterId' in target) {
         await contentApi.scanChapter(target.chapterId, target.rev, target.retry)
         if (version !== scanGeneration) return
         scanNotice.value = '本章扫描已提交，可在任务中心查看进度。'

@@ -5,6 +5,7 @@ import { useGuardStore } from '@/stores/guard'
 import { useProjectStore } from '@/stores/project'
 import { useShellStore } from '@/stores/shell'
 import { guardResolutionAction } from '@/api/content'
+import { USE_MOCK } from '@/api/http'
 import type { GuardIssue, GuardKind } from '@/types'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { shortTitle } from '@/components/layout/manuscript-title'
@@ -116,8 +117,14 @@ const scopedCounts = computed(() => {
   return counts
 })
 
-function askScan(mode: 'chapter' | 'all' | 'failed') {
+function askScan(mode: 'chapter' | 'all' | 'failed' | 'relink') {
   if (!canScan.value || guard.scanRequestPending) return
+  if (mode === 'relink') {
+    if (window.confirm('用已确认的设定名称和别名补齐当前正文中的事实关联？只处理唯一匹配，保留已有关系，不改正文，不调用模型。')) {
+      void guard.rescan({ relink: true })
+    }
+    return
+  }
   const cost = '会调用模型，可能产生费用。'
   if (mode === 'chapter') {
     const chapter = scopedChapter.value
@@ -353,6 +360,9 @@ function clearChapterScope() {
           </button>
           <button v-if="canScan && !scopedChapterId && bodyCount" class="wk-btn" type="button"
             :disabled="guard.scanRequestPending" @click="askScan('all')">扫描全书</button>
+          <button v-if="canScan && !scopedChapterId && bodyCount && !USE_MOCK" class="wk-btn" type="button"
+            :disabled="guard.scanRequestPending || guard.timelineReflowPending" @click="askScan('relink')"
+            title="复用当前正文已提取的事实，仅关联名称唯一的已确认设定，不调用模型">补齐设定关联</button>
           <button v-if="canScan && !scopedChapterId"
             class="wk-btn"
             type="button"
