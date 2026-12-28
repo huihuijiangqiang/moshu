@@ -170,7 +170,7 @@ describe('ChapterPanel', () => {
     await flushPromises()
     const current = wrapper.get('[data-chapter-id="chapter-1"]')
     expect(current.attributes('aria-label')).toContain(title)
-    expect(current.attributes('title')).toContain((3561).toLocaleString())
+    expect(current.attributes('title')).toContain(`${(3561).toLocaleString()} 字符（含标点）`)
     expect(current.get('.chapter-words').text()).toBe('3.6k')
     expect(wrapper.get('.chapter-sticky-group').attributes('title')).toContain(volume)
     wrapper.unmount()

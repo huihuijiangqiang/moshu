@@ -106,7 +106,7 @@ const stickyGroup = computed(() => {
 
 function chapterLabel(chapter: Chapter) {
   const status = chapter.status === 'outlined' ? (chapter.outline.length ? `章纲 ${chapter.outline.length} 条` : '待写')
-    : `${chapter.words.toLocaleString()} 字`
+    : `${chapter.words.toLocaleString()} 字符（含标点）`
   return `第${chapter.index}章 ${shortTitle(chapter.title, '章') || '未命名'} · ${status}${chapter.hasCandidate ? ' · 有候选' : ''}`
 }
 

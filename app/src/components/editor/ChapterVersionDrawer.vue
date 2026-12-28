@@ -131,7 +131,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               <strong>第 {{ version.rev }} 版</strong>
               <span v-if="version.isCurrent" class="version-current">当前</span>
             </span>
-            <span class="version-row-time">{{ formatTime(version.createdAt) }} · {{ version.words.toLocaleString() }} 字</span>
+            <span class="version-row-time">{{ formatTime(version.createdAt) }} · {{ version.words.toLocaleString() }} 字符</span>
             <span class="version-row-trigger">{{ triggerLabel(version.trigger) }}</span>
             <span class="version-row-excerpt">{{ version.excerpt }}</span>
           </button>

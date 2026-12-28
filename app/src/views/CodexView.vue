@@ -964,7 +964,7 @@ async function deleteSelected() {
                       <small v-if="chapter.explicitReferences" data-source="reference">正文引用 {{ chapter.explicitReferences }}</small>
                       <small v-if="chapter.extractedClaims" data-source="claim">抽取事实 {{ chapter.extractedClaims }}</small>
                     </span>
-                    <span class="codex-track-words">{{ chapter.words.toLocaleString() }} 字</span>
+                    <span class="codex-track-words">{{ chapter.words.toLocaleString() }} 字符</span>
                   </button>
                 </div>
                 <p v-else class="codex-tracking-state">还没有可审计的出场记录。可在正文中引用人物、接受抽取事实，或在大纲指定 POV。</p>

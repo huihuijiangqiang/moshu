@@ -163,7 +163,7 @@ async function restoreBackup(event: Event) {
         <h1>《{{ store.project?.title }}》</h1>
         <p>默认仅导出已保存的正文。未采纳的候选稿不进入文件。</p>
       </div>
-      <div class="export-total"><strong>{{ store.totalWords.toLocaleString() }}</strong><span>字 · 已写 {{ writtenCount }} / {{ store.totalChapters }} 章</span></div>
+      <div class="export-total"><strong>{{ store.totalWords.toLocaleString() }}</strong><span>字符（含标点） · 已写 {{ writtenCount }} / {{ store.totalChapters }} 章</span></div>
     </header>
 
     <p v-if="loaded && !store.can('export')" class="export-feedback" role="status">

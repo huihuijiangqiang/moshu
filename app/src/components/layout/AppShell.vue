@@ -190,7 +190,7 @@ async function signOut() {
         <div id="topbar-actions" class="topbar-right" />
         <div class="topbar-tools">
           <template v-if="writingGoal && project.project">
-            <span class="topbar-goal" title="本书今日新增字数与目标（UTC）">今日 <b>{{ project.project.dailyWords.toLocaleString() }}</b> / {{ project.project.dailyGoal.toLocaleString() }} 字</span>
+            <span class="topbar-goal" title="本书今日新增字符与目标，含标点（UTC）">今日 <b>{{ project.project.dailyWords.toLocaleString() }}</b> / {{ project.project.dailyGoal.toLocaleString() }} 字符</span>
             <span class="meter" :data-hit="goalPct >= 100" role="img" :aria-label="`今日目标完成 ${goalPct}%`">
               <span :style="{ width: goalPct + '%' }" />
             </span>
@@ -210,14 +210,14 @@ async function signOut() {
 
       <footer v-if="inProject" class="statusbar">
         <span>{{ project.totalChapters }} 章</span>
-        <span>{{ project.totalWords.toLocaleString() }} 字</span>
+        <span title="全书已保存的正文字符数，含标点">全书 {{ project.totalWords.toLocaleString() }} 字符</span>
         <span v-if="codex.loadedProjectId === projectId && codex.entries.length">设定 {{ codex.entries.length }}</span>
         <span v-if="codex.pending.length">待确认 {{ codex.pending.length }}</span>
         <span v-if="guard.loadedProjectId === projectId && guard.open.length" class="statusbar-alert">
           <span class="dot" /> 守卫 {{ guard.open.length }} 条待处理
         </span>
         <span id="statusbar-slot" class="row" :style="{ gap: 'var(--u4)' }" />
-        <span class="statusbar-push"><template v-if="writingGoal">{{ remaining ? `距今日目标 ${remaining.toLocaleString()} 字` : '今日目标已达成' }}</template></span>
+        <span class="statusbar-push"><template v-if="writingGoal">{{ remaining ? `距今日目标 ${remaining.toLocaleString()} 字符` : '今日目标已达成' }}</template></span>
         <span>积分 <b>{{ usage.remaining.toLocaleString() }}</b> / {{ usage.quota.toLocaleString() }}</span>
       </footer>
     </div>

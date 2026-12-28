@@ -209,7 +209,7 @@ function updatedLabel(book: ShelfBook) {
                 <span>{{ statusLabel[currentBook.status] }}</span>
               </div>
               <h2>{{ currentBook.title }}</h2>
-              <p class="resume-info">{{ currentBook.chapters }} 章　{{ currentBook.words.toLocaleString() }} 字</p>
+              <p class="resume-info">{{ currentBook.chapters }} 章　{{ currentBook.words.toLocaleString() }} 字符</p>
               <p class="resume-last" :title="currentBook.lastTouched">
                 {{ position ? `上次读到第 ${position.chapterIndex} 章` : currentBook.lastTouched }}
               </p>
@@ -220,13 +220,13 @@ function updatedLabel(book: ShelfBook) {
               </div>
             </div>
           </div>
-          <aside v-if="primaryBookId" class="trend" :data-expanded="showChart" aria-label="本书近七日新增字数">
+          <aside v-if="primaryBookId" class="trend" :data-expanded="showChart" aria-label="本书近七日新增字符数">
             <div class="trend-head"><span>本书今日新增</span><button type="button" class="goal-edit" title="设置每日目标" @click="openSettings(currentBook)">调整目标</button></div>
-            <div class="trend-total"><strong>{{ currentBook.todayWords.toLocaleString() }}</strong><span v-if="currentBook.dailyGoal"> / {{ currentBook.dailyGoal.toLocaleString() }}</span> 字</div>
+            <div class="trend-total"><strong>{{ currentBook.todayWords.toLocaleString() }}</strong><span v-if="currentBook.dailyGoal"> / {{ currentBook.dailyGoal.toLocaleString() }}</span> 字符</div>
             <button class="trend-toggle" type="button" :aria-expanded="showChart" @click="showChart = !showChart">{{ showChart ? '收起' : '近七日' }}</button>
             <div v-if="recentProgress.length" class="trend-chart">
-              <div v-for="day in recentProgress" :key="day.date" :title="`${progressLabel(day)} · ${day.wordsAdded.toLocaleString()} 字`">
-                <span :aria-label="`${day.wordsAdded.toLocaleString()} 字`" role="img"><i :data-met="day.targetMet" :style="{height: (day.wordsAdded / progressPeak * 100) + '%'}" /></span>
+              <div v-for="day in recentProgress" :key="day.date" :title="`${progressLabel(day)} · ${day.wordsAdded.toLocaleString()} 字符`">
+                <span :aria-label="`${day.wordsAdded.toLocaleString()} 字符`" role="img"><i :data-met="day.targetMet" :style="{height: (day.wordsAdded / progressPeak * 100) + '%'}" /></span>
                 {{ progressLabel(day) }}
               </div>
             </div>
@@ -251,7 +251,7 @@ function updatedLabel(book: ShelfBook) {
               </button>
             </nav>
             <select v-model="sort" aria-label="作品排序">
-              <option value="updated">最近更新</option><option value="words">字数最多</option><option value="issues">待处理最多</option>
+              <option value="updated">最近更新</option><option value="words">字符数最多</option><option value="issues">待处理最多</option>
             </select>
             <div class="view-switch" aria-label="显示方式">
               <button v-for="mode in (['grid', 'list'] as const)" :key="mode" type="button" :title="mode === 'grid' ? '网格视图' : '列表视图'" :aria-pressed="view === mode" @click="view = mode"><AppIcon :name="mode" :size="18" /></button>
@@ -262,7 +262,7 @@ function updatedLabel(book: ShelfBook) {
               <button type="button" class="book-open" :aria-label="`打开《${book.title}》`" @click="open(book)">
                 <BookCover :book="book" :compact="view === 'list'" />
                 <span class="book-name"><strong>{{ book.title }}</strong><span class="genre" :title="book.genre">{{ book.genre }}</span></span>
-                <span class="book-stats">{{ book.chapters }} 章 · {{ book.words.toLocaleString() }} 字</span>
+                <span class="book-stats">{{ book.chapters }} 章 · {{ book.words.toLocaleString() }} 字符</span>
                 <span class="book-time" :title="book.lastTouched">{{ updatedLabel(book) }}</span>
               </button>
               <div class="book-tools">
