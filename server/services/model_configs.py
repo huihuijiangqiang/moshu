@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import ipaddress
+import json
 import os
 import socket
 import uuid
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from db.models_model_config import UserModelConfig
+from providers.text_stream import StreamFailure, read_text_stream, uses_responses, wire_request
 
 
 class InvalidModelEndpointError(ValueError):
@@ -57,10 +59,15 @@ def _aad(user_id: str, config_id: str) -> bytes:
     return f"user-model-config:{user_id}:{config_id}".encode()
 
 
-def encrypt_api_key(value: str, *, user_id: str, config_id: str) -> str:
+def validated_api_key(value: str) -> str:
     secret = value.strip()
-    if len(secret) < 8 or len(secret) > 512 or any(character.isspace() for character in secret):
+    if len(secret) < 8 or len(secret) > 512 or not secret.isascii() or not secret.isprintable() or " " in secret:
         raise ValueError("invalid API key")
+    return secret
+
+
+def encrypt_api_key(value: str, *, user_id: str, config_id: str) -> str:
+    secret = validated_api_key(value)
     nonce = os.urandom(12)
     ciphertext = AESGCM(_encryption_key()).encrypt(nonce, secret.encode(), _aad(user_id, config_id))
     return "v1." + base64.urlsafe_b64encode(nonce + ciphertext).decode()
@@ -122,18 +129,19 @@ def normalize_public_base_url(value: str) -> str:
     return urlunsplit(SplitResult("https", netloc, path, "", ""))
 
 
-def chat_completions_url(base_url: str) -> str:
+def text_endpoint(base_url: str) -> str:
     normalized = normalize_public_base_url(base_url)
-    if normalized.rstrip("/").endswith("/chat/completions"):
+    if normalized.endswith(("/chat/completions", "/responses")):
         return normalized
     return f"{normalized.rstrip('/')}/chat/completions"
 
 
 def models_url(base_url: str) -> str:
     normalized = normalize_public_base_url(base_url).rstrip("/")
-    suffix = "/chat/completions"
-    if normalized.endswith(suffix):
-        normalized = normalized[: -len(suffix)]
+    for suffix in ("/chat/completions", "/responses"):
+        if normalized.endswith(suffix):
+            normalized = normalized[:-len(suffix)]
+            break
     return f"{normalized}/models"
 
 
@@ -172,7 +180,7 @@ async def active_user_generation_route(
         return None
     return UserGenerationRoute(
         config_id=config.id,
-        endpoint=chat_completions_url(config.base_url),
+        endpoint=text_endpoint(config.base_url),
         model=config.model,
         api_key=decrypt_api_key(config.api_key_ciphertext, user_id=user_id, config_id=config.id),
         context_window_tokens=config.context_window_tokens,
@@ -181,97 +189,121 @@ async def active_user_generation_route(
     )
 
 
+def _status_error(status: int) -> str:
+    if status in {401, 403}:
+        return "authentication_failed"
+    if status in {404, 405}:
+        return "endpoint_not_found"
+    if status == 429:
+        return "rate_limited"
+    if 300 <= status < 400:
+        return "redirect_blocked"
+    return "model_request_failed"
+
+
+@dataclass(frozen=True)
+class ModelDirectory:
+    code: str
+    models: tuple[str, ...] = ()
+
+
 class ModelConfigProbe:
     def __init__(self, client: httpx.AsyncClient | None = None):
         self._client = client
 
-    async def test(self, config: UserModelConfig) -> ProbeResult:
-        client = self._client or httpx.AsyncClient(
-            timeout=httpx.Timeout(20.0, connect=8.0),
-            follow_redirects=False,
+    def _client_for_probe(self) -> httpx.AsyncClient:
+        return self._client or httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, connect=8.0), follow_redirects=False, trust_env=False,
         )
-        try:
-            await assert_public_endpoint_resolution(config.base_url)
-            api_key = decrypt_api_key(
-                config.api_key_ciphertext,
-                user_id=config.user_id,
-                config_id=config.id,
-            )
-            response = await client.get(
-                models_url(config.base_url),
-                headers={
-                    "Authorization": "Bearer " + api_key,
-                    "Accept": "application/json",
-                },
-            )
-            if response.status_code in {401, 403}:
-                return ProbeResult(False, "authentication_failed", {"chatCompletions": "unknown"})
 
-            models_endpoint = "supported" if response.status_code < 400 else "unsupported"
-            # A number of OpenAI-compatible gateways intentionally omit GET
-            # /models. Probe the actual selected model instead of treating that
-            # optional endpoint as the provider contract.
-            chat_response = await client.post(
-                chat_completions_url(config.base_url),
-                headers={
-                    "Authorization": "Bearer " + api_key,
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
-                json={
-                    "model": config.model,
-                    "messages": [
-                        {"role": "system", "content": "你是连接测试。"},
-                        {"role": "user", "content": "只回复：好"},
-                    ],
-                    "max_tokens": 1,
-                    "temperature": 0,
-                    "stream": False,
-                },
+    async def list_models(self, base_url: str, key: str) -> ModelDirectory:
+        """Discovery is optional. Listing cannot prove that generation works."""
+        client = self._client_for_probe()
+        try:
+            async with asyncio.timeout(15):
+                await assert_public_endpoint_resolution(base_url)
+                async with client.stream(
+                    "GET", models_url(base_url), follow_redirects=False,
+                    headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
+                ) as response:
+                    if not response.is_success:
+                        return ModelDirectory(_status_error(response.status_code))
+                    body = bytearray()
+                    async for block in response.aiter_bytes():
+                        if len(body) + len(block) > 1_048_576:
+                            return ModelDirectory("catalog_too_large")
+                        body.extend(block)
+            data = json.loads(body)
+            rows = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                return ModelDirectory("invalid_catalog")
+            models = dict.fromkeys(
+                item["id"].strip()
+                for item in rows
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+                and 0 < len(item["id"].strip()) <= 200 and item["id"].isprintable()
+                and key not in item["id"]
             )
-            capabilities = {
-                "modelsEndpoint": models_endpoint,
-                "chatCompletions": "supported" if chat_response.status_code < 400 else "unsupported",
-                "systemMessage": "supported" if chat_response.status_code < 400 else "unknown",
-                "streaming": "unknown",
-                "jsonMode": "unknown",
-                "toolCalling": "unknown",
-            }
-            if chat_response.status_code in {401, 403}:
-                return ProbeResult(False, "authentication_failed", capabilities)
-            if chat_response.status_code == 404:
-                return ProbeResult(False, "chat_endpoint_not_found", capabilities)
-            if chat_response.is_error:
-                return ProbeResult(
-                    False,
-                    "model_request_failed",
-                    capabilities,
-                    detail=_provider_error(chat_response),
-                )
-            return ProbeResult(True, "ok", capabilities)
+            return ModelDirectory("ok", tuple(models)[:500]) if models else ModelDirectory("empty_catalog")
         except InvalidModelEndpointError:
-            return ProbeResult(False, "endpoint_not_allowed")
-        except (httpx.TimeoutException, httpx.TransportError):
-            return ProbeResult(False, "connection_failed")
+            return ModelDirectory("endpoint_not_allowed")
+        except (TimeoutError, httpx.HTTPError):
+            return ModelDirectory("connection_failed")
+        except (ValueError, RecursionError):
+            return ModelDirectory("invalid_catalog")
         finally:
             if self._client is None:
                 await client.aclose()
 
-
-def _provider_error(response: httpx.Response) -> str | None:
-    """Return a bounded provider message without reflecting credentials."""
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    error = payload.get("error")
-    if isinstance(error, dict):
-        value = error.get("message") or error.get("type") or error.get("code")
-    else:
-        value = error
-    return str(value)[:240] if value else None
+    async def test(self, config: UserModelConfig) -> ProbeResult:
+        """Test the selected endpoint with a tiny real SSE request, without any book data."""
+        client = self._client_for_probe()
+        capabilities = {
+            "chatCompletions": "unknown", "responses": "unknown",
+            "streaming": "unknown", "usage": "unknown",
+        }
+        try:
+            async with asyncio.timeout(45):
+                endpoint = text_endpoint(config.base_url)
+                await assert_public_endpoint_resolution(endpoint)
+                key = decrypt_api_key(config.api_key_ciphertext, user_id=config.user_id, config_id=config.id)
+                protocol = "responses" if uses_responses(endpoint) else "chatCompletions"
+                payload = {
+                    "model": config.model,
+                    "messages": [
+                        {"role": "system", "content": "连接测试。只回复一个汉字。"},
+                        {"role": "user", "content": "请回复好"},
+                    ],
+                    "max_tokens": 128,
+                }
+                if settings.generation_reasoning_effort != "none":
+                    payload["reasoning_effort"] = settings.generation_reasoning_effort
+                async with client.stream(
+                    "POST", endpoint,
+                    headers={"Authorization": "Bearer " + key, "Accept": "text/event-stream"},
+                    json=wire_request(endpoint, payload), follow_redirects=False,
+                ) as response:
+                    if not response.is_success:
+                        return ProbeResult(False, _status_error(response.status_code), capabilities)
+                    async for event in read_text_stream(response, responses=uses_responses(endpoint)):
+                        if event.usage and {"prompt_tokens", "completion_tokens"} <= event.usage.keys():
+                            capabilities["usage"] = "supported"
+                    capabilities[protocol] = "supported"
+                    capabilities["streaming"] = "supported"
+                    return ProbeResult(True, "ok", capabilities)
+        except StreamFailure as exc:
+            if exc.code == "not_streaming":
+                capabilities["streaming"] = "unsupported"
+            return ProbeResult(False, exc.code, capabilities)
+        except CredentialDecryptionError:
+            return ProbeResult(False, "credential_unavailable", capabilities)
+        except InvalidModelEndpointError:
+            return ProbeResult(False, "endpoint_not_allowed", capabilities)
+        except (TimeoutError, httpx.HTTPError, ValueError):
+            return ProbeResult(False, "connection_failed", capabilities)
+        finally:
+            if self._client is None:
+                await client.aclose()
 
 
 def new_config_id() -> str:

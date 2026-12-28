@@ -342,39 +342,107 @@ async def test_endpoint_resolution_rejects_dns_answers_in_private_networks(monke
 
 
 @pytest.mark.asyncio
-async def test_model_probe_uses_chat_endpoint_when_models_endpoint_is_missing(monkeypatch):
-    calls: list[tuple[str, str]] = []
+@pytest.mark.parametrize("suffix", ["", "/chat/completions", "/responses"])
+async def test_probe_requires_an_actual_stream_without_requiring_a_model_index(monkeypatch, suffix):
+    import json
 
-    async def no_dns_check(_value):
-        return None
+    calls = []
 
-    monkeypatch.setattr("services.model_configs.assert_public_endpoint_resolution", no_dns_check)
+    async def allowed(_value):
+        pass
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request):
         calls.append((request.method, request.url.path))
-        if request.method == "GET":
-            return httpx.Response(404, request=request)
-        return httpx.Response(
-            200,
-            request=request,
-            json={"choices": [{"message": {"content": "好"}}]},
-        )
+        payload = json.loads(request.content)
+        assert payload["model"] == "novel-model" and payload["stream"]
+        if suffix == "/responses":
+            assert not payload["store"] and "input" in payload
+            return httpx.Response(200, text=(
+                'data: {"type":"response.output_text.delta","delta":"好"}\n\n'
+                'data: {"type":"response.completed","response":{"status":"completed",'
+                '"usage":{"input_tokens":20,"output_tokens":4}}}\n\n'
+            ))
+        assert "messages" in payload
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"好"}}]}\n\ndata: [DONE]\n\n')
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("services.model_configs.assert_public_endpoint_resolution", allowed)
     config = SimpleNamespace(
-        base_url="https://gateway.example.com/v1",
-        model="novel-model",
-        user_id="owner",
-        id="config",
-        api_key_ciphertext=encrypt_api_key("sk-secret-value", user_id="owner", config_id="config"),
+        base_url="https://gateway.example.com/v1" + suffix, model="novel-model", user_id="owner", id="config",
+        api_key_ciphertext=encrypt_api_key("test-token", user_id="owner", config_id="config"),
     )
-    try:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         result = await ModelConfigProbe(client).test(config)
-    finally:
-        await client.aclose()
+    assert result.ok and result.code == "ok"
+    assert result.capabilities["streaming"] == "supported"
+    protocol = "responses" if suffix == "/responses" else "chatCompletions"
+    assert result.capabilities[protocol] == "supported"
+    assert calls == [("POST", "/v1" + (suffix or "/chat/completions"))]
 
-    assert result.ok is True
-    assert result.code == "ok"
-    assert result.capabilities["modelsEndpoint"] == "unsupported"
-    assert result.capabilities["chatCompletions"] == "supported"
-    assert calls == [("GET", "/v1/models"), ("POST", "/v1/chat/completions")]
+
+@pytest.mark.parametrize("status,data,code", [
+    (200, "data: [DONE]\n\n", "empty"),
+    (200, "data: {bad-json}\n\n", "invalid_json"),
+    (200, 'data: {"choices":[{"delta":{"content":"好"}}]}\n\n', "interrupted"),
+    (200, 'data: {"error":{"message":"private text"}}\n\n', "rejected"),
+    (200, "<html>private text</html>", "interrupted"),
+    (403, "private text", "authentication_failed"),
+    (429, "private text", "rate_limited"),
+    (302, "private text", "redirect_blocked"),
+])
+async def test_probe_never_accepts_an_invalid_or_unauthorized_stream(monkeypatch, status, data, code):
+    async def allowed(_value):
+        pass
+
+    monkeypatch.setattr("services.model_configs.assert_public_endpoint_resolution", allowed)
+    config = SimpleNamespace(
+        base_url="https://gateway.example.com/v1", model="test", user_id="owner", id="config",
+        api_key_ciphertext=encrypt_api_key("test-token", user_id="owner", config_id="config"),
+    )
+    transport = httpx.MockTransport(lambda req: httpx.Response(status, text=data))
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await ModelConfigProbe(client).test(config)
+    assert not result.ok and result.code == code
+    assert "private text" not in repr(result)
+
+
+async def test_model_listing_does_not_save_or_retarget_keys(
+    app_client, async_db_session, auth_headers, monkeypatch,
+):
+    await _users(async_db_session)
+    seen = []
+
+    async def allowed(_value):
+        pass
+
+    async def handler(req):
+        seen.append(req.url.path)
+        return httpx.Response(200, json={"data": [
+            {"id": "novel-a"}, {"id": "test-token"}, {"id": "novel-a"},
+            {"id": "novel-b", "owned_by": "hidden"}, {}, {"id": "bad\nline"},
+        ]})
+
+    monkeypatch.setattr("services.model_configs.assert_public_endpoint_resolution", allowed)
+    headers = auth_headers("model_owner")
+    config = "/account/model-config"
+    path = config + "/models"
+    base = "https://gateway.example.com/v1/responses"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        app.dependency_overrides[get_model_config_probe] = lambda: ModelConfigProbe(client)
+        try:
+            form = {"baseUrl": base, "apiKey": "test-token"}
+            directory = await app_client.post(path, headers=headers, json=form)
+            assert directory.status_code == 200 and directory.json() == {"code": "ok", "models": ["novel-a", "novel-b"]}
+            assert "no-store" in directory.headers["cache-control"]
+            assert not (await app_client.get(config, headers=headers)).json()["configured"]
+            saved = await app_client.put(config, headers=headers, json={**form, "providerName": "service", "model": "novel-a"})
+            assert saved.status_code == 200
+            same = {"baseUrl": base, "revision": 1}
+            assert (await app_client.post(path, headers=headers, json=same)).json() == directory.json()
+            assert (await app_client.post(path, headers=auth_headers("model_other"), json=same)).status_code == 422
+            changed = await app_client.post(path, headers=headers, json={**same, "baseUrl": "https://other.example/v1"})
+            assert changed.status_code == 422
+            assert changed.json()["detail"]["code"] == "MODEL_NEW_ENDPOINT_KEY_REQUIRED"
+            assert (await app_client.post(path, headers=headers, json={**same, "revision": 0})).status_code == 409
+            assert seen == ["/v1/models", "/v1/models"]
+        finally:
+            app.dependency_overrides.pop(get_model_config_probe, None)

@@ -200,7 +200,7 @@ class Settings(BaseSettings):
         import json
 
         endpoint = (self.embedding_gateway_url or self.gateway_url()).rstrip("/")
-        for suffix in ("/chat/completions", "/embeddings", "/completions"):
+        for suffix in ("/chat/completions", "/responses", "/embeddings", "/completions"):
             if endpoint.endswith(suffix):
                 endpoint = endpoint[:-len(suffix)]
                 break

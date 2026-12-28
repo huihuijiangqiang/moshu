@@ -20,12 +20,15 @@ from db.models_core import User
 from db.models_model_config import UserModelConfig
 from db.session import get_db
 from services.model_configs import (
+    CredentialDecryptionError,
     InvalidModelEndpointError,
     ModelConfigProbe,
     api_key_hint,
+    decrypt_api_key,
     encrypt_api_key,
     new_config_id,
     normalize_public_base_url,
+    validated_api_key,
 )
 
 router = APIRouter()
@@ -79,6 +82,12 @@ class ModelConfigWrite(BaseModel):
 
 class ModelConfigTest(BaseModel):
     revision: int = Field(ge=1)
+
+
+class ModelDirectoryRequest(BaseModel):
+    base_url: str = Field(alias="baseUrl", min_length=1, max_length=1000)
+    api_key: str | None = Field(default=None, alias="apiKey", min_length=8, max_length=512)
+    revision: int = Field(default=0, ge=0)
 
 
 def get_model_config_probe() -> ModelConfigProbe:
@@ -219,6 +228,39 @@ async def save_model_config(
     return _payload(config)
 
 
+@router.post("/model-config/models")
+async def discover_models(
+    request: ModelDirectoryRequest,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    probe: ModelConfigProbe = Depends(get_model_config_probe),
+):
+    """Fetch IDs on demand, without persisting a key or selecting a model."""
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        base_url = normalize_public_base_url(request.base_url)
+    except InvalidModelEndpointError as exc:
+        raise HTTPException(status_code=422, detail={"code": "MODEL_ENDPOINT_NOT_ALLOWED"}) from exc
+    try:
+        if request.api_key is not None:
+            key = validated_api_key(request.api_key)
+        else:
+            config = await _owned_config(db, user.id)
+            if not config:
+                raise HTTPException(status_code=422, detail={"code": "MODEL_API_KEY_REQUIRED"})
+            if request.revision != config.revision:
+                raise _conflict(config)
+            if base_url != config.base_url:
+                raise HTTPException(status_code=422, detail={"code": "MODEL_NEW_ENDPOINT_KEY_REQUIRED"})
+            key = decrypt_api_key(config.api_key_ciphertext, user_id=user.id, config_id=config.id)
+    except (CredentialDecryptionError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail={"code": "MODEL_API_KEY_INVALID"}) from exc
+    await db.commit()
+    catalog = await probe.list_models(base_url, key)
+    return {"code": catalog.code, "models": catalog.models}
+
+
 @router.post("/model-config/test")
 async def test_model_config(
     request: ModelConfigTest,
@@ -233,6 +275,9 @@ async def test_model_config(
         raise _conflict(config)
 
     tested_id = config.id
+    # Do not occupy a database connection during a slow upstream response.
+    db.expunge(config)
+    await db.commit()
     result = await probe.test(config)
     current = await _owned_config(db, user.id, lock=True)
     if current is None:

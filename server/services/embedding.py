@@ -59,7 +59,7 @@ class GatewayEmbeddingProvider(EmbeddingProvider):
         base = base.rstrip("/")
         if base.endswith("/embeddings"):
             return base
-        for suffix in ("/chat/completions", "/completions"):
+        for suffix in ("/chat/completions", "/responses", "/completions"):
             if base.endswith(suffix):
                 return base[: -len(suffix)] + "/embeddings"
         return base + "/embeddings"
