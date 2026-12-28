@@ -50,6 +50,7 @@ from db import ChapterBody, ChapterVersion, ConsistencyClaim, ConsistencyRun, Do
 from db.models_consistency_extended import RUN_PHASE_COLUMNS, RUN_PHASES
 from db.models_guard import GuardIssue
 from providers.consistency import ConsistencyProvider
+from services import summary_refresh
 from services.arbitration import (
     apply_arbitration_failure,
     apply_arbitration_results,
@@ -97,6 +98,7 @@ ROUTED_OUTBOX_TOPICS = frozenset(
         "chapter.chunk_embedding_requested",
         "chapter.chunk_reindex_requested",
         "consistency.manual_scan",
+        summary_refresh.TOPIC,
         "consistency.timeline_rescan",
     }
 )
@@ -740,16 +742,60 @@ async def _extract_claims_async(task_id: str, run_id: int):
 
 
 @shared_task(bind=True, name="consistency.generate_summary")
-def generate_summary(self, run_id: int):
+def generate_summary(self, run_id: int, *, refresh_event_id: int | None = None, refresh_token: str | None = None):
     """
     Step 2a: Generate and persist the document summary (与扫描并行)
     """
+    if refresh_event_id is not None or refresh_token is not None:
+        # Manual summary maintenance must never enter run_step_task: its
+        # timeout handler deliberately fails the original consistency run.
+        if not refresh_event_id or not refresh_token:
+            return {"status": "skipped"}
+        try:
+            return run_async(_refresh_summary_async(self.request.id, run_id, refresh_event_id, refresh_token))
+        except SoftTimeLimitExceeded:
+            cancel_pending_async_work()
+            run_async(_fail_summary_refresh(refresh_event_id, refresh_token))
+            raise
     return run_step_task(
         task_id=self.request.id,
         run_id=run_id,
         phase="summary",
         step=_generate_summary_async,
     )
+
+
+async def _fail_summary_refresh(event_id: int, token: str):
+    async with AsyncSessionLocal() as db:
+        await summary_refresh.fail(db, event_id, token)
+
+
+async def _refresh_summary_async(task_id: str, run_id: int, event_id: int, token: str):
+    async with AsyncSessionLocal() as db:
+        payload = await summary_refresh.claim(db, event_id, token, run_id)
+        if not payload:
+            return {"status": "skipped"}
+        provider = None
+        try:
+            source = (await summary_refresh.authorized_target(db, payload)).content_html
+            await db.commit()  # No transaction or row lock during model I/O.
+            provider = ConsistencyProvider()
+            summary, tokens = await provider.generate_summary(content_html=source, summary_type="chapter")
+            if not summary_refresh.usable_summary(source, summary):
+                raise summary_refresh.SummaryUnavailableError
+            saved = await summary_refresh.publish(db, event_id, payload, summary, tokens)
+            return {"status": "succeeded" if saved else "skipped"}
+        except Exception:
+            # Leave the active summary and all three completed phases intact.
+            # Never serialize vendor text, manuscript excerpts or SQL params.
+            await summary_refresh.fail(db, event_id, token)
+            return {"status": "failed"}
+        finally:
+            await persist_task_usage(
+                project_id=payload["project_id"], feature="consistency_summary",
+                events=getattr(provider, "usage_events", []) or [], task_id=task_id,
+                consistency_run_id=run_id,
+            )
 
 
 async def _generate_summary_async(task_id: str, run_id: int):
@@ -1139,6 +1185,12 @@ async def _dispatch_outbox_async(task_id: str, batch_size: int):
                         event.payload["chapter_id"],
                         int(event.payload["body_rev"]),
                         True,
+                    )
+                    await OutboxService.mark_sent(db, event.id, event.lease_token)
+                    dispatched += 1
+                elif event.topic == summary_refresh.TOPIC:
+                    generate_summary.delay(
+                        int(event.payload["run_id"]), refresh_event_id=event.id, refresh_token=event.payload["token"]
                     )
                     await OutboxService.mark_sent(db, event.id, event.lease_token)
                     dispatched += 1

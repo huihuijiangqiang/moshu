@@ -6,17 +6,19 @@ from typing import Literal, Optional, get_args
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import ProjectPermission, get_current_user, get_project_permissions, verify_project_permission
+from config import settings
 from db.models_codex import CodexEntry
 from db.models_consistency import OutboxEvent
 from db.models_consistency_extended import ConsistencyClaim, ConsistencyRun, GuardIssueEvidence, GuardResolution
 from db.models_core import Chapter, ChapterBody, User
 from db.models_guard import Foreshadow, GuardIssue
 from db.session import get_db
+from services import summary_refresh
 from services.chapter_order import ordered_chapter_index
 from services.claim_link_repair import LinkRepair, repair_missing_links
 from services.consistency import PIPELINE_VERSION, get_or_create_run
@@ -80,6 +82,21 @@ class ScanRequest(BaseModel):
 class ScanResponse(BaseModel):
     run_id: int
     status: str
+
+
+class SummaryRefreshRequest(BaseModel):
+    body_rev: int = Field(gt=0, strict=True)
+    summary_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirm_model_usage: StrictBool
+
+
+class SummaryRefreshResponse(BaseModel):
+    body_rev: int
+    state: Literal["ready", "queued", "running", "failed", "succeeded"]
+    summary_revision: str
+    summary: str
+    model: str
+    queued: bool = False
 
 
 class IssueListItem(BaseModel):
@@ -458,6 +475,64 @@ async def get_consistency_status(
         error_code=run.error_code,
         error_detail=public_task_error(run.error_detail),
     )
+
+
+async def _summary_target(
+    project_id: str, chapter_id: str, rev: int, user: User, db: AsyncSession, *, lock: bool,
+) -> summary_refresh.Target:
+    _, grants = await get_project_permissions(project_id, user, db)
+    if not {ProjectPermission.RUN_GUARD, ProjectPermission.GENERATE} <= grants:
+        raise HTTPException(status_code=403, detail="需要同时具备一致性守卫和生成权限。")
+    try:
+        return await summary_refresh.load_target(db, project_id, chapter_id, rev, lock=lock)
+    except summary_refresh.SummaryUnavailableError:
+        raise HTTPException(status_code=409, detail="正文版本已变更，或本版没有已完成的摘要。请刷新后重试。") from None
+
+
+@router.get(
+    "/projects/{project_id}/chapters/{chapter_id}/summary", response_model=SummaryRefreshResponse,
+)
+async def get_chapter_summary(
+    project_id: str, chapter_id: str, body_rev: int,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Preview the active saved summary and cost scope. This never submits work."""
+    target = await _summary_target(project_id, chapter_id, body_rev, user, db, lock=False)
+    event = await summary_refresh.receipt(db, chapter_id, body_rev)
+    if summary_refresh.state(event) == "succeeded":
+        # A publication between these two reads must not pair the previous
+        # content with a successful terminal result.
+        await db.refresh(target.summary)
+    return SummaryRefreshResponse(
+        body_rev=body_rev, state=summary_refresh.state(event), summary_revision=target.revision,
+        summary=target.summary.content, model=settings.consistency_summary_model,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/chapters/{chapter_id}/summary/refresh",
+    response_model=SummaryRefreshResponse, status_code=status.HTTP_202_ACCEPTED,
+)
+async def refresh_chapter_summary(
+    project_id: str, chapter_id: str, request: SummaryRefreshRequest,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Refresh only the approved summary, never claims, rules, issues or the body."""
+    if not request.confirm_model_usage:
+        raise HTTPException(status_code=422, detail="请先确认调用模型可能产生的上游费用。")
+    target = await _summary_target(project_id, chapter_id, request.body_rev, user, db, lock=True)
+    if target.revision != request.summary_revision:
+        raise HTTPException(status_code=409, detail="摘要或模型已更新，请刷新并重新确认。")
+    try:
+        state, queued = await summary_refresh.enqueue(db, target, user.id)
+    except summary_refresh.SummaryUnavailableError:
+        raise HTTPException(status_code=409, detail="上次任务正在结束，请刷新后重试。") from None
+    result = SummaryRefreshResponse(
+        body_rev=request.body_rev, state=state, summary_revision=target.revision,
+        summary=target.summary.content, model=settings.consistency_summary_model, queued=queued,
+    )
+    await db.commit()
+    return result
 
 
 @router.post("/scan", response_model=ScanResponse)
