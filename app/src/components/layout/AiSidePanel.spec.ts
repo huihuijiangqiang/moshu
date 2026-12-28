@@ -623,6 +623,61 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('切章后立即读取新计划，回到原章也不会采纳第一次读取的迟到结果', async () => {
+    const plan = (id: string, targetWords: number): generationApi.LongGenerationPlan => ({
+      chapterId: id, targetWords, totalSegments: 1, acceptedSegments: 0,
+      segments: [{ id: id + '-' + targetWords, index: 0, status: 'pending', targetWords, revision: 0, generatedWords: 0 }]
+    })
+    let delayed!: (value: generationApi.LongGenerationPlan) => void
+    const get = vi.spyOn(generationApi.longGenerationApi, 'getPlan')
+      .mockImplementationOnce(() => new Promise(resolve => { delayed = resolve }))
+      .mockImplementation(async id => plan(id, id === 'ch87' ? 6300 : 7200))
+    const { wrapper, pinia } = await mountPanel()
+    const store = useProjectStore(pinia)
+    await wrapper.findAll('.wk-tab').find(button => button.text() === '长篇')!.trigger('click')
+    store.activeId = 'ch88'
+    await flushPromises()
+    const target = () => wrapper.get<HTMLInputElement>('.long-generation-fields input').element.value
+    expect(target()).toBe('7200')
+    store.activeId = 'ch87'
+    await flushPromises()
+    expect(target()).toBe('6300')
+    delayed(plan('ch87', 4000))
+    await flushPromises()
+    expect(get).toHaveBeenCalledTimes(3)
+    expect(target()).toBe('6300')
+    wrapper.unmount()
+  })
+
+  it('排队失败会暂停连续生成，切章前的失败不会污染当前面板', async () => {
+    vi.spyOn(generationApi.longGenerationApi, 'getPlan').mockImplementation(async chapterId => ({
+      chapterId, totalSegments: 1, acceptedSegments: 0, segments: [
+        { id: chapterId + '-1', index: 0, targetWords: 2500, status: 'pending' as const, revision: 0, generatedWords: 0 }
+      ]
+    }))
+    let rejectOld!: (reason: Error) => void
+    const queue = vi.spyOn(generationApi.longGenerationApi, 'queueSegment')
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject }))
+      .mockRejectedValueOnce(new Error('模型配置已变更'))
+    const { wrapper, pinia } = await mountPanel()
+    await wrapper.findAll('.wk-tab').find(button => button.text() === '长篇')!.trigger('click')
+    await flushPromises()
+    const start = () => wrapper.findAll('.long-generation-actions button').find(button => button.text() === '连续生成剩余')!
+    await start().trigger('click')
+    useProjectStore(pinia).activeId = 'ch88'
+    await flushPromises()
+    expect(start().attributes('disabled')).toBeUndefined()
+    rejectOld(new Error('旧章节失败'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('旧章节失败')
+    await start().trigger('click')
+    await flushPromises()
+    expect(queue.mock.calls.map(call => call[0])).toEqual(['ch87-1', 'ch88-1'])
+    expect(wrapper.text()).not.toContain('连续生成已开启')
+    expect(wrapper.text()).toContain('模型配置已变更')
+    wrapper.unmount()
+  })
+
   it('can queue long-generation segments continuously without bypassing review', async () => {
     const plan = {
       chapterId: 'ch87',

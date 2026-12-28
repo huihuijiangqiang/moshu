@@ -141,7 +141,7 @@ const longModel = ref<'basic' | 'advanced'>('basic')
 const longContextMode = ref<ContextMode>('smart')
 const longAutoRun = ref(false)
 let longPollTimer: number | null = null
-let longPumpInFlight = false
+let longScope = 0
 let referenceStateRequest = 0
 let previewRequest: AbortController | undefined
 let previewTime = 0
@@ -244,127 +244,129 @@ function clearLongPoll() {
   }
 }
 
+function resetLongScope() {
+  ++longScope
+  clearLongPoll()
+  longPlanLoading.value = false
+  longPlanBusy.value = false
+  longPlan.value = null
+  longPlanError.value = ''
+  longAutoRun.value = false
+}
+
 function scheduleLongPoll() {
   clearLongPoll()
   if (!longRunning.value || !project.activeId) return
-  longPollTimer = window.setTimeout(async () => {
+  longPollTimer = window.setTimeout(() => {
     longPollTimer = null
-    await loadLongPlan()
-    scheduleLongPoll()
+    void loadLongPlan()
   }, 4000)
 }
 
 async function loadLongPlan() {
   const chapterId = project.activeId
-  if (!chapterId || longPlanLoading.value) return
+  const scope = longScope
+  if (!chapterId || longPlanLoading.value || longPlanBusy.value) return
   longPlanLoading.value = true
   longPlanError.value = ''
   try {
     const plan = await longGenerationApi.getPlan(chapterId)
+    if (scope !== longScope || chapterId !== project.activeId) return
+    if (plan.chapterId !== chapterId) throw new Error('章节与分段计划不一致，请重新读取。')
     longPlan.value = plan
     if (typeof plan.targetWords === 'number') longTargetWords.value = plan.targetWords
     if (typeof plan.segmentWords === 'number') longSegmentWords.value = plan.segmentWords
-    if (longAutoRun.value) await pumpLongAutoRun()
-    scheduleLongPoll()
   } catch (error) {
+    if (scope !== longScope) return
+    longAutoRun.value = false
     const message = error instanceof Error ? error.message : '长篇计划加载失败'
-    if (!message.includes('404')) longPlanError.value = message
+    if ((error instanceof ApiError && error.status === 404) || message === '404') longPlan.value = null
+    else longPlanError.value = message
+    return
   } finally {
-    longPlanLoading.value = false
+    if (scope === longScope) {
+      longPlanLoading.value = false
+      scheduleLongPoll()
+    }
+  }
+  if (longAutoRun.value) await pumpLongAutoRun()
+}
+
+// 切回同一章也属于新会话。已发出的操作留在原章节，不能替新章节下发下一段或切换面板。
+async function updateLongPlan<T>(
+  execute: (chapterId: string) => Promise<T>, apply: (result: T) => void, fallback: string
+) {
+  const chapterId = project.activeId
+  const scope = longScope
+  if (!chapterId || longPlanBusy.value || longPlanLoading.value) return
+  if (longPlan.value && longPlan.value.chapterId !== chapterId) return
+  longPlanBusy.value = true
+  longPlanError.value = ''
+  try {
+    const result = await execute(chapterId)
+    if (scope === longScope && chapterId === project.activeId) apply(result)
+  } catch (error) {
+    if (scope !== longScope) return
+    longAutoRun.value = false
+    longPlanError.value = error instanceof Error ? error.message : fallback
+  } finally {
+    if (scope === longScope) {
+      longPlanBusy.value = false
+      scheduleLongPoll()
+    }
   }
 }
 
 async function createLongPlan() {
-  const chapterId = project.activeId
-  if (!chapterId || longPlanBusy.value) return
-  longPlanBusy.value = true
-  longPlanError.value = ''
-  try {
-    longPlan.value = await longGenerationApi.createPlan({
-      chapterId,
-      targetWords: Math.max(800, Math.min(1_000_000, Math.round(longTargetWords.value))),
-      segmentWords: Math.max(800, Math.min(32_000, Math.round(longSegmentWords.value))),
-      scenePurposes: project.active?.outline ?? []
-    })
-    scheduleLongPoll()
-  } catch (error) {
-    longPlanError.value = error instanceof Error ? error.message : '长篇计划创建失败'
-  } finally {
-    longPlanBusy.value = false
-  }
+  await updateLongPlan(chapterId => longGenerationApi.createPlan({
+    chapterId,
+    targetWords: Math.max(800, Math.min(1_000_000, Math.round(longTargetWords.value))),
+    segmentWords: Math.max(800, Math.min(32_000, Math.round(longSegmentWords.value))),
+    scenePurposes: project.active?.outline ?? []
+  }), plan => { longPlan.value = plan }, '长篇计划创建失败')
 }
 
 async function queueLongNext() {
   const segment = longNextSegment.value
-  if (!segment || longPlanBusy.value) return
+  if (!segment || longRunning.value) return
   if (longFailedNeedsReset.value) {
     longPlanError.value = '这段已超出计划字数，继续续写无法通过校验。请先清空失败候选并重写。'
     return
   }
-  longPlanBusy.value = true
-  longPlanError.value = ''
-  try {
-    const queued = await longGenerationApi.queueSegment(segment.id, {
-      model: longModel.value,
-      contextMode: longContextMode.value,
-      dialogueDensity: longDialogue.value,
-      useStyleProfile: longUseStyle.value,
-      instruction: longInstruction.value.trim()
-    })
+  await updateLongPlan(() => longGenerationApi.queueSegment(segment.id, {
+    model: longModel.value,
+    contextMode: longContextMode.value,
+    dialogueDensity: longDialogue.value,
+    useStyleProfile: longUseStyle.value,
+    instruction: longInstruction.value.trim()
+  }), queued => {
     if (longPlan.value) {
       longPlan.value = {
         ...longPlan.value,
-        segments: longPlan.value.segments.map((item) => item.id === queued.id ? { ...item, ...queued, status: 'running' } : item)
+        segments: longPlan.value.segments.map(item => item.id === queued.id ? { ...item, ...queued } : item)
       }
     }
-    scheduleLongPoll()
-  } catch (error) {
-    longPlanError.value = error instanceof Error ? error.message : '长篇分段排队失败'
-  } finally {
-    longPlanBusy.value = false
-  }
+  }, '长篇分段排队失败')
 }
 
 async function resetLongFailedSegment() {
   const segment = longNextSegment.value
   if (!segment || segment.status !== 'failed' || longPlanBusy.value) return
   if (!window.confirm(`清空第 ${segment.index + 1} 段的失败候选并重新生成？已生成的 ${segment.generatedWords.toLocaleString()} 字将无法在此恢复。`)) return
-  longPlanBusy.value = true
-  longPlanError.value = ''
-  try {
-    await longGenerationApi.resetSegment(segment)
-    if (project.activeId) longPlan.value = await longGenerationApi.getPlan(project.activeId)
-  } catch (error) {
-    longPlanError.value = error instanceof Error ? error.message : '重写准备失败，请刷新计划后重试'
-  } finally {
-    longPlanBusy.value = false
-  }
+  const scope = longScope
+  await updateLongPlan(() => longGenerationApi.resetSegment(segment), () => {}, '重写准备失败，请刷新计划后重试')
+  if (scope === longScope && !longPlanError.value) await loadLongPlan()
 }
 
-/**
- * Queue one segment at a time so the existing lease/checkpoint/credit path stays
- * authoritative. A failed worker segment pauses the run for author review
- * instead of retrying indefinitely or hiding a quality/cost problem.
- */
+/** 只逐段下发，遇到失败的候选就暂停，交由作者决定。 */
 async function pumpLongAutoRun() {
-  if (longPumpInFlight || !longAutoRun.value || !longPlan.value || longPlanBusy.value || longRunning.value) return
+  if (!longAutoRun.value || !longPlan.value || longPlanBusy.value || longRunning.value) return
   const next = longNextSegment.value
-  if (!next) {
+  if (!next || next.status === 'failed') {
     longAutoRun.value = false
     return
   }
-  if (next.status === 'failed') {
-    longAutoRun.value = false
-    return
-  }
-  longPumpInFlight = true
-  try {
-    await queueLongNext()
-  } catch {
-    longAutoRun.value = false
-  } finally {
-    longPumpInFlight = false
-  }
+  await queueLongNext()
 }
 
 function startLongAutoRun() {
@@ -383,22 +385,12 @@ function toggleLongAutoRun() {
 }
 
 async function mergeLongPlan() {
-  const chapterId = project.activeId
-  if (!chapterId || longPlanBusy.value || !longReadyCount.value) return
-  longPlanBusy.value = true
-  longPlanError.value = ''
-  try {
-    await longGenerationApi.merge(chapterId)
-    // The previous candidate may refer to an already accepted prefix. Clear
-    // it before refreshing so the detail pane cannot offer stale actions.
+  if (!longReadyCount.value) return
+  await updateLongPlan(chapterId => longGenerationApi.merge(chapterId), () => {
     selectedDraft.value = null
     emit('refreshDrafts')
     tab.value = 'drafts'
-  } catch (error) {
-    longPlanError.value = error instanceof Error ? error.message : '长篇候选合并失败'
-  } finally {
-    longPlanBusy.value = false
-  }
+  }, '长篇候选合并失败')
 }
 
 watch(
@@ -412,21 +404,19 @@ watch(
 )
 
 watch(() => project.activeId, () => {
-  clearLongPoll()
+  resetLongScope()
   longInstruction.value = ''
-  longPlan.value = null
-  longPlanError.value = ''
-  longAutoRun.value = false
+  longTargetWords.value = 4800
+  longSegmentWords.value = 2400
   if (tab.value === 'long') void loadLongPlan()
-})
+}, { flush: 'sync' })
 
 watch(() => tab.value, (value) => {
   if (value === 'long') void loadLongPlan()
 })
 
 onBeforeUnmount(() => {
-  clearLongPoll()
-  longAutoRun.value = false
+  resetLongScope()
   closePromptPreview()
   cancelBudgetRequest()
 })
