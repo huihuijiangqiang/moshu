@@ -10,6 +10,7 @@ import type { GuardIssue, GuardKind } from '@/types'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { shortTitle } from '@/components/layout/manuscript-title'
 import AppIcon from '@/components/ui/AppIcon.vue'
+import GuardCoverage from '@/components/guard/GuardCoverage.vue'
 
 /**
  * 一致性守卫：主从布局。左列是按严重度排序的告警行，右侧是证据与处置。
@@ -535,6 +536,11 @@ function clearChapterScope() {
 
       <!-- 证据与处置 -->
       <main class="wk-pane wk-pane-paper guard-detail" aria-label="告警详情">
+        <GuardCoverage
+          v-if="!USE_MOCK && guard.loaded && !guard.loadError && guard.loadedProjectId && guard.loadedProjectId === route.params.projectId &&
+            !active && !guard.scanning && !guard.scanRequestPending && !guard.timelineReflowPending && (scopedChapterId ? scopedRev : bodyCount)"
+          :project-id="guard.loadedProjectId" :chapter-id="scopedChapterId" :updated-at="guard.overview.latestActivityAt"
+        />
         <template v-if="selected">
           <div class="paper-bar">
             <span class="pill" :class="selected.severity === 'high' ? 'pill-alert' : ''">
@@ -649,7 +655,7 @@ function clearChapterScope() {
           <p v-else-if="!scopedChapterId && failedRuns.length">还有 {{ failedRuns.length }} 章扫描失败，当前结果未覆盖全书。</p>
           <p v-else-if="active">扫描仍在进行，结果会自动更新。</p>
           <p v-else-if="incomplete && guard.loaded">检查尚未覆盖当前正文，暂时无法判断是否存在冲突。</p>
-          <p v-else-if="guard.loaded">本次检查已结束。修改正文后，守卫会重新检查更新的章节。</p>
+          <p v-else-if="guard.loaded">本次检查已结束。没有告警时，仍需留意缺少时间证据的情节。</p>
           <button v-if="!scopedChapterId && failedRuns.length && !showFailures" class="wk-btn" type="button"
             @click="showFailures = true">选择要重试的章节</button>
         </section>

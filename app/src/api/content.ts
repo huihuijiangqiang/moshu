@@ -876,6 +876,14 @@ export function bodyConflictFromError(chapterId: string, error: ApiError): BodyC
   }
 }
 
+export async function getEvidenceCoverage(projectId: string, chapterId: string | null, signal?: AbortSignal) {
+  const query = chapterId ? `?chapter_id=${encodeURIComponent(chapterId)}` : ''
+  const dto = await request<{
+    facts: number; chapters: number; linked: number; ordered: number; ordered_chapters: number
+  }>(`/consistency/projects/${encodeURIComponent(projectId)}/evidence-coverage${query}`, { signal })
+  return { facts: dto.facts, chapters: dto.chapters, linked: dto.linked, ordered: dto.ordered, orderedChapters: dto.ordered_chapters }
+}
+
 const realApi = {
   async getProject(projectId = 'p1'): Promise<Project> {
     return projectFromDto(await request<ProjectDto>(`/projects/${projectId}`))
