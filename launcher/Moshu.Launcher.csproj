@@ -6,6 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>Moshu</AssemblyName>
+    <ApplicationIcon>moshu.ico</ApplicationIcon>
+    <Product>墨枢</Product>
+    <Description>墨枢 · 本机写作工作台</Description>
     <RootNamespace>Moshu.Launcher</RootNamespace>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
