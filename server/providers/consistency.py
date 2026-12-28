@@ -22,7 +22,8 @@ import math
 import random
 import re
 from collections import Counter
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, Optional, TypeVar
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -38,9 +39,6 @@ from services.timeline import (
     normalize_relative_expression,
     parse_absolute_anchor,
 )
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +175,42 @@ class ProviderResponseError(RuntimeError):
 
 class StreamingError(ProviderResponseError):
     """SSE 流在 [DONE] 前结束，响应不完整。"""
+
+
+_T = TypeVar("_T")
+
+
+async def _map_chunks(chunks: list[TextChunk], process: Callable[[TextChunk], Awaitable[_T]]) -> list[_T]:
+    """Stop submitting paid requests as soon as one chunk invalidates the result.
+
+    A semaphore with gather() leaves queued coroutines active after a failure.
+    Workers share one iterator on the same event loop; no await divides the
+    failure check and the next submission. Successful output keeps input order.
+    """
+    queue = iter(enumerate(chunks))
+    results: dict[int, _T] = {}
+    failed = False
+
+    async def worker() -> None:
+        nonlocal failed
+        for index, chunk in queue:
+            if failed:
+                return
+            try:
+                results[index] = await process(chunk)
+            except BaseException:
+                failed = True
+                raise
+
+    workers = [asyncio.create_task(worker()) for _ in range(min(len(chunks), settings.consistency_chunk_concurrency))]
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
+    return [results[i] for i in range(len(chunks))]
 
 
 # Pydantic models for structured extraction
@@ -558,13 +592,11 @@ class ConsistencyProvider:
         client = await self._get_client()
         try:
             aggregated: dict[str, dict[str, Any]] = {}
-            semaphore = asyncio.Semaphore(settings.consistency_chunk_concurrency)
 
             async def extract_one(chunk: TextChunk) -> list[dict[str, Any]]:
-                async with semaphore:
-                    return await self._extract_chunk(client, chunk)
+                return await self._extract_chunk(client, chunk)
 
-            extracted_chunks = await asyncio.gather(*(extract_one(chunk) for chunk in chunks))
+            extracted_chunks = await _map_chunks(chunks, extract_one)
             for chunk_claims in extracted_chunks:
                 for claim_dict in chunk_claims:
                     fingerprint = claim_dict["fingerprint"]
@@ -714,18 +746,15 @@ class ConsistencyProvider:
                     max_words=max_words,
                 )
 
-            semaphore = asyncio.Semaphore(settings.consistency_chunk_concurrency)
-
             async def summarize_one(chunk: TextChunk) -> tuple[str, int]:
-                async with semaphore:
-                    return await self._summarize_text(
-                        client,
-                        chunk.text,
-                        summary_type=f"{summary_type} section",
-                        max_words=max_words,
-                    )
+                return await self._summarize_text(
+                    client,
+                    chunk.text,
+                    summary_type=f"{summary_type} section",
+                    max_words=max_words,
+                )
 
-            partial_results = await asyncio.gather(*(summarize_one(chunk) for chunk in chunks))
+            partial_results = await _map_chunks(chunks, summarize_one)
             total_tokens = 0
             partials = []
             for text, tokens in partial_results:
