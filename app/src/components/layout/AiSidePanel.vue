@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { contentApi } from '@/api/content'
+import { modelConfigApi } from '@/api/model-config'
 import { ApiError } from '@/api/http'
 import { useProjectStore } from '@/stores/project'
 import { codexEntrySearchText, useCodexStore } from '@/stores/codex'
@@ -730,7 +731,43 @@ function contextModeLabel(mode?: ContextMode) {
   return CONTEXT_MODES.find((item) => item.value === mode)?.label ?? '智能'
 }
 
-const cost = computed(() => (model.value === 'advanced' ? 35 : 18))
+type ModelChoice =
+  | { source: 'user'; model: string }
+  | { source: 'platform' | 'loading' | 'unknown' | 'unavailable' }
+const configuredModel = ref<ModelChoice>({ source: 'loading' })
+watch(() => availableTabs.value.includes('ai') && props.online, async (canGenerate, _, onCleanup) => {
+  if (!canGenerate) return
+  let active = true
+  onCleanup(() => { active = false })
+  try {
+    const config = await modelConfigApi.get()
+    if (!active) return
+    configuredModel.value = config.configured && config.enabled
+      ? { source: 'user', model: config.model }
+      : { source: config.platformAvailable === false ? 'unavailable' : 'platform' }
+  } catch {
+    if (active) configuredModel.value = { source: 'unknown' }
+  }
+}, { immediate: true })
+const personalModel = computed(() => {
+  const checked = currentPreview.value
+  if (checked) return checked.provider.source === 'user' ? checked.model.id : ''
+  return configuredModel.value.source === 'user' ? configuredModel.value.model : ''
+})
+const modelLabel = computed(() => {
+  if (personalModel.value) return '个人模型'
+  if (!currentPreview.value) {
+    if (configuredModel.value.source === 'unavailable') return '未连接模型'
+    if (configuredModel.value.source === 'unknown') return '模型待确认'
+    if (configuredModel.value.source === 'loading') return '读取模型中'
+  }
+  return model.value === 'advanced' ? '高级档' : '基础档'
+})
+function billingLabel(result: GenerationPreview) {
+  if (result.provider.source === 'user') return '由服务商计费，站内不扣积分'
+  const hold = result.billing?.estimatedReservedCredits
+  return hold == null ? '按平台实际用量计费' : `预计预留 ${hold.toLocaleString()} 积分，按实际用量结算`
+}
 const goalLabel = computed(() => generationOptions().targetWords.toLocaleString('zh-CN'))
 const guardState = computed(() => chapterGuardState(project.active, project.project?.id, guard, props.online))
 
@@ -749,7 +786,7 @@ function openGuard(issue?: GuardIssue) {
 
 const canRetryGeneration = computed(() => Boolean(props.generationError && props.lastGenerationOptions))
 const canDowngradeGeneration = computed(() => Boolean(
-  canRetryGeneration.value && (
+  canRetryGeneration.value && !personalModel.value && (
     props.lastGenerationOptions?.model === 'advanced'
     || props.generationErrorCode === 'INSUFFICIENT_CREDITS'
     || props.generationErrorCode === 'insufficient_credits'
@@ -1075,6 +1112,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           <span>{{ preview.chapterTitle }}</span>
           <span>目标 {{ preview.targetWords.toLocaleString() }} 字</span>
         </div>
+        <p class="model-billing">{{ preview.model.id }} · {{ billingLabel(preview) }}</p>
 
         <section class="prompt-preview-section" aria-labelledby="preflight-title">
           <div class="wk-label" id="preflight-title">写作前检查</div>
@@ -1194,11 +1232,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <details class="assistant-details generation-settings">
           <summary>
             <span>生成参数</span>
-            <span class="assistant-metric">{{ model === 'basic' ? '基础档' : '高级档' }} · {{ goalLabel }} 字 · 约 {{ cost }} 积分</span>
+            <span class="assistant-metric">{{ modelLabel }} · {{ goalLabel }} 字</span>
             <AppIcon name="chevron" :size="13" />
           </summary>
           <div class="generation-fields">
-            <label>模型档位
+            <div v-if="personalModel" class="personal-model"><span>个人模型</span><strong :title="personalModel">{{ personalModel }}</strong></div>
+            <label v-else>模型档位
               <select v-model="model" class="wk-input" :disabled="props.generating">
                 <option value="basic">基础档</option>
                 <option value="advanced">高级档</option>
@@ -1234,6 +1273,11 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             />
           </div>
         </details>
+        <p v-if="currentPreview || personalModel" class="model-billing">
+          {{ currentPreview ? billingLabel(currentPreview) : '由服务商计费，站内不扣积分' }}
+        </p>
+        <p v-else-if="configuredModel.source === 'unavailable'" class="model-billing">请先在账户中连接模型。</p>
+        <p v-else-if="configuredModel.source === 'unknown'" class="model-billing">无法读取配置，请先预览确认计费方式。</p>
         <button
           v-if="props.generating" class="wk-btn wk-btn-block" type="button" @click="emit('stop')"
         >停止生成</button>
@@ -1329,9 +1373,11 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <div class="long-generation-fields">
           <label><span>目标字数</span><input v-model.number="longTargetWords" type="number" min="800" max="1000000" step="1000" :disabled="longPlanLocked" /></label>
           <label><span>每段字数</span><input v-model.number="longSegmentWords" type="number" min="800" max="32000" step="200" :disabled="longPlanLocked" /></label>
-          <label><span>模型档位</span><select v-model="longModel"><option value="basic">均衡</option><option value="advanced">高级</option></select></label>
+          <div v-if="personalModel" class="personal-model"><span>个人模型</span><strong :title="personalModel">{{ personalModel }}</strong></div>
+          <label v-else><span>模型档位</span><select v-model="longModel"><option value="basic">均衡</option><option value="advanced">高级</option></select></label>
           <label><span>上下文</span><select v-model="longContextMode"><option value="smart">智能</option><option value="standard">标准</option><option value="deep">深度</option><option value="fast">快速</option></select></label>
         </div>
+        <p v-if="personalModel" class="model-billing">由服务商按段计费，站内不扣积分</p>
         <ProseControls
           v-model:dialogue="longDialogue" v-model:use-style="longUseStyle"
           v-model:instruction="longInstruction" scope="segment"
@@ -1708,8 +1754,11 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
   padding-block: var(--u2);
 }
 .generation-fields label { display: grid; gap: var(--u1); }
+.personal-model { display: grid; gap: 4px; min-width: 0; font-size: var(--fs-sm); }
+.personal-model strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--ink); }
+.model-billing { color: var(--ink-3); margin: 0 0 var(--u2); font-size: var(--fs-xs); line-height: 1.65; overflow-wrap: anywhere; }
 .generation-fields .wk-input { min-width: 0; font-size: var(--fs-sm); }
-.generation-fields > div { grid-column: 1 / -1; }
+.generation-fields > div:not(.personal-model) { grid-column: 1 / -1; }
 .generation-fields .chapter-mode { grid-column: 1 / -1; grid-template-columns: auto 1fr; align-items: center; column-gap: var(--u3); }
 .chapter-mode small { grid-column: 1 / -1; color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.6; }
 .context-budget { padding-block: var(--u1); }

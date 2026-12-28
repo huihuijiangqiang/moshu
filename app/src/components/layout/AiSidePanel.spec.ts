@@ -6,6 +6,7 @@ import AiSidePanel from './AiSidePanel.vue'
 import ChapterCheck from './ChapterCheck.vue'
 import { storyHooksApi } from '@/api/story-hooks'
 import { contentApi } from '@/api/content'
+import { modelConfigApi } from '@/api/model-config'
 import { generationDraftApi } from '@/api/generation'
 import * as generationApi from '@/api/generation'
 import { useCodexStore } from '@/stores/codex'
@@ -301,6 +302,25 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('shows personal model billing on both panels without a fictitious platform tier', async () => {
+    const config = await modelConfigApi.get()
+    vi.spyOn(modelConfigApi, 'get').mockResolvedValue({
+      ...config, configured: true, enabled: true, configId: 'config-1', revision: 2, model: 'writer-1'
+    })
+    const { wrapper } = await mountPanel()
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    expect(wrapper.get('.generation-settings').text()).toContain('个人模型')
+    expect(wrapper.get('.personal-model').text()).toContain('writer-1')
+    expect(wrapper.get('.model-billing').text()).toContain('站内不扣积分')
+    expect(wrapper.text()).not.toContain('模型档位')
+    vi.spyOn(generationApi.longGenerationApi, 'getPlan').mockRejectedValue(new Error('404'))
+    await wrapper.findAll('.wk-tab').find(button => button.text() === '长篇')!.trigger('click')
+    expect(wrapper.get('.long-generation-fields').text()).toContain('writer-1')
+    expect(wrapper.get('.model-billing').text()).toContain('按段计费')
+    expect(wrapper.text()).not.toContain('模型档位')
+    wrapper.unmount()
+  })
+
   it('uses the same author choices for preview and writing and clears the note on chapter change', async () => {
     const { wrapper, pinia } = await mountPanel()
     const store = useProjectStore(pinia)
@@ -385,6 +405,7 @@ describe('writing reference side panel', () => {
     })
     const previewSpy = vi.spyOn(generationApi, 'previewGeneration').mockResolvedValue({
       ...basePreview,
+      billing: { mode: 'platform', estimatedReservedCredits: 153 },
       tokenBudget: {
         ...basePreview.tokenBudget,
         mode: 'deep',
@@ -432,6 +453,7 @@ describe('writing reference side panel', () => {
     await flushPromises()
 
     expect(previewSpy).toHaveBeenLastCalledWith(expect.objectContaining({ contextMode: 'deep' }), expect.any(AbortSignal))
+    expect(wrapper.get('.assistant-generation .model-billing').text()).toContain('预计预留 153 积分')
     const region = wrapper.get('[role="region"]')
     expect(region.text()).toContain('上下文用量 · 深度')
     expect(region.text()).toContain('156,000 / 208,000')

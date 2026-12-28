@@ -37,6 +37,7 @@ export interface GenerationPreview {
   targetWords: number
   model: { id: string; tier: string }
   provider: { source: 'platform' | 'user'; configId: string | null }
+  billing?: { mode: 'platform' | 'user_key'; estimatedReservedCredits: number }
   tokenBudget: {
     total: number
     prompt: number
