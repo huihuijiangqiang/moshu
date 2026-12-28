@@ -543,6 +543,12 @@ def test_hook_checks_reject_neutral_objects_intentions_negatives_and_resolved_en
         assert hook["status"] == "author_review", ending
 
 
+def test_specific_question_about_unfamiliar_physical_evidence_is_distinct_from_a_generic_question():
+    clue = "石碑上只留了一道陌生的签名。"
+    assert extract_dramatic_fingerprint(clue + "这是谁刻的？")["hookType"] == "证据缺口"
+    assert extract_dramatic_fingerprint(clue + "天亮了吗？")["hookType"] == "单独问句"
+
+
 def test_choice_and_specific_loss_can_cross_a_sentence_even_before_midpoint():
     cases = [
         "她签下供词。\n她的行医执照被吊销。",
