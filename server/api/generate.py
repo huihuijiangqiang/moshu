@@ -156,6 +156,8 @@ class DraftContinueRequest(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
+    expected_billing: PlatformQuote | None = Field(None, alias="expectedBilling")
+
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
     stop_at_paragraph: bool = Field(False, alias="stopAtParagraph")
     model: Literal["basic", "advanced"] = "basic"
@@ -1504,19 +1506,43 @@ async def preview_generation_prompt(
 ):
     """Return the exact prompt package without model calls, reservations, or usage writes."""
     package = await _prepare_preview(request, user, db)
-    result = _preview_payload(package)
-    if package.billing_mode == "platform":
-        rates = await get_credit_rates(db)
-        price_class, held = generation_reservation_quote(
-            rates, model_tier=package.model_tier,
-            prompt_tokens=package.prompt_tokens, target_words=package.target_words,
-        )
-        result["billing"] = PlatformQuote(
-            rate_id=generation_rate_id(rates, price_class), estimated_reserved_credits=held,
-        ).model_dump(by_alias=True)
-    else:
-        result["billing"] = {"mode": "user_key", "estimatedReservedCredits": 0}
-    return result
+    return {**_preview_payload(package), "billing": await _billing_preview(db, package)}
+
+
+async def _billing_preview(db: AsyncSession, package: PromptPackage) -> dict:
+    if package.billing_mode != "platform":
+        return {"mode": "user_key", "estimatedReservedCredits": 0}
+    rates = await get_credit_rates(db)
+    price_class, held = generation_reservation_quote(
+        rates, model_tier=package.model_tier, prompt_tokens=package.prompt_tokens,
+        target_words=package.target_words,
+    )
+    return PlatformQuote(
+        rate_id=generation_rate_id(rates, price_class), estimated_reserved_credits=held,
+    ).model_dump(by_alias=True)
+
+
+async def _cost_preview(db: AsyncSession, package: PromptPackage) -> dict:
+    _enforce_generation_preflight(package)
+    return {
+        "chapterId": package.chapter.id,
+        "modelId": package.model_id,
+        "provider": package.route.binding.model_dump(by_alias=True),
+        "promptTokens": package.prompt_tokens,
+        "reservedOutput": package.context.policy.reserved_output_tokens,
+        "targetWords": package.target_words,
+        "billing": await _billing_preview(db, package),
+    }
+
+
+@router.post("/estimate")
+async def estimate_generation(
+    request: GenerationPreviewRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Price a prepared chapter or selection without returning manuscript context."""
+    return await _cost_preview(db, await _prepare_preview(request, user, db))
 
 
 @router.post("/chapter")
@@ -1768,15 +1794,9 @@ def _merge_continuation_content(prefix: str, generated: str) -> str:
     return left + right
 
 
-@router.post("/drafts/{draft_id}/continue")
-async def continue_draft(
-    draft_id: str,
-    request: DraftContinueRequest,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    gateway: GenerationGateway = Depends(get_generation_gateway),
-):
-    """Resume a failed draft without replacing the canonical chapter body."""
+async def _prepare_continuation(
+    draft_id: str, request: DraftContinueRequest, user: User, db: AsyncSession,
+) -> tuple[GenerationDraft, ChapterGenerationRequest, PromptPackage, dict]:
     draft = await _load_draft(draft_id, user, db)
     if draft.status != "failed" or not (draft.content_text or "").strip():
         raise HTTPException(
@@ -1816,17 +1836,39 @@ async def continue_draft(
     else:
         resumed = InlineGenerationRequest(chapter_id=draft.chapter_id, action="续写", **options)
     package = await _prepare(resumed, user, db, continuation_tail=tail)
+    return draft, resumed, package, {
+        "continuationOfDraftId": draft.id,
+        "continuationSourceHash": source_hash,
+        "continuationTailChars": len(tail),
+        "sourceBodyRev": body.rev if body is not None else 0,
+    }
+
+
+@router.post("/drafts/{draft_id}/continue/estimate")
+async def estimate_continuation(
+    draft_id: str,
+    request: DraftContinueRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Include the exact saved seam and chapter mode when quoting a continuation."""
+    _, _, package, _ = await _prepare_continuation(draft_id, request, user, db)
+    return await _cost_preview(db, package)
+
+
+@router.post("/drafts/{draft_id}/continue")
+async def continue_draft(
+    draft_id: str,
+    request: DraftContinueRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    gateway: GenerationGateway = Depends(get_generation_gateway),
+):
+    """Resume a failed draft without replacing the canonical chapter body."""
+    draft, resumed, package, continuation = await _prepare_continuation(draft_id, request, user, db)
     _enforce_generation_preflight(package)
     reservation = await _reserve(package, resumed, user, db)
-    summary = _request_summary(resumed)
-    summary.update(
-        {
-            "continuationOfDraftId": draft.id,
-            "continuationSourceHash": source_hash,
-            "continuationTailChars": len(tail),
-            "sourceBodyRev": body.rev if body is not None else 0,
-        }
-    )
+    summary = {**_request_summary(resumed), **continuation}
     return _generation_response(
         package,
         user,

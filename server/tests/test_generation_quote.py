@@ -1,0 +1,68 @@
+import pytest
+from sqlalchemy import select
+
+from api.generate import get_generation_gateway
+from db.models_admin import SystemSetting
+from db.models_usage import GenerationDraft, UsageLog
+from main import app
+from services.generation import StreamEvent
+
+
+@pytest.mark.parametrize("kind", ["chapter", "inline", "continue_chapter", "continue_inline"])
+async def test_lightweight_quote_and_charge_match_the_actual_task(
+    kind, async_db_session, app_client, auth_headers, seed_project,
+):
+    db = async_db_session
+    await seed_project()
+    headers = auth_headers("user_a")
+    content = "玻璃窗上有一行字。"
+    data = {"targetWords": 800, "instruction": "保留首句", "chapterId": "ch_a"}
+    destination = f"/generate/{kind}"
+    estimate = "/generate/estimate"
+    if kind.startswith("continue"):
+        db.add(GenerationDraft(
+            id="draft", user_id="user_a", project_id="proj_a", chapter_id="ch_a",
+            kind=kind.removeprefix("continue_"), status="failed", content_text=content,
+            generated_words=8, request_summary={"sourceBodyRev": 0, "chapterMode": "aftermath"},
+        ))
+        destination = "/generate/drafts/draft/continue"
+        estimate = destination + "/estimate"
+        data.pop("chapterId")
+    elif kind == "inline":
+        data.update(action="润色", selectedText=content, nearbyText="雨下得很大。")
+    await db.commit()
+
+    class Gateway:
+        packages = []
+
+        async def stream(self, package):
+            self.packages.append(package)
+            yield StreamEvent("chunk", text="她按住窗帘。")
+            yield StreamEvent("usage", usage={"prompt_tokens": 2_000_000, "completion_tokens": 4000})
+
+    gateway = Gateway()
+    app.dependency_overrides[get_generation_gateway] = lambda: gateway
+    try:
+        raw = await app_client.post(estimate, json=data, headers=headers)
+        assert raw.status_code == 200 and content not in raw.text and "保留首句" not in raw.text
+        quote = raw.json()
+        assert quote["chapterId"] == "ch_a" and quote["reservedOutput"] == 1440
+        assert quote["billing"]["mode"] == "platform"
+        assert not gateway.packages and await db.scalar(select(UsageLog)) is None
+        db.add(SystemSetting(key="credit_rates", value={"cached_percent": 90}))
+        await db.commit()
+        confirmed = dict(data, expectedProvider=quote["provider"], expectedBilling=quote["billing"])
+        refused = await app_client.post(destination, headers=headers, json=confirmed)
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "GENERATION_QUOTE_CHANGED"
+        assert not gateway.packages and await db.scalar(select(UsageLog)) is None
+        new = (await app_client.post(estimate, json=data, headers=headers)).json()
+        result = await app_client.post(destination, headers=headers, json={**confirmed, "expectedBilling": new["billing"]})
+        assert result.status_code == 200 and "[DONE]" in result.text
+        package, = gateway.packages
+        assert package.prompt_tokens == new["promptTokens"]
+        if kind.startswith("continue"):
+            assert content in package.messages[1]["content"]
+        log, = (await db.scalars(select(UsageLog))).all()
+        assert log.credits == new["billing"]["estimatedReservedCredits"] and log.detail["quoted"]
+    finally:
+        app.dependency_overrides.pop(get_generation_gateway, None)
