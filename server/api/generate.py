@@ -8,6 +8,7 @@ import json
 import re
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -73,6 +74,7 @@ from services.long_generation_executor import (
 from services.long_generation_runner import LONG_SEGMENT_LEASE_SECONDS
 from services.model_catalog import CODING_PLAN_MODELS
 from services.model_configs import ModelBinding, active_user_generation_route, current_model_binding
+from services.prose_length import ParagraphStop, chapter_length_report
 from services.provenance import PROVENANCE_ALGORITHM, generated_paragraph_hashes
 from services.usage import (
     GenerationPriceChanged,
@@ -99,6 +101,7 @@ class ChapterGenerationRequest(BaseModel):
     expected_billing: PlatformQuote | None = Field(None, alias="expectedBilling")
     chapter_id: str = Field(alias="chapterId", min_length=1, max_length=32)
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
+    stop_at_paragraph: bool = Field(False, alias="stopAtParagraph")
     model: Literal["basic", "advanced"] = "basic"
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
     expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
@@ -124,6 +127,7 @@ class GenerationPreviewRequest(BaseModel):
 
     chapter_id: str = Field(alias="chapterId", min_length=1, max_length=32)
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
+    stop_at_paragraph: bool = Field(False, alias="stopAtParagraph")
     model: Literal["basic", "advanced"] = "basic"
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
     expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
@@ -153,6 +157,7 @@ class DraftContinueRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     target_words: int = Field(alias="targetWords", ge=200, le=20000)
+    stop_at_paragraph: bool = Field(False, alias="stopAtParagraph")
     model: Literal["basic", "advanced"] = "basic"
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
     expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
@@ -596,6 +601,9 @@ def _generation_response(
         checkpoint_length = 0
         source_body = await db.scalar(select(ChapterBody).where(ChapterBody.chapter_id == chapter_id))
         draft_summary = dict(request_summary)
+        stop = ParagraphStop(package.target_words) if draft_summary.get("stopAtParagraph") else None
+        if initial_content and package.task == "chapter":
+            draft_summary["prefixWords"] = count_generated_words(initial_content)
         # ``0`` is the immutable empty-body revision. It lets continuation
         # detect a body created after the candidate started.
         draft_summary.setdefault("sourceBodyRev", source_body.rev if source_body is not None else 0)
@@ -644,23 +652,29 @@ def _generation_response(
                     "contextStats": package.layer_report.get("context", {}),
                 }
             )
-            async for event in retryable_stream(gateway, package):
-                if event.type == "chunk":
-                    chunks.append(event.text)
-                    generated_length += len(event.text)
-                    yield _sse({"type": "chunk", "text": event.text})
-                    if generated_length - checkpoint_length >= 1000:
-                        prose = _merge_continuation_content(initial_content, "".join(chunks))
-                        draft.content_text = prose
-                        draft.generated_words = count_generated_words(prose)
-                        await db.commit()
-                        checkpoint_length = generated_length
-                elif event.usage:
-                    usage = event.usage
+            async with aclosing(retryable_stream(gateway, package)) as stream:
+                async for event in stream:
+                    if event.usage:
+                        usage.update(event.usage)
+                    if event.type == "chunk":
+                        chunks.append(event.text)
+                        generated_length += len(event.text)
+                        yield _sse({"type": "chunk", "text": event.text})
+                        if stop and stop.feed(event.text):
+                            # Retain the entire last packet. Any extra paragraphs
+                            # remain reversible decisions in the candidate.
+                            draft.request_summary = {**draft_summary, "paragraphStop": True}
+                            break
+                        if generated_length - checkpoint_length >= 1000:
+                            prose = _merge_continuation_content(initial_content, "".join(chunks))
+                            draft.content_text = prose
+                            draft.generated_words = count_generated_words(prose)
+                            await db.commit()
+                            checkpoint_length = generated_length
 
             generated_prose = "".join(chunks)
             prose = _merge_continuation_content(initial_content, generated_prose)
-            draft_quality = assess_draft_coverage(package.assessment_coverage, prose)
+            draft_quality = _assess_candidate(package.assessment_coverage, prose, draft.request_summary)
             measured = measure_generation(package, usage, generated_prose)
             completion_tokens = measured.completion_tokens
             prompt_tokens = measured.prompt_tokens
@@ -725,6 +739,7 @@ def _generation_response(
                     "runId": run.id,
                     "draftId": draft.id,
                     "generatedWords": run.generated_words,
+                    "paragraphStop": bool(stop and stop.stopped),
                     **({"mergedContent": prose} if initial_content else {}),
                     "usage": {
                         "promptTokens": prompt_tokens,
@@ -1543,8 +1558,11 @@ def _request_summary(request: ChapterGenerationRequest) -> dict:
         summary["instruction"] = request.instruction.strip()
     if isinstance(request, InlineGenerationRequest):
         summary["action"] = request.action
-    elif request.chapter_mode != "serial":
-        summary["chapterMode"] = request.chapter_mode
+    else:
+        if request.chapter_mode != "serial":
+            summary["chapterMode"] = request.chapter_mode
+        if request.stop_at_paragraph:
+            summary["stopAtParagraph"] = True
     return summary
 
 
@@ -1621,6 +1639,16 @@ def _draft_payload(
         payload["content"] = accepted_content if draft.status == "accepted" and has_review else content
         payload["segments"] = segments
         payload["coverage"] = coverage
+        target = public_summary.get("targetWords")
+        prefix = public_summary.get("prefixWords", 0)
+        if (
+            draft.kind == "chapter" and type(target) is int and target > 0
+            and type(prefix) is int and prefix >= 0
+            and ("continuationOfDraftId" not in public_summary or "prefixWords" in public_summary)
+        ):
+            payload["length"] = chapter_length_report(
+                segments, target + prefix, stopped=bool(public_summary.get("paragraphStop")),
+            )
     return payload
 
 
@@ -1642,9 +1670,28 @@ async def _draft_coverage(db: AsyncSession, draft: GenerationDraft) -> dict | No
         )
     if not isinstance(raw, dict):
         return None
-    return assess_draft_coverage(
-        {**raw, "continuityReference": run.layer_report.get("continuityReference")}, review_content,
+    return _assess_candidate(
+        {**raw, "continuityReference": run.layer_report.get("continuityReference")},
+        review_content, draft.request_summary or {},
     )
+
+
+def _assess_candidate(coverage: dict, prose: str, metadata: dict) -> dict | None:
+    report = assess_draft_coverage(coverage, prose)
+    if not report or not metadata.get("paragraphStop"):
+        return report
+    report["checks"].append({
+        "id": "quality.paragraph_stop", "checkType": "quality", "sourceType": "quality",
+        "sourceId": None, "label": "段末停笔", "status": "author_review", "severity": "warning",
+        "message": "到达篇幅目标后已停止接收。请核对结尾与最后一段，已收到的文字全部保留在候选中。",
+        "expected": [], "evidence": [],
+    })
+    report["status"] = "needs_attention"
+    summary = report["summary"]
+    summary["attention"] += 1
+    summary["total"] += 1
+    summary["message"] = f"候选已核对，{summary['attention']} 项需要作者确认，含段末停笔。"
+    return report
 
 
 def _quality_review_checks(coverage: dict | None) -> list[dict]:
@@ -1901,7 +1948,7 @@ async def accept_draft(
             status_code=409,
             detail={
                 "code": "DRAFT_QUALITY_REVIEW_REQUIRED",
-                "message": "候选存在转折、钩子或叙事张力风险，请先逐段审阅后再放入正文。",
+                "message": "候选有待核对的内容，请先逐段审阅后再放入正文。",
                 "checks": [
                     {
                         "id": check.get("id"),

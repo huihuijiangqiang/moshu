@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from memory.tokenizer import tokenizer
+from services.prose_length import count_generated_words
 
 
 @dataclass
@@ -19,12 +20,16 @@ class GenerationUsage:
     source: Literal["reported", "estimated", "unknown"]
     attempts: int
     output_limit: int | None
+    target_words: int | None = None
+    generated_words: int = 0
 
     @property
     def detail(self) -> dict[str, Any]:
         # Never store the response object, provider error, credentials or text.
         return {
             "usage_source": self.source,
+            "target_words": self.target_words,
+            "generated_words": self.generated_words,
             "output_limit": self.output_limit,
             "over_output_limit": (
                 self.source == "reported" and self.output_limit is not None
@@ -57,4 +62,6 @@ def measure_generation(package: Any, usage: dict, generated_text: str) -> Genera
         source=source,
         attempts=max(1, getattr(getattr(package, "attempts", None), "count", 0)),
         output_limit=getattr(policy, "reserved_output_tokens", None),
+        target_words=getattr(package, "target_words", None),
+        generated_words=count_generated_words(generated_text),
     )

@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from services.prose_length import count_generated_words
+
 MAX_LONG_WORDS = 1_000_000
 MIN_SEGMENT_WORDS = 800
 DEFAULT_SEGMENT_WORDS = 2_400
@@ -176,8 +178,7 @@ def validate_segment_output(
 ) -> SegmentCheck:
     """Hard-gate malformed segments before they can be merged into a chapter."""
     content = (text or "").strip()
-    # CJK chars and latin words match the application's billing counter.
-    count = len(re.findall(r"[\u3400-\u9fff]", content)) + len(re.findall(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*", content))
+    count = count_generated_words(content)
     checks: list[dict[str, Any]] = []
     checks.append({"id": "non_empty", "ok": bool(content), "message": "段落不能为空"})
     checks.append({"id": "length", "ok": int(target_words * min_ratio) <= count <= int(target_words * max_ratio), "actual": count, "target": target_words})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal, Optional
 
@@ -48,6 +49,7 @@ from services.prompt_security import (
     untrusted_json_block,
     untrusted_text_block,
 )
+from services.prose_length import count_generated_words as count_generated_words
 from services.retrieval import ConsistencyRetrieval
 from services.temporal_anchor import format_temporal_anchor
 from services.writing_skills import (
@@ -189,13 +191,6 @@ def _reference_block(source: str, content: str) -> str:
     return untrusted_text_block(source, content, tag="reference_data")
 
 
-def count_generated_words(text: str) -> int:
-    """Count CJK characters plus whitespace-delimited latin words."""
-    cjk = len(re.findall(r"[\u3400-\u9fff]", text))
-    latin = len(re.findall(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*", text))
-    return cjk + latin
-
-
 PROVIDER_MESSAGES = {
     "authentication_failed": "模型服务拒绝访问，请检查密钥和模型权限。",
     "endpoint_unavailable": "请检查模型服务地址、协议及模型名称。",
@@ -262,6 +257,7 @@ class GenerationService:
         context_mode: ContextMode = "smart",
         generation_scope: Literal["chapter", "segment"] = "chapter",
         segment_author_note: str = "",
+        stop_at_paragraph: bool = False,
         continuation_tail: str = "",
         chapter_mode: Literal["serial", "aftermath", "finale"] = "serial",
     ) -> PromptPackage:
@@ -519,6 +515,15 @@ class GenerationService:
                 current_instruction += (
                     "\n\n选区附近正文（只作衔接参考）：\n"
                     + _reference_block("nearby_text", nearby_text)
+                )
+        if task == "chapter":
+            coverage["targetWords"] = target_words
+            coverage["stopAtParagraph"] = stop_at_paragraph
+            if stop_at_paragraph:
+                current_instruction += (
+                    f"达到{target_words}字后系统会在完整段落处停笔。约{int(target_words * 0.8)}字时"
+                    "应进入本次任务的收束，把关键结果写在目标以内。篇幅紧张时压缩铺垫和重复对话，"
+                    "不要删掉章纲中的决定及其后果。汉字逐字计，英文和数字按词计，标点不计。"
                 )
         # Chapter generation needs the same author intent as inline edits. Keep
         # it in its escaped user-level boundary, never in reference or system data.
@@ -929,10 +934,11 @@ async def retryable_stream(
         if isinstance(package, PromptPackage):
             package.attempts.count += 1
         try:
-            async for event in gateway.stream(package):
-                if event.type == "chunk" or event.usage:
-                    emitted = True
-                yield event
+            async with aclosing(gateway.stream(package)) as stream:
+                async for event in stream:
+                    if event.type == "chunk" or event.usage:
+                        emitted = True
+                    yield event
             return
         except GenerationProviderError as exc:
             if emitted or not exc.retryable or attempt >= retries:

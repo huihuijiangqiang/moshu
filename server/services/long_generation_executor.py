@@ -23,6 +23,7 @@ from services.long_generation import (
     SegmentCheck,
     validate_segment_output,
 )
+from services.prose_length import count_generated_words as _word_count
 
 # Plans created before the 1.40 tolerance was introduced persisted the old
 # default in their manifest.  Upgrade only that exact legacy default; an
@@ -131,13 +132,6 @@ def _utc_storage_timestamp(value: datetime) -> datetime:
     """
 
     return _utc(value).replace(tzinfo=None)
-
-
-def _word_count(text: str) -> int:
-    # Keep this local to avoid importing the network-facing generation module.
-    import re
-
-    return len(re.findall(r"[\u3400-\u9fff]", text)) + len(re.findall(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*", text))
 
 
 def _require_active_lease(row: GenerationSegment, lease_revision: int) -> None:
