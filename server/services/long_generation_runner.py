@@ -36,6 +36,7 @@ from services.long_generation_executor import (
 )
 from services.model_catalog import CODING_PLAN_MODELS
 from services.model_configs import active_user_generation_route
+from services.project_permissions import ProjectPermission, job_permitted
 from services.prompt_security import untrusted_json_block, untrusted_text_block
 from services.provenance import PROVENANCE_ALGORITHM, generated_paragraph_hashes
 from services.usage import (
@@ -106,6 +107,30 @@ async def execute_long_segment(
     segment, chapter, project = await _load_scope(db, segment_id)
     if segment.status != "running" or segment.revision != lease_revision or segment.lease_owner != lease_owner:
         raise SegmentLeaseLostError("segment lease is no longer active")
+
+    async def permission_lost(reservation: UsageReservation | None = None) -> bool:
+        if await job_permitted(
+            db,
+            user_id=user_id,
+            project_id=segment.project_id,
+            permission=ProjectPermission.GENERATE,
+            chapter_id=segment.chapter_id,
+        ):
+            return False
+        if reservation is not None:
+            await release_reservation(db, reservation, reason="generation_access_revoked")
+        await fail_segment(
+            db, segment_id, lease_revision=lease_revision, lease_owner=lease_owner,
+            error_code="generation_access_revoked",
+        )
+        await db.commit()
+        return True
+
+    # Preparation may itself call an embedding service. Authorize both sides
+    # of that potentially slow operation, including personal-key requests.
+    denied = {"status": "failed", "errorCode": "generation_access_revoked", "credits": 0}
+    if await permission_lost():
+        return denied
 
     manifest = dict(segment.context_manifest or {})
     previous_rows = list(
@@ -257,6 +282,8 @@ async def execute_long_segment(
                 target_words=remaining_target_words,
             )
 
+        if await permission_lost(reservation):
+            return denied
         async for event in retryable_stream(GenerationGateway(), package):
             if event.type == "chunk":
                 content = _append_stream(content, event.text)

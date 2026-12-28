@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
+from db.models_core import User
 from db.models_long_generation import GenerationSegment
 from db.models_usage import GenerationRun
 from services.generation import count_generated_words
@@ -249,3 +250,56 @@ async def test_execute_long_segment_accepts_a_complete_checkpoint_without_regene
     row = await async_db_session.get(GenerationSegment, segment.id)
     assert row is not None and row.status == "ready"
     assert row.generated_words == result["generatedWords"]
+
+
+@pytest.mark.parametrize("when", ["queued", "reserved"])
+async def test_worker_rechecks_authorization_and_preserves_existing_prose(
+    async_db_session, seed_project, monkeypatch, when,
+):
+    from unittest.mock import AsyncMock
+
+    db = async_db_session
+    await seed_project(user_id="writer", project_id="book", chapter_ids=("scene",))
+    user = await db.get(User, "writer")
+    user.is_active = when != "queued"
+    segment = GenerationSegment(
+        id="part", project_id="book", chapter_id="scene", segment_index=0,
+        target_words=800, content_text="初稿片段。", revision=1, status="running",
+        lease_owner="worker", lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        heartbeat_at=datetime.now(UTC), context_manifest={},
+    )
+    db.add(segment)
+    await db.commit()
+
+    prepare = AsyncMock(return_value=SimpleNamespace(
+        route=SimpleNamespace(source="platform"), model_id="story", model_tier="main",
+        prompt_tokens=1200, messages=[{"role": "user", "content": "test"}], preflight={"blocking": False},
+    ))
+    reservation = UsageReservation(log_id=1, reserved_credits=20)
+
+    async def revoke_during_reservation(db, **kwargs):
+        user.is_active = False
+        await db.commit()
+        return reservation
+
+    release = AsyncMock()
+    monkeypatch.setattr("services.long_generation_runner.GenerationService.prepare", prepare)
+    monkeypatch.setattr("services.long_generation_runner.reserve_generation", revoke_during_reservation)
+    monkeypatch.setattr("services.long_generation_runner.release_reservation", release)
+    monkeypatch.setattr(
+        "services.long_generation_runner.retryable_stream",
+        lambda *_: pytest.fail("a revoked job must never call the gateway"),
+    )
+    result = await execute_long_segment(
+        db, segment_id=segment.id, user_id=user.id, lease_owner="worker",
+        lease_revision=1, options=LongSegmentOptions(),
+    )
+    assert result == {"status": "failed", "errorCode": "generation_access_revoked", "credits": 0}
+    assert segment.content_text == "初稿片段。"
+    assert segment.status == "failed" and segment.lease_owner is None
+    assert await db.scalar(select(GenerationRun)) is None
+    if when == "reserved":
+        release.assert_awaited_once_with(db, reservation, reason="generation_access_revoked")
+    else:
+        prepare.assert_not_awaited()
+        release.assert_not_awaited()
