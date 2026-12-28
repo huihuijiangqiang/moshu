@@ -213,6 +213,10 @@ def provider_error_detail(response: httpx.Response, body: bytes) -> str:
     return generation_failure_message(provider_http_code(response.status_code))
 
 
+def platform_generation_tier(model: str) -> str:
+    return "premium" if model == "advanced" else settings.generation_gateway_tier
+
+
 class GenerationService:
     def __init__(self, db: AsyncSession, *, assembler: Optional[ContextAssembler] = None):
         self.db = db
@@ -244,7 +248,7 @@ class GenerationService:
     ) -> PromptPackage:
         segment_mode = generation_scope == "segment"
         task = "segment" if segment_mode else TASK_MAP.get(action or "", "chapter")
-        tier = "premium" if model == "advanced" else settings.generation_gateway_tier
+        tier = platform_generation_tier(model)
         resolved_route = route or GenerationRoute(
             source="platform",
             endpoint=settings.gateway_url(tier),

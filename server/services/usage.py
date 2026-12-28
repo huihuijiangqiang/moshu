@@ -210,11 +210,15 @@ async def _release_expired_reservations(
         log.detail = {**(log.detail or {}), "release_reason": "reservation_expired"}
 
 
+def generation_price_class(model_tier: str) -> str:
+    return "advanced" if model_tier == "premium" else "basic"
+
+
 def generation_reservation_quote(
     rates: dict[str, int], *, model_tier: str, prompt_tokens: int, target_words: int
 ) -> tuple[str, int]:
     """Return the class and maximum credit hold, without consuming any balance."""
-    price_class = "advanced" if model_tier == "premium" else "basic"
+    price_class = generation_price_class(model_tier)
     max_completion_tokens = min(32_000, max(800, int(target_words * 1.8)))
     return price_class, calculate_credits(
         rates,

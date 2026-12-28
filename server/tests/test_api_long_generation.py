@@ -454,6 +454,12 @@ async def test_queue_long_segment_claims_and_persists_worker_options(
     assert mismatch.json()["detail"]["code"] == "MODEL_CONFIG_CHANGED"
     assert sent == {}
     assert (await async_db_session.get(GenerationSegment, segment_id)).status == "pending"
+    changed = await app_client.post(
+        f"/generate/long-segments/{segment_id}/generate", headers=headers,
+        json={"expectedRateId": "0" * 64},
+    )
+    assert changed.status_code == 409 and changed.json()["detail"]["code"] == "GENERATION_QUOTE_CHANGED"
+    assert sent == {} and (await async_db_session.get(GenerationSegment, segment_id)).status == "pending"
     queued = await app_client.post(
         f"/generate/long-segments/{segment_id}/generate",
         headers=headers,
@@ -476,5 +482,7 @@ async def test_queue_long_segment_claims_and_persists_worker_options(
     assert row.context_manifest["generationRequest"]["contextMode"] == "deep"
     assert row.context_manifest["generationRequest"]["instruction"]
     assert row.context_manifest["generationRequest"]["expectedProvider"]["modelId"] == "doubao-seed-2.1-turbo"
+    assert len(queued.json()["rateId"]) == 64
+    assert row.context_manifest["generationRequest"]["expectedRateId"] == queued.json()["rateId"]
     assert "generationRequest" not in queued.json()["manifest"]
     assert "让本段在结尾产生可见局面变化" not in queued.text

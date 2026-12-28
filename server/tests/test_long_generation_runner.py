@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from db.models_core import User
 from db.models_long_generation import GenerationSegment
-from db.models_usage import GenerationRun
+from db.models_usage import GenerationRun, UsageLog
 from services.generation import count_generated_words
 from services.long_generation_runner import LongSegmentOptions, _append_stream, execute_long_segment
 from services.model_configs import ModelBinding
@@ -363,3 +363,92 @@ async def test_worker_preserves_checkpoint_and_releases_lease_if_model_changes(
     else:
         reserve.assert_not_awaited()
         release.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["reprice", "insufficient", "personal", "revision", "revoked_after_reserve"])
+async def test_long_queue_uses_real_billing_and_personal_config_revisions(
+    app_client, async_db_session, seed_project, auth_headers, monkeypatch, case,
+):
+    """Exercise the queue, database lease, account routes and ledger together. No external calls."""
+    from services import long_generation_runner as runner
+    from db.models_admin import SystemSetting
+
+    db = async_db_session
+    await seed_project()
+    author = await db.get(User, "user_a")
+    author.quota_remaining = 0 if case == "insufficient" else 1000
+    await db.commit()
+    headers = auth_headers("user_a")
+    personal = case in {"personal", "revision"}
+    if personal:
+        form = {"providerName": "写作", "baseUrl": "https://example.org/v1", "model": "author-model",
+                "apiKey": "test-only-credential", "enabled": True, "revision": 0}
+        created = (await app_client.put("/account/model-config", headers=headers, json=form)).json()
+        assert created["revision"] == 1
+    plan = await app_client.post("/generate/long-plan", headers=headers, json={
+        "chapterId": "ch_a", "targetWords": 800, "segmentWords": 800,
+    })
+    segment_id = plan.json()["segments"][0]["id"]
+    jobs = []
+
+    def send_task(name, *, args, retry):
+        jobs.append(args)
+        return SimpleNamespace(id="one")
+
+    monkeypatch.setattr("api.generate.celery_app.send_task", send_task)
+    queued = await app_client.post(f"/generate/long-segments/{segment_id}/generate", headers=headers, json={})
+    assert queued.status_code == 200 and len(jobs) == 1
+    assert ("rateId" in queued.json()) is not personal
+    if case == "reprice":
+        db.add(SystemSetting(key="credit_rates", value={"basic_input": 98, "advanced_input": 98}))
+        await db.commit()
+    if case == "revision":
+        revised = (await app_client.put("/account/model-config", headers=headers, json={**form, "revision": 1})).json()
+        assert revised["revision"] == 2 and revised["configId"] == created["configId"]
+        assert revised["model"] == created["model"]
+    if case == "revoked_after_reserve":
+        # Change the actual account after a real hold, before worker authorization.
+        reserve = runner.reserve_generation
+
+        async def revoke_after_hold(conn, **kwargs):
+            held = await reserve(conn, **kwargs)
+            user = await conn.get(User, "user_a")
+            user.is_active = False
+            await conn.commit()
+            return held
+
+        monkeypatch.setattr(runner, "reserve_generation", revoke_after_hold)
+
+    async def stream(_gateway, package):
+        assert case == "personal"
+        assert package.route.source == "user" and package.model_id == "author-model"
+        yield SimpleNamespace(type="chunk", text="她放下套筒，听见门外有两个人在低声说话。\n" * 42)
+        yield SimpleNamespace(type="usage", usage={"prompt_tokens": 458, "completion_tokens": 912})
+
+    monkeypatch.setattr(runner, "retryable_stream", stream)
+    _, author_id, rev, owner = jobs[0]
+    result = await execute_long_segment(
+        db, segment_id=segment_id, user_id=author_id, lease_owner=owner,
+        lease_revision=rev, options=LongSegmentOptions(),
+    )
+    segment = await db.get(GenerationSegment, segment_id, populate_existing=True)
+    assert segment.lease_owner is None and result["credits"] == 0
+    author = await db.get(User, "user_a", populate_existing=True)
+    assert author.quota_remaining == (0 if case == "insufficient" else 1000)
+    logs = (await db.scalars(select(UsageLog))).all()
+    if case == "personal":
+        assert result["status"] == "ready" and result["runId"] == segment.run_id
+        assert len(logs) == 1 and logs[0].status == "completed"
+        assert logs[0].reserved_credits == logs[0].credits == 0
+        assert logs[0].detail == {"billing_mode": "user_key", "model_config_id": created["configId"]}
+        assert (logs[0].prompt_tokens, logs[0].completion_tokens) == (458, 912)
+        return
+    error = {"reprice": "generation_quote_changed", "insufficient": "insufficient_credits",
+             "revision": "model_config_changed", "revoked_after_reserve": "generation_access_revoked"}[case]
+    assert segment.status == "failed" and segment.error_code == result["errorCode"] == error
+    assert await db.scalar(select(GenerationRun)) is None
+    if case == "revoked_after_reserve":
+        assert len(logs) == 1 and logs[0].status == "released" and logs[0].reserved_credits > 0
+        assert logs[0].credits == 0 and logs[0].detail["release_reason"] == error
+    else:
+        assert logs == []

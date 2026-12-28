@@ -39,6 +39,7 @@ from services.generation import (
     GenerationService,
     PromptPackage,
     count_generated_words,
+    platform_generation_tier,
     retryable_stream,
 )
 from services.generation_coverage import assess_draft_coverage
@@ -75,6 +76,7 @@ from services.usage import (
     InsufficientCreditsError,
     PlatformQuote,
     UsageReservation,
+    generation_price_class,
     generation_rate_id,
     generation_reservation_quote,
     get_credit_rates,
@@ -227,6 +229,7 @@ class LongSegmentGenerateRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     model: Literal["basic", "advanced"] = "basic"
+    expected_rate_id: str | None = Field(None, alias="expectedRateId", pattern="^[0-9a-f]{64}$")
     provider_model: str | None = Field(None, alias="modelId", min_length=1, max_length=200)
     expected_provider: ModelBinding | None = Field(None, alias="expectedProvider")
     use_style_profile: bool = Field(True, alias="useStyleProfile")
@@ -940,6 +943,15 @@ async def queue_long_generation_segment(
         })
     if payload.provider_model and payload.provider_model not in {str(item["id"]) for item in CODING_PLAN_MODELS}:
         raise HTTPException(status_code=422, detail={"code": "MODEL_NOT_ALLOWED", "message": "模型不在已验证的模型目录中。"})
+    rate_id = None
+    if binding.source == "platform":
+        price_class = generation_price_class(platform_generation_tier(payload.model))
+        rate_id = generation_rate_id(await get_credit_rates(db), price_class)
+    if payload.expected_rate_id is not None and payload.expected_rate_id != rate_id:
+        raise HTTPException(status_code=409, detail={
+            "code": "GENERATION_QUOTE_CHANGED",
+            "message": "费率已变化，已暂停连写。本段尚未排队，请核对费用后继续。",
+        })
     owner = f"long:{user.id}:{uuid.uuid4().hex[:16]}"
     try:
         claim = await claim_segment(
@@ -951,6 +963,7 @@ async def queue_long_generation_segment(
         manifest = dict(segment.context_manifest or {})
         manifest["generationRequest"] = {
             "expectedProvider": binding.model_dump(by_alias=True),
+            **({"expectedRateId": rate_id} if rate_id else {}),
             "model": payload.model,
             "providerModel": payload.provider_model,
             "useStyleProfile": payload.use_style_profile,
@@ -988,6 +1001,8 @@ async def queue_long_generation_segment(
     row = await db.get(GenerationSegment, segment_id)
     payload_out = _segment_payload(row or segment)
     payload_out["taskId"] = task.id
+    if rate_id:
+        payload_out["rateId"] = rate_id
     return payload_out
 
 

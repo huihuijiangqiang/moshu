@@ -40,6 +40,8 @@ from services.project_permissions import ProjectPermission, job_permitted
 from services.prompt_security import untrusted_json_block, untrusted_text_block
 from services.provenance import PROVENANCE_ALGORITHM, generated_paragraph_hashes
 from services.usage import (
+    GenerationPriceChanged,
+    InsufficientCreditsError,
     UsageReservation,
     record_user_key_generation,
     release_reservation,
@@ -213,6 +215,7 @@ async def execute_long_segment(
 
     original = manifest.get("generationRequest") or {}
     expected = original.get("expectedProvider") if isinstance(original, dict) else None
+    rate_id = original.get("expectedRateId") if isinstance(original, dict) else None
     try:
         binding = await current_model_binding(db, user_id=user_id, provider_model=options.provider_model)
         if expected is not None and not ModelBinding.model_validate(expected).matches(binding):
@@ -248,6 +251,7 @@ async def execute_long_segment(
         return await stop("generation_preparation_failed")
     manifest["generationRequest"] = {
         "expectedProvider": binding.model_dump(by_alias=True),
+        **({"expectedRateId": rate_id} if rate_id else {}),
         "model": options.model,
         "providerModel": options.provider_model,
         "contextMode": options.context_mode,
@@ -285,6 +289,7 @@ async def execute_long_segment(
                 model_tier=package.model_tier,
                 prompt_tokens=package.prompt_tokens,
                 target_words=remaining_target_words,
+                expected_rate_id=rate_id,
             )
 
         if not await permitted():
@@ -394,6 +399,10 @@ async def execute_long_segment(
             "runId": run.id,
             "checkpointHash": final_checkpoint.checkpoint_hash,
         }
+    except GenerationPriceChanged:
+        return await stop("generation_quote_changed")
+    except InsufficientCreditsError:
+        return await stop("insufficient_credits")
     except Exception as error:
         await db.rollback()
         if reservation is not None:
