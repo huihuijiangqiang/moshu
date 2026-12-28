@@ -375,6 +375,8 @@ class ContextAssembler:
         requirements: list[dict] = []
         input_checks: list[dict] = []
         retrieval_nodes: list[str] = []
+        # Series-wide positioning informs retrieval, not the scene type of every chapter.
+        scene_nodes: list[str] = []
 
         if positioning is None:
             input_checks.append(
@@ -532,6 +534,7 @@ class ContextAssembler:
                     if value:
                         lines.append(f"- {label}：{value}")
                         retrieval_nodes.append(value[:800])
+                        scene_nodes.append(value[:800])
                         requirements.append(
                             {
                                 "id": f"scene.{scene.id}.{attr}",
@@ -661,7 +664,7 @@ class ContextAssembler:
                 "inputChecks": input_checks,
                 "requirements": requirements,
                 "retrievalNodes": bounded_nodes,
-                "skillNodes": bounded_nodes,
+                "skillNodes": ["\n".join(scene_nodes)[:6000]] if scene_nodes else [],
             },
         )
 

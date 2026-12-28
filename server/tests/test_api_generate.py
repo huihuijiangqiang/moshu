@@ -454,7 +454,7 @@ async def test_positioning_and_scene_coverage_share_preview_generation_and_draft
                 tags=["穿越", "种田"],
                 protagonist_dilemma="必须隐藏来历并取得村民信任",
                 first_payoff="第一茬青谷增产",
-                long_term_arc="建立不受粮商盘剥的新秩序",
+                long_term_arc="将来应对派系争斗与战争，建立不受粮商盘剥的新秩序",
                 revision=1,
                 status="active",
             ),

@@ -102,8 +102,8 @@ def test_skill_selection_combines_genre_task_and_scene_in_stable_order():
     assert selection.ids == [
         "base.novel.zh",
         "genre.farming",
+        "genre.female-lead",
         "genre.historical",
-        "genre.romance",
         "craft.dramatic-motion",
         "task.chapter",
         "scene.negotiation",
@@ -126,6 +126,17 @@ def test_inline_author_style_skill_is_selected():
 
     assert "task.author-style" in selection.ids
     assert selection.ids[-1] == "scene.general"
+
+
+def test_female_audience_does_not_add_a_romance_or_turn_a_reference_to_war_into_combat():
+    ice = select_writing_skills(
+        genre="女频 · 星际机甲 · 战争", task="chapter", chapter_mode="aftermath",
+        outline=["她们试着从冰层下拿回一箱战前的食物"],
+    )
+    assert "genre.romance" not in ice.ids and "scene.combat" not in ice.ids
+    assert {"genre.female-lead", "genre.science-fiction", "task.aftermath"} <= set(ice.ids)
+    love = select_writing_skills(genre="女频 · 言情", task="chapter", outline=["一次近战"])
+    assert {"genre.romance", "scene.combat"} <= set(love.ids)
 
 
 def test_science_fiction_preserves_runtime_constraints_on_resumption():

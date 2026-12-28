@@ -672,6 +672,10 @@ const previewContextStats = computed(() => {
 
 const SKILL_LABELS: Record<string, string> = {
   'base.novel.zh': '中文小说', 'craft.dramatic-motion': '冲突与转折', 'task.chapter': '整章创作',
+  'task.segment': '长篇分段', 'task.resume-chapter': '断点续写', 'task.continue': '续写',
+  'task.aftermath': '事件余波', 'task.finale': '全书终章', 'task.expand': '扩写',
+  'task.polish': '润色', 'task.rewrite-tone': '改写语气', 'task.author-style': '作者风格',
+  'task.naturalize': '自然化改写', 'genre.female-lead': '女性角色', 'genre.science-fiction': '科幻',
   'genre.farming': '种田经营', 'genre.romance': '言情', 'genre.mystery': '悬疑',
   'genre.fantasy': '幻想冒险', 'genre.historical': '历史',
   'scene.political': '权谋', 'scene.relationship': '情感关系', 'scene.negotiation': '谈判',

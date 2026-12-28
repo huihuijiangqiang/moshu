@@ -406,6 +406,7 @@ describe('writing reference side panel', () => {
     const previewSpy = vi.spyOn(generationApi, 'previewGeneration').mockResolvedValue({
       ...basePreview,
       billing: { mode: 'platform', estimatedReservedCredits: 153 },
+      skills: ['genre.science-fiction', 'task.aftermath'].map(id => ({ id, category: 'task', priority: 20, version: '1' })),
       tokenBudget: {
         ...basePreview.tokenBudget,
         mode: 'deep',
@@ -454,6 +455,7 @@ describe('writing reference side panel', () => {
 
     expect(previewSpy).toHaveBeenLastCalledWith(expect.objectContaining({ contextMode: 'deep' }), expect.any(AbortSignal))
     expect(wrapper.get('.assistant-generation .model-billing').text()).toContain('预计预留 153 积分')
+    expect(wrapper.findAll('.prompt-skill').map(skill => skill.text())).toEqual(['科幻', '事件余波'])
     const region = wrapper.get('[role="region"]')
     expect(region.text()).toContain('上下文用量 · 深度')
     expect(region.text()).toContain('156,000 / 208,000')
