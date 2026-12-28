@@ -951,6 +951,26 @@ Valid object_type values: scalar, entity, location, ability, timestamp
 Valid polarity values: positive, negative
 Valid certainty values: explicit, inferred, uncertain
 
+CONTINUITY SELECTION:
+
+Read through the ENTIRE excerpt, including reversals near its end. Keep a claim if
+a later scene could meaningfully contradict it or depends on its consequences.
+Prioritize changes in survival, lasting injuries and limitations, identity,
+relationships, promises, resources, secrets, capabilities, custody of important
+objects, consequential movements and the evidence for when these changes happened.
+Keep both sides of a reversal, including a loss or the end of an earlier state.
+Do not infer that someone is alive just because they speak in a memory or recording.
+Distinguish an established fact from a character's lie, wish, plan or suspicion.
+If only the belief matters, attribute it to its holder; do not assert its contents
+as world facts. Never convert a prediction into a completed event.
+
+Skip incidental gestures, atmospheric detail, temporary poses, routine dialogue
+and moment-to-moment movements unless they cause a lasting change or are vital
+evidence. Do not produce a paragraph-by-paragraph action log. Use one concise,
+atomic claim per consequential fact at each independent source, without redundant
+paraphrases. Where the text unambiguously resolves a pronoun or descriptive alias,
+use the named subject from the excerpt. Never guess the identity behind a title.
+
 PREDICATE ONTOLOGY:
 
 - Use `alive` with object_value `true` or `false`; do not emit a separate `dead` predicate.
@@ -959,8 +979,12 @@ PREDICATE ONTOLOGY:
 - Use `uses_ability` when an ability is exercised and `acquires_ability` when it is gained.
   `has_ability` describes an ongoing possession state, not the act of gaining or using it.
 - Use `located_at` with object_type `location` for a person or movable object's position.
+- Use `owns` with the owner as subject, object_type `entity` and the distinctive
+  item name as object_value for established ownership. A loan, a touch or a
+  temporary handoff alone does not establish ownership.
 - Reuse the same `temporal_event_ref` text for facts that explicitly describe the same event.
-- Use `other` only when none of the canonical predicates applies.
+- Use `other` only when none of the canonical predicates applies AND the fact
+  has a lasting consequence, e.g. an unresolved debt or a permanent injury.
 
 SOURCE ANCHORS:
 

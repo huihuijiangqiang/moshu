@@ -849,6 +849,27 @@ async def test_source_anchor_defaults_to_null_when_the_model_omits_it():
 # story_order 交给 services.timeline 按已确认的全局锚点分配。
 
 
+async def test_extraction_prioritizes_continuity_and_preserves_independent_evidence():
+    gateway = RecordingGateway([claims_response()])
+    provider = ConsistencyProvider(client=gateway.client())
+
+    await provider.extract_claims("<p>他抬了抬手。</p><p>她的伤再也好不了了。</p>", "proj_a", "ch_a")
+
+    prompt = gateway.prompts[0]
+    for rule in (
+        "lasting injuries",
+        "both sides of a reversal",
+        "Skip incidental gestures",
+        "Never convert a prediction",
+        "each independent source",
+        "Never guess the identity",
+        "Use `owns` with the owner as subject",
+        "temporary handoff alone does not establish ownership",
+    ):
+        assert rule in prompt
+    assert "[P0]" in prompt and "[P1]" in prompt
+
+
 async def test_extraction_prompt_asks_for_traceable_temporal_evidence():
     """提示词必须要模型报时间证据，而不是顺序编号。"""
     gateway = RecordingGateway([claims_response()])
