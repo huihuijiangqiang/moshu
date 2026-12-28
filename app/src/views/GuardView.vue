@@ -11,6 +11,7 @@ import { useProjectNavigation } from '@/composables/use-project-navigation'
 import { shortTitle } from '@/components/layout/manuscript-title'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import GuardCoverage from '@/components/guard/GuardCoverage.vue'
+import ChapterSummaryDialog from '@/components/guard/ChapterSummaryDialog.vue'
 
 /**
  * 一致性守卫：主从布局。左列是按严重度排序的告警行，右侧是证据与处置。
@@ -351,6 +352,12 @@ function clearChapterScope() {
           <span v-if="scanDetail">{{ scanDetail }}</span>
         </div>
         <div class="guard-controls">
+          <ChapterSummaryDialog
+            v-if="!USE_MOCK && canScan && guard.loadedProjectId && project.loadedProjectId === guard.loadedProjectId &&
+              project.can('generate') && project.can('run_guard') && !guard.scanRequestPending"
+            :project-id="guard.loadedProjectId" :chapter-id="scopedChapterId" :runs="guard.overview.runs"
+            @reload="guard.load(guard.loadedProjectId, true)"
+          />
           <button v-if="!scopedChapterId && failedRuns.length" class="wk-btn" type="button"
             :aria-expanded="showFailures" @click="showFailures = !showFailures">
             {{ showFailures ? '收起失败章节' : '查看失败章节' }}
@@ -668,6 +675,7 @@ function clearChapterScope() {
 <style scoped>
 .guard-scan { display: grid; align-content: center; gap: 9px; background: var(--panel-sunken); padding: 12px 16px; }
 .guard-status, .guard-controls, .guard-notice, .failed-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.guard-controls { max-width: 380px; }
 .guard-status strong { font-size: 14px; }
 .guard-status span, .failed-list button span:nth-child(2) { color: var(--ink-3); font-size: 13px; }
 .guard-coverage { max-width: 560px; padding: 56px 24px; }
