@@ -154,6 +154,19 @@ def _require_active_lease_at(
         raise SegmentLeaseLostError("segment lease has expired")
 
 
+async def lock_segment(db: AsyncSession, segment_id: str) -> GenerationSegment:
+    """Read the committed lease after locking, even with expire_on_commit=False."""
+    row = await db.scalar(
+        select(GenerationSegment)
+        .where(GenerationSegment.id == segment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    return row
+
+
 async def claim_segment(
     db: AsyncSession,
     segment_id: str,
@@ -172,9 +185,7 @@ async def claim_segment(
     if lease_seconds < 1:
         raise ValueError("lease_seconds must be positive")
     current = now or datetime.now(UTC)
-    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-    if row is None:
-        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    row = await lock_segment(db, segment_id)
     if row.status == "running":
         lease_active = (
             _utc(row.lease_expires_at) > current
@@ -226,9 +237,7 @@ async def checkpoint_segment(
     """Persist one cumulative stream snapshot with lease and CAS protection."""
     if len(content_text) > MAX_CHECKPOINT_CHARS:
         raise ValueError(f"segment checkpoint exceeds {MAX_CHECKPOINT_CHARS} characters")
-    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-    if row is None:
-        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    row = await lock_segment(db, segment_id)
     current = now or datetime.now(UTC)
     _require_active_lease_at(row, lease_revision, lease_owner=lease_owner, now=current)
     current_content = row.content_text or ""
@@ -261,9 +270,7 @@ async def fail_segment(
     lease_owner: str | None = None,
 ) -> None:
     """Release a claimed segment for an explicit retry while retaining prose."""
-    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-    if row is None:
-        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    row = await lock_segment(db, segment_id)
     current = now or datetime.now(UTC)
     _require_active_lease_at(row, lease_revision, lease_owner=lease_owner, now=current)
     row.status = "failed"
@@ -285,9 +292,7 @@ async def reset_failed_segment(
     now: datetime | None = None,
 ) -> GenerationSegment:
     """Discard a rejected checkpoint so the author can generate a fresh candidate."""
-    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-    if row is None:
-        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    row = await lock_segment(db, segment_id)
     if row.status != "failed":
         raise SegmentExecutionError(f"only failed segments can be reset: status={row.status}")
     if row.revision != expected_revision or checkpoint_hash(row.content_text) != expected_checkpoint_hash:
@@ -328,9 +333,7 @@ async def validate_claimed_segment(
     lease_owner: str | None = None,
 ) -> SegmentCheck:
     """Validate a checkpoint and move it to ``ready`` or retryable ``failed``."""
-    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-    if row is None:
-        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    row = await lock_segment(db, segment_id)
     current = now or datetime.now(UTC)
     _require_active_lease_at(row, lease_revision, lease_owner=lease_owner, now=current)
     previous = await db.scalar(
@@ -411,9 +414,7 @@ async def accept_ready_segment(
     already accepted.  A different revision is always rejected, including for
     an accepted row, so a reclaimed worker can never acknowledge stale prose.
     """
-    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-    if row is None:
-        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    row = await lock_segment(db, segment_id)
     if row.revision != lease_revision:
         raise SegmentLeaseLostError(
             f"segment revision mismatch: expected={lease_revision}, current={row.revision}"
@@ -461,9 +462,7 @@ async def heartbeat_segment(
     """Extend an active worker lease without changing the fencing revision."""
     if lease_seconds < 1:
         raise ValueError("lease_seconds must be positive")
-    row = await db.scalar(select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update())
-    if row is None:
-        raise SegmentNotFoundError(f"segment not found: {segment_id}")
+    row = await lock_segment(db, segment_id)
     current = now or datetime.now(UTC)
     _require_active_lease_at(row, lease_revision, lease_owner=lease_owner, now=current)
     owner = row.lease_owner or lease_owner
@@ -590,6 +589,7 @@ __all__ = [
     "SegmentHeartbeat",
     "SegmentMerge",
     "checkpoint_hash",
+    "lock_segment",
     "claim_segment",
     "checkpoint_segment",
     "fail_segment",

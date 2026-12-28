@@ -38,6 +38,7 @@ from services.long_generation_executor import (
     checkpoint_hash,
     checkpoint_segment,
     fail_segment,
+    lock_segment,
     validate_claimed_segment,
 )
 from services.model_catalog import CODING_PLAN_MODELS
@@ -96,11 +97,7 @@ def _error_code(error: BaseException) -> str:
 
 
 async def _load_scope(db: AsyncSession, segment_id: str) -> tuple[GenerationSegment, Chapter, Project]:
-    segment = await db.scalar(
-        select(GenerationSegment).where(GenerationSegment.id == segment_id).with_for_update()
-    )
-    if segment is None:
-        raise ValueError("generation segment not found")
+    segment = await lock_segment(db, segment_id)
     chapter = await db.scalar(select(Chapter).where(Chapter.id == segment.chapter_id))
     if chapter is None or chapter.deleted_at is not None or chapter.project_id != segment.project_id:
         raise ValueError("generation segment chapter not found")
