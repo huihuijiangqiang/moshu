@@ -84,6 +84,18 @@ internal sealed class Docker
         }
         catch (OperationCanceledException)
         {
+            // Disposing Process does not stop docker compose or its child CLI.
+            // End only the process tree started for this command before recovery.
+            try
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (Exception error) when (error is InvalidOperationException or
+                System.ComponentModel.Win32Exception or TimeoutException or AggregateException)
+            {
+                throw new TimeoutException("Docker 命令超时且未能确认进程已退出。请检查 Docker Desktop 中本实例的状态。");
+            }
             throw new TimeoutException("等待 Docker 超时。请确认 Docker Desktop 正常运行，并允许访问数据目录。");
         }
     }
@@ -160,6 +172,27 @@ internal sealed class Docker
             throw new InvalidOperationException("本机服务未能全部就绪。请检查 Docker 的可用内存、数据目录权限和 server.env。\n"
                 + string.Join("\n", summary));
         }
+    }
+
+    public async Task<bool> HasBootstrapAdmin()
+    {
+        // Recovery only. A crash may leave the DB committed before desktop.json
+        // was updated. Never guess credentials, create a new owner or return PII.
+        const string sql = """
+            BEGIN READ ONLY;
+            SELECT CASE
+                WHEN NOT EXISTS (SELECT 1 FROM users) THEN 'empty'
+                WHEN EXISTS (SELECT 1 FROM users WHERE system_role = 'super_admin' AND is_active)
+                 AND EXISTS (SELECT 1 FROM admin_audit_logs WHERE action = 'auth.bootstrap') THEN 'ready'
+                ELSE 'unexpected'
+            END;
+            COMMIT;
+            """;
+        var state = await Run([.. project, "exec", "-T", "postgres", "psql", "-XqAt",
+            "-v", "ON_ERROR_STOP=1", "-U", "moshu", "-d", "moshu", "-c", sql]);
+        if (!state.Success || state.Output is not ("empty" or "ready"))
+            throw new InvalidOperationException("无法确认原管理员状态，未修改账号或密码。请检查数据目录和原始配置。");
+        return state.Output == "ready";
     }
 
     public async Task Bootstrap(AdminLogin login)

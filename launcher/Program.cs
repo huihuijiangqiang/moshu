@@ -104,30 +104,42 @@ internal static class Program
         DesktopProfile.ValidateFiles(directory, profile.AdminReady);
         var port = await docker.SelectPort(options.Port, profile.Port);
         profile = profile with { Port = port };
-        AdminLogin? login = null;
-        if (!profile.AdminReady)
+        AdminLogin AdminDetails()
         {
-            if (options.AdminStdin) login = AdminLogin.Read();
-            else if (ask == null) throw new InvalidOperationException("尚未初始化，请双击应用创建管理员。");
-            else login = ask() ?? throw new OperationCanceledException();
+            if (options.AdminStdin) return AdminLogin.Read();
+            if (ask == null) throw new InvalidOperationException("尚未初始化，请双击应用创建管理员。");
+            return ask() ?? throw new OperationCanceledException();
         }
-        else if (options.AdminStdin)
+        if (profile.AdminReady && options.AdminStdin)
             throw new InvalidOperationException("此实例已初始化，不能重复创建管理员或覆盖密码。");
 
+        var recovering = !profile.AdminReady && File.Exists(Path.Combine(directory, "postgres", "PG_VERSION"));
+        var login = profile.AdminReady || recovering ? null : AdminDetails();
         await bundle.LoadImages(docker, progress);
         foreach (var folder in new[] { "postgres", "redis", "assets" })
             Directory.CreateDirectory(Path.Combine(directory, folder));
 
         progress($"正在启动本机服务并检查数据版本…\n工作台端口 {port}");
-        if (login is not null)
+        if (!profile.AdminReady)
         {
             try
             {
                 await docker.Start(options.Timeout, initialize: true);
-                progress("正在创建本机管理员…");
-                await docker.Bootstrap(login);
+                if (recovering) progress("正在检查上次初始化是否已完成…");
+                if (recovering && await docker.HasBootstrapAdmin())
+                {
+                    progress("已找到原管理员，继续使用原有账号和密码。");
+                }
+                else
+                {
+                    login ??= AdminDetails();
+                    progress("正在创建本机管理员…");
+                    await docker.Bootstrap(login);
+                }
                 profile = profile with { AdminReady = true };
                 profile.Save(directory);
+                progress("正在关闭初始化入口并核对服务状态…");
+                await docker.Start(options.Timeout, initialize: false);
             }
             catch
             {
@@ -135,9 +147,8 @@ internal static class Program
                 await docker.Stop();
                 throw;
             }
-            progress("正在关闭初始化入口并核对服务状态…");
         }
-        await docker.Start(options.Timeout, initialize: false);
+        else await docker.Start(options.Timeout, initialize: false);
         var url = $"http://127.0.0.1:{port}/workspace";
         progress("正在检查写作台与接口…");
         await VerifyWorkspace(url, bundle.Revision + "-" + profile.Instance);
