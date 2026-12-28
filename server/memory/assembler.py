@@ -369,7 +369,7 @@ class ContextAssembler:
         if omitted:
             guidance.setdefault("inputChecks", []).append({
                 "id": "story_guidance.trimmed", "status": "attention", "checkType": "input",
-                "sourceType": "plan", "label": "规划上下文", "severity": "warning",
+                "sourceType": "plan", "sourceId": None, "label": "规划上下文", "severity": "warning",
                 "message": f"上下文空间有限，{omitted} 项作品定位或场景卡未送入本次生成，请核对规划。",
                 "expected": [], "evidence": [],
             })
@@ -377,7 +377,14 @@ class ContextAssembler:
             local_count = sum(row.get("source") == "local_phrase" for row in packed["summary"].items)
             guidance.setdefault("inputChecks", []).append({
                 "id": "retrieval.incomplete",
+                "checkType": "input",
+                "sourceType": "continuity",
+                "sourceId": None,
+                "label": "远距线索检索",
                 "status": "attention",
+                "severity": "warning",
+                "expected": [],
+                "evidence": [],
                 "message": (
                     f"向量检索未完成，已按字词在较早章节找到 {local_count} 段相关原文。请核对远距线索。"
                     if local_count else

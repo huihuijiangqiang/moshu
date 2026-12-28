@@ -76,3 +76,42 @@ async def test_preflight_discloses_partial_retrieval_and_keeps_previous_text(
     assert "闸门开了" in result.layer4_adjacent.content
     alerts = [c for c in result.guidance["inputChecks"] if c["id"] == "retrieval.incomplete"]
     assert len(alerts) == 1 and alerts[0]["status"] == "attention"
+
+
+async def test_retrieval_outage_as_the_only_warning_keeps_prompt_and_draft_reports_available(
+    async_db_session, seed_project, monkeypatch,
+):
+    from db.models_positioning import ProjectPositioning
+    from db.models_scene_cards import ChapterScene
+    from services.generation_coverage import assess_draft_coverage, build_prompt_coverage
+
+    db = async_db_session
+    await seed_project(project_id="book", chapter_ids=("next",))
+    db.add_all([
+        ProjectPositioning(
+            id="position", project_id="book", status="active", selling_point="寻找旧船",
+            protagonist_dilemma="大潮将至", first_payoff="救回船夫", long_term_arc="查明沉船原因",
+        ),
+        ChapterScene(
+            id="scene", chapter_id="next", order=1, status="ready",
+            goal="寻找旧船", obstacle="大潮将至", turn="救回船夫",
+        ),
+    ])
+    await db.flush()
+    assembler = ContextAssembler(db, tokenizer)
+
+    async def unavailable(*args, query_vectors, **kwargs):
+        query_vectors.incomplete = True
+        return []
+
+    monkeypatch.setattr(assembler, "_retrieve_structured_evidence", unavailable)
+    result = await assembler.build("book", "next", ["寻找旧船"])
+    assert [row["id"] for row in result.guidance["inputChecks"]] == ["retrieval.incomplete"]
+    prompt = build_prompt_coverage(result.guidance, included_content=result.layer1_resident.content, task="chapter")
+    draft = assess_draft_coverage(prompt, "大潮将至，她寻找旧船，救回船夫。")
+    for report in (prompt, draft):
+        assert report["status"] == "needs_attention" and not report["blocking"]
+        notice = next(row for row in report["checks"] if row["id"] == "retrieval.incomplete")
+        assert notice["severity"] == "warning" and notice["checkType"] == "input"
+        assert notice["sourceType"] == "continuity" and notice["sourceId"] is None
+        assert notice["label"] and notice["expected"] == notice["evidence"] == []
