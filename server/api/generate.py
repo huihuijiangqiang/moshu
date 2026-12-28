@@ -856,14 +856,37 @@ async def create_long_chapter_plan(
     editable_by_index = {row.segment_index: row for row in editable_result.scalars().all()}
     source_revisions = {"chapterBodyRev": body.rev if body else 0, "chapterUpdatedAt": chapter.updated_at.isoformat() if chapter.updated_at else None}
     by_index = {row.segment_index: row for row in existing}
-    for plan in plans:
-        row = by_index.get(plan.index)
-        manifest = build_context_manifest(
+    manifests = {
+        plan.index: build_context_manifest(
             chapter_id=chapter.id,
             segment=plan,
             source_revisions=source_revisions,
             context_layers={},
         )
+        for plan in plans
+    }
+    # A repeat submit must never discard a stream checkpoint. Execution
+    # metadata varies after every attempt but is not part of the plan.
+    changed = set()
+    for index, row in editable_by_index.items():
+        proposed = manifests.get(index)
+        if proposed is None and row.status == "skipped":
+            continue
+        saved = row.context_manifest or {}
+        if proposed is not None and row.target_words == proposed["targetWords"] and all(
+            saved.get(key) == value for key, value in proposed.items()
+        ):
+            continue
+        if row.content_text:
+            raise HTTPException(status_code=409, detail={
+                "code": "SEGMENT_CONTENT_PROTECTED",
+                "message": "分段中已有保存的文字，请先处理已有进度，再更新计划。",
+                "segmentIndex": index,
+            })
+        changed.add(index)
+    for plan in plans:
+        row = by_index.get(plan.index)
+        manifest = manifests[plan.index]
         if row is None:
             row = GenerationSegment(
                 id=uuid.uuid4().hex,
@@ -877,8 +900,7 @@ async def create_long_chapter_plan(
             db.add(row)
         elif row.segment_index in editable_by_index:
             row = editable_by_index[row.segment_index]
-            plan_changed = row.target_words != plan.target_words or row.context_manifest != manifest
-            if plan_changed:
+            if plan.index in changed:
                 row.target_words = plan.target_words
                 row.context_manifest = manifest
                 row.content_text = ""
@@ -892,11 +914,12 @@ async def create_long_chapter_plan(
                 row.status = "pending"
                 row.error_code = None
             elif row.status == "skipped":
+                row.revision += 1
                 row.status = "pending"
                 row.error_code = None
-    planned_indexes = {plan.index for plan in plans}
     for row in editable_by_index.values():
-        if row.segment_index not in planned_indexes:
+        if row.segment_index not in manifests and row.status != "skipped":
+            row.revision += 1
             row.status = "skipped"
     await db.commit()
     rows = await db.execute(
@@ -922,6 +945,9 @@ async def create_long_chapter_plan(
                 "leaseExpiresAt": row.lease_expires_at.isoformat() if row.lease_expires_at else None,
                 "heartbeatAt": row.heartbeat_at.isoformat() if row.heartbeat_at else None,
                 "manifest": _public_manifest(row.context_manifest),
+                "errorCode": row.error_code,
+                "contentHash": checkpoint_hash(row.content_text),
+                "validation": (row.context_manifest or {}).get("lastValidation"),
             }
             for row in segments
         ],

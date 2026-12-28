@@ -302,7 +302,7 @@ async def test_long_merge_materializes_only_contiguous_ready_prefix(
     assert "第二段也已完成" not in payload["content"]
 
 
-async def test_replanning_changed_segment_discards_incompatible_checkpoint(
+async def test_replanning_requires_explicit_reset_before_discarding_checkpoint(
     app_client,
     async_db_session,
     seed_project,
@@ -353,22 +353,38 @@ async def test_replanning_changed_segment_discards_incompatible_checkpoint(
     )
     assert failed.status_code == 200
 
-    replanned = await app_client.post(
-        "/generate/long-plan",
-        headers=headers,
-        json={
-            "chapterId": "long_replan_chapter",
-            "targetWords": 800,
-            "segmentWords": 800,
-            "scenePurposes": ["追查新契"],
-        },
+    row = await async_db_session.get(GenerationSegment, segment["id"])
+    row.context_manifest = {
+        **row.context_manifest,
+        "generationRequest": {"instruction": "仅供生成"},
+        "lastValidation": {"checks": [{"id": "length", "ok": False}]},
+    }
+    await async_db_session.commit()
+    request = {"chapterId": "long_replan_chapter", "targetWords": 800, "segmentWords": 800}
+    same = await app_client.post(
+        "/generate/long-plan", headers=headers, json={**request, "scenePurposes": ["核对旧账"]},
     )
+    assert same.status_code == 200 and "仅供生成" not in same.text
+    kept = same.json()["segments"][0]
+    assert kept["status"] == "failed" and kept["revision"] == claim["leaseRevision"]
+    assert kept["validation"]["checks"][0]["ok"] is False
+    assert kept["contentHash"] == _hash("这一段属于旧的章节目标。" * 20)
+    changed = {**request, "scenePurposes": ["追查新契"]}
+    blocked = await app_client.post("/generate/long-plan", headers=headers, json=changed)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "SEGMENT_CONTENT_PROTECTED"
+    reset = await app_client.post(
+        f"/generate/long-segments/{segment['id']}/reset", headers=headers,
+        json={"expectedRevision": kept["revision"], "expectedCheckpointHash": kept["contentHash"]},
+    )
+    assert reset.status_code == 200
+    replanned = await app_client.post("/generate/long-plan", headers=headers, json=changed)
     assert replanned.status_code == 200, replanned.text
     updated = replanned.json()["segments"][0]
     assert updated["id"] == segment["id"]
     assert updated["status"] == "pending"
     assert updated["generatedWords"] == 0
-    assert updated["revision"] == claim["leaseRevision"] + 1
+    assert updated["revision"] == reset.json()["revision"] + 1
     reclaimed = await app_client.post(
         f"/generate/long-segments/{segment['id']}/claim",
         headers=headers,
@@ -376,6 +392,26 @@ async def test_replanning_changed_segment_discards_incompatible_checkpoint(
     )
     assert reclaimed.status_code == 200
     assert reclaimed.json()["resumed"] is False
+
+
+async def test_shorter_plan_cannot_hide_or_drop_a_saved_tail(
+    app_client, async_db_session, seed_project, auth_headers,
+):
+    await seed_project()
+    headers = auth_headers("user_a")
+    request = {"chapterId": "ch_a", "targetWords": 1600, "segmentWords": 800}
+    first = await app_client.post("/generate/long-plan", headers=headers, json=request)
+    head, tail = first.json()["segments"]
+    row = await async_db_session.get(GenerationSegment, tail["id"])
+    row.status = "ready"
+    row.content_text = "信已经送到了。"
+    await async_db_session.commit()
+    blocked = await app_client.post("/generate/long-plan", headers=headers, json={**request, "targetWords": 800})
+    assert blocked.status_code == 409 and blocked.json()["detail"]["segmentIndex"] == 1
+    saved = await app_client.get("/generate/long-plan/ch_a", headers=headers)
+    one, two = saved.json()["segments"]
+    assert one["revision"] == head["revision"]
+    assert two["status"] == "ready" and two["contentHash"] == _hash("信已经送到了。")
 
 
 async def test_rejected_long_merge_requires_changed_segments(
