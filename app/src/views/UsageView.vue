@@ -87,6 +87,18 @@ const remainingPct = computed(() => {
 const maxDaily = computed(() => Math.max(1, ...(data.value?.daily.map((item) => item.credits) ?? [1])))
 const configuredProviders = computed(() => (['wechat', 'alipay'] as const).filter((provider) => billingStatus.value?.providers[provider].configured))
 const recentOrders = computed(() => orders.value.slice(0, 5))
+const platformTokens = computed(() => data.value?.platform_usage?.reduce(
+  (total, row) => total + row.prompt_tokens + row.completion_tokens, 0
+) ?? 0)
+
+function signedWords(delta: number) {
+  return (delta > 0 ? '+' : '') + delta.toLocaleString('zh-CN')
+}
+
+function averageDifference(total: number, count: number) {
+  const average = total / count
+  return average > 0 && average < 0.1 ? '不足 0.1' : average.toLocaleString('zh-CN', { maximumFractionDigits: 1 })
+}
 
 function providerStateLabel(state: string, configured: boolean) {
   if (configured || state === 'ready') return '已就绪'
@@ -222,6 +234,59 @@ function resetDate(value: string | null) {
             </span>
             <span v-if="data.interrupted.unknown">{{ data.interrupted.unknown }} 笔用量未知。</span>
           </div>
+
+          <section v-if="data.chapter_models?.length" class="usage-analysis model-usage" aria-labelledby="chapter-metrics">
+            <div class="section-line">
+              <h2 id="chapter-metrics">整章字数偏差</h2><span>本期 · 按模型</span>
+            </div>
+            <p>只统计有目标字数和新增字数的已完成请求。续写不重复计算已有正文。</p>
+            <ul>
+              <li v-for="item in data.chapter_models" :key="item.model">
+                <div><strong>{{ item.model }}</strong><small>完成 {{ item.count.toLocaleString() }} 次</small></div>
+                <div>
+                  <span>新增 {{ item.generated_words.toLocaleString() }} 字</span>
+                  <small>目标 {{ item.target_words.toLocaleString() }} 字</small>
+                </div>
+                <div>
+                  <span>合计 {{ signedWords(item.word_delta) }} 字</span>
+                  <small>平均每次相差 {{ averageDifference(item.absolute_word_error, item.count) }} 字</small>
+                </div>
+                <div>
+                  <template v-if="item.reported_output_count">
+                    <span :class="{ 'over-budget': item.over_output_count }">超预留 {{ item.over_output_count }} 次</span>
+                    <small>已核对 {{ item.reported_output_count }} 笔回执</small>
+                  </template>
+                  <template v-else><span>超预留未知</span><small>无可核对回执</small></template>
+                </div>
+              </li>
+            </ul>
+            <p>超预留指服务商回执中的输出 token 超过本次预留量。字数偏差与 token 分开计算。</p>
+          </section>
+
+          <section v-if="data.platform_usage?.length" class="usage-analysis platform-usage" aria-labelledby="platform-metrics">
+            <div class="section-line">
+              <h2 id="platform-metrics">后台用量</h2><span>平台承担 · 不扣个人积分</span>
+            </div>
+            <p>本期名下作品共用 {{ platformTokens.toLocaleString() }} token，缓存已计入输入。请求次数包含重试。</p>
+            <ul>
+              <li v-for="item in data.platform_usage" :key="item.feature">
+                <div>
+                  <strong>{{ item.label }}</strong>
+                  <small>{{ item.count.toLocaleString() }} 笔 · 请求 {{ item.requests.toLocaleString() }} 次</small>
+                </div>
+                <div>
+                  <span>输入 {{ item.prompt_tokens.toLocaleString() }}</span>
+                  <small v-if="item.cached_tokens">含缓存 {{ item.cached_tokens.toLocaleString() }}</small>
+                </div>
+                <div><span>输出 {{ item.completion_tokens.toLocaleString() }}</span></div>
+                <div>
+                  <span v-if="item.reported">回执 {{ item.reported.toLocaleString() }} 笔</span>
+                  <small v-if="item.estimated">本地估算 {{ item.estimated.toLocaleString() }} 笔</small>
+                </div>
+              </li>
+            </ul>
+          </section>
+
           <div class="section-line recent-head"><h2>逐笔明细</h2><span>最近 20 笔</span></div>
           <div v-if="data.recent.length" class="recent-list">
             <div v-for="item in data.recent" :key="item.id" class="recent-row">
@@ -344,7 +409,7 @@ function resetDate(value: string | null) {
 </template>
 
 <style scoped>
-.usage-page { height: 100%; overflow: auto; background: var(--panel); color: var(--ink); }
+.usage-page { container-type: inline-size; height: 100%; overflow: auto; background: var(--panel); color: var(--ink); }
 .usage-state { min-height: 100%; display: grid; place-content: center; justify-items: center; gap: 10px; color: var(--ink-3); }
 .usage-state[data-error] strong { color: var(--alert-ink); }
 .usage-state button { height: 34px; padding: 0 14px; border: 1px solid var(--line-strong); background: var(--paper); color: var(--ink); cursor: pointer; }
@@ -359,7 +424,7 @@ function resetDate(value: string | null) {
 .quota-rule { height: 5px; background: var(--panel-sunken); }
 .quota-rule span { display: block; height: 100%; background: var(--primary); transition: width .2s ease; }
 .usage-ledger { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(330px, .55fr); max-width: 1240px; margin: 0 auto; }
-.ledger-main, .ledger-side { padding: 32px clamp(24px, 4vw, 48px) 56px; }
+.ledger-main, .ledger-side { min-width: 0; padding: 32px clamp(24px, 4vw, 48px) 56px; }
 .ledger-main { border-right: var(--hair) solid var(--line); }
 .ledger-side { background: var(--panel-sunken); }
 .ledger-side section + section { margin-top: 40px; }
@@ -377,6 +442,20 @@ function resetDate(value: string | null) {
 .recent-head { margin-top: 38px; }
 .interrupted-note { padding: 12px; margin-top: 16px; background: var(--panel-sunken); color: var(--ink-2); font-size: 12px; line-height: 1.75; }
 .interrupted-note strong { display: block; color: var(--ink); }
+.usage-analysis { container-type: inline-size; margin-top: 32px; }
+.usage-analysis p { margin: 10px 0 0; color: var(--ink-2); font-size: 12px; line-height: 1.7; }
+.usage-analysis ul { margin: 4px 0 0; padding: 0; list-style: none; }
+.usage-analysis li { display: grid; grid-template-columns: 1.2fr 1fr 1.15fr 1fr; gap: 10px; align-items: baseline; padding: 14px 0; border-bottom: var(--hair) solid var(--line); }
+.usage-analysis li > div { min-width: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.usage-analysis li > div:last-child { text-align: right; }
+.usage-analysis strong { font-size: 13px; }
+.usage-analysis small { display: block; margin-top: 3px; color: var(--ink-2); font-size: 11px; }
+.usage-analysis .over-budget { color: var(--alert-ink); }
+@container (max-width: 540px) {
+  .usage-analysis li { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-analysis li > div:nth-child(even) { text-align: right; }
+  .usage-analysis .section-line { flex-wrap: wrap; gap: 4px 12px; padding-bottom: 6px; }
+}
 .recent-row { min-height: 62px; padding: 10px 0; display: grid; grid-template-columns: 82px minmax(0, 1fr) minmax(130px, auto) minmax(46px, max-content); align-items: center; gap: 12px; border-bottom: var(--hair) solid var(--line); }
 .recent-row time { color: var(--ink-3); font: 10px/1 var(--font-mono); }
 .recent-row div { min-width: 0; }
@@ -430,13 +509,13 @@ function resetDate(value: string | null) {
 .payment-state span { color: var(--ink-3); font: 9px/1 var(--font-mono); }
 .payment-dialog footer { min-height: 58px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px; border-top: var(--hair) solid var(--line-strong); }
 button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-@media (max-width: 860px) {
+@container (max-width: 900px) {
   .usage-statement { align-items: flex-start; flex-direction: column; }
   .balance-block { text-align: left; }
-  .usage-ledger { grid-template-columns: 1fr; }
+  .usage-ledger { grid-template-columns: minmax(0, 1fr); }
   .ledger-main { border-right: 0; border-bottom: var(--hair) solid var(--line); }
 }
-@media (max-width: 560px) {
+@container (max-width: 560px) {
   .table-head { display: none; }
   .table-row { grid-template-columns: 1fr auto; padding: 9px 0; }
   .table-row span { font-size: 11px; }

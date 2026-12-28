@@ -18,6 +18,29 @@ export interface UsageBreakdown {
   completion_tokens: number
 }
 
+export interface ChapterModelUsage {
+  model: string
+  count: number
+  target_words: number
+  generated_words: number
+  word_delta: number
+  absolute_word_error: number
+  reported_output_count: number
+  over_output_count: number
+}
+
+export interface PlatformUsage {
+  feature: string
+  label: string
+  count: number
+  requests: number
+  reported: number
+  estimated: number
+  prompt_tokens: number
+  cached_tokens: number
+  completion_tokens: number
+}
+
 export interface UsageEvent {
   id: number
   feature: string
@@ -27,7 +50,7 @@ export interface UsageEvent {
   prompt_tokens: number
   cached_tokens: number
   completion_tokens: number
-  billing_mode: 'platform' | 'user_key'
+  billing_mode: 'platform' | 'user_key' | 'fixed_image'
   usage_source?: 'reported' | 'estimated' | 'unknown' | 'legacy'
   interrupted?: boolean
   attempts?: number
@@ -55,6 +78,8 @@ export interface UsageSummary {
   resets_at: string | null
   rates: CreditRates
   items: UsageBreakdown[]
+  chapter_models?: ChapterModelUsage[]
+  platform_usage?: PlatformUsage[]
   daily: Array<{ date: string; credits: number }>
   recent: UsageEvent[]
 }

@@ -92,6 +92,76 @@ describe('usage payment workflow', () => {
     wrapper.unmount()
   })
 
+  it('distinguishes net and per-request deviations and never guesses an output overrun', async () => {
+    usage.summary.mockResolvedValueOnce({
+      ...summary,
+      chapter_models: [
+        {
+          model: 'model-a', count: 2, target_words: 2000, generated_words: 2100, word_delta: 100,
+          absolute_word_error: 500, reported_output_count: 1, over_output_count: 1
+        },
+        {
+          model: 'model-b', count: 1, target_words: 900, generated_words: 850, word_delta: -50,
+          absolute_word_error: 50, reported_output_count: 0, over_output_count: 0
+        }
+      ]
+    } satisfies UsageSummary)
+    const wrapper = mount(UsageView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const [a, b] = wrapper.findAll('.model-usage li')
+    expect(a.text()).toContain('新增 2,100 字')
+    expect(a.text()).toContain('目标 2,000 字')
+    expect(a.text()).toContain('合计 +100 字')
+    expect(a.text()).toContain('平均每次相差 250 字')
+    expect(a.text()).toContain('超预留 1 次')
+    expect(a.text()).toContain('已核对 1 笔回执')
+    expect(b.text()).toContain('合计 -50 字')
+    expect(b.text()).toContain('无可核对回执')
+    expect(b.text()).not.toContain('超预留 0 次')
+    wrapper.unmount()
+  })
+
+  it('shows background receipts and estimates outside personal charges without counting cache twice', async () => {
+    usage.summary.mockResolvedValueOnce({
+      ...summary, spent: 3,
+      platform_usage: [
+        {
+          feature: 'consistency_extract', label: '事实抽取', count: 3, requests: 4, reported: 1, estimated: 2,
+          prompt_tokens: 1000, cached_tokens: 200, completion_tokens: 500
+        },
+        {
+          feature: 'consistency_summary', label: '章节摘要', count: 1, requests: 1, reported: 0, estimated: 1,
+          prompt_tokens: 300, cached_tokens: 0, completion_tokens: 200
+        }
+      ]
+    } satisfies UsageSummary)
+    const wrapper = mount(UsageView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const panel = wrapper.get('.platform-usage')
+    expect(panel.text()).toContain('不扣个人积分')
+    expect(panel.text()).toContain('2,000 token')
+    expect(panel.text()).not.toContain('¥')
+    expect(panel.text()).not.toContain('人民币')
+    const [extract, digest] = panel.findAll('li')
+    expect(extract.text()).toContain('事实抽取')
+    expect(extract.text()).toContain('3 笔 · 请求 4 次')
+    expect(extract.text()).toContain('回执 1 笔')
+    expect(extract.text()).toContain('本地估算 2 笔')
+    expect(extract.text()).toContain('含缓存 200')
+    expect(digest.text()).toContain('章节摘要')
+    expect(digest.text()).not.toContain('回执')
+    expect(wrapper.text()).toContain('已结算 3 积分')
+    expect(wrapper.findAll('.recent-row')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('does not manufacture statistics for an older ledger', async () => {
+    const wrapper = mount(UsageView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(wrapper.find('.usage-analysis').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('creates a configured-channel order, renders its QR and synchronizes payment', async () => {
     const wrapper = mount(UsageView, { attachTo: document.body, global: { plugins: [createPinia()] } })
     await flushPromises()
