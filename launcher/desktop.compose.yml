@@ -1,0 +1,124 @@
+# Desktop is a loopback-only stack. The launcher supplies versioned offline images.
+x-server: &server
+  image: moshu-desktop/server:${MOSHU_REVISION:?}
+  pull_policy: never
+  env_file:
+    - path: ${MOSHU_DATA:?}/server.env
+      format: raw
+  environment: &server-environment
+    DATABASE_URL: postgresql+asyncpg://moshu:${MOSHU_DB_PASS:?}@postgres:5432/moshu
+    REDIS_URL: redis://redis:6379/0
+    CELERY_BROKER_URL: redis://redis:6379/1
+    CELERY_RESULT_BACKEND: redis://redis:6379/2
+    BUILD_REVISION: "${MOSHU_REVISION:?}-${MOSHU_INSTANCE:?}"
+    PRODUCTION_ASSET_DIR: /app/.local/production-assets
+    PUBLIC_APP_URL: http://127.0.0.1:${MOSHU_PORT:?}
+    CORS_ORIGINS: http://127.0.0.1:${MOSHU_PORT:?}
+    DEBUG: "false"
+    BOOTSTRAP_TOKEN: ""
+  depends_on:
+    migration:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+x-assets: &assets
+  - type: bind
+    source: ${MOSHU_DATA:?}/assets
+    target: /app/.local/production-assets
+
+services:
+  postgres:
+    image: moshu-desktop/postgres:${MOSHU_REVISION:?}
+    pull_policy: never
+    environment:
+      POSTGRES_DB: moshu
+      POSTGRES_USER: moshu
+      POSTGRES_PASSWORD: ${MOSHU_DB_PASS:?}
+    volumes:
+      - type: bind
+        source: ${MOSHU_DATA:?}/postgres
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "moshu", "-d", "moshu"]
+      interval: 4s
+      timeout: 4s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: moshu-desktop/redis:${MOSHU_REVISION:?}
+    pull_policy: never
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - type: bind
+        source: ${MOSHU_DATA:?}/redis
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 4s
+      timeout: 4s
+      retries: 20
+    restart: unless-stopped
+
+  migration:
+    <<: *server
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *server
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *server-environment
+      BOOTSTRAP_TOKEN: ${MOSHU_SETUP_TOKEN:-}
+    volumes: *assets
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 4s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    <<: *server
+    volumes: *assets
+    command: ["celery", "-A", "celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=2", "--queues=consistency,generation,celery", "--hostname=worker@%h"]
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A celery_app:celery_app inspect ping -d worker@$$(hostname) --timeout=3 | grep -q pong"]
+      interval: 15s
+      timeout: 8s
+      retries: 5
+      start_period: 15s
+
+  dispatcher:
+    <<: *server
+    command: ["celery", "-A", "celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=1", "--queues=outbox", "--hostname=outbox@%h"]
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A celery_app:celery_app inspect ping -d outbox@$$(hostname) --timeout=3 | grep -q pong"]
+      interval: 15s
+      timeout: 8s
+      retries: 5
+      start_period: 15s
+
+  beat:
+    <<: *server
+    command: ["celery", "-A", "celery_app:celery_app", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+
+  frontend:
+    image: moshu-desktop/frontend:${MOSHU_REVISION:?}
+    pull_policy: never
+    ports:
+      - "127.0.0.1:${MOSHU_PORT:?}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/api/health/ready"]
+      interval: 4s
+      timeout: 4s
+      retries: 25
+    restart: unless-stopped
