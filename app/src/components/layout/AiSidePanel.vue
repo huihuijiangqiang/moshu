@@ -249,7 +249,8 @@ const longFailedNeedsReset = computed(() => {
   return Boolean(length && !length.ok && length.actual && length.target && length.actual > length.target)
 })
 const longRunning = computed(() => Boolean(longPlan.value?.segments.some((segment) => segment.status === 'running')))
-const longPlanLocked = computed(() => Boolean(longPlan.value?.segments.some((segment) => ['running', 'ready', 'accepted'].includes(segment.status))))
+const longSavedFailure = computed(() => longPlan.value?.segments.some(segment => segment.status === 'failed' && segment.generatedWords > 0))
+const longPlanLocked = computed(() => longSavedFailure.value || Boolean(longPlan.value?.segments.some((segment) => ['running', 'ready', 'accepted'].includes(segment.status))))
 const longReadyCount = computed(() => longPlan.value?.segments.filter((segment) => segment.status === 'ready').length ?? 0)
 const longCompletedCount = computed(() => longPlan.value?.segments.filter((segment) => segment.status === 'ready' || segment.status === 'accepted').length ?? 0)
 const longActiveCount = computed(() => longPlan.value?.segments.filter((segment) => segment.status !== 'skipped').length ?? 0)
@@ -331,6 +332,8 @@ async function updateLongPlan<T>(
       ? '平台费率已变化，已暂停连续生成。本段未扣积分，请核对用量与费用后继续。'
       : conflictCode(error) === 'SEGMENT_CHECKPOINT_CONFLICT'
         ? '分段进度已变化，已暂停生成。请刷新计划后重新确认。'
+      : conflictCode(error) === 'SEGMENT_CONTENT_PROTECTED'
+        ? '已有分段保存了文字，本次未更新计划。请刷新计划，先处理已保存的段落。'
       : modelChanged(error) ? refreshModelNotice()
       : error instanceof ApiError ? fallback : error instanceof Error ? error.message : fallback
   } finally {
@@ -342,6 +345,7 @@ async function updateLongPlan<T>(
 }
 
 async function createLongPlan() {
+  if (longPlanLocked.value) return
   await updateLongPlan(chapterId => longGenerationApi.createPlan({
     chapterId,
     targetWords: Math.max(800, Math.min(1_000_000, Math.round(longTargetWords.value))),
@@ -430,7 +434,7 @@ async function queueLongNext() {
 async function resetLongFailedSegment() {
   const segment = longNextSegment.value
   if (!segment || segment.status !== 'failed' || longPlanBusy.value) return
-  if (!window.confirm(`清空第 ${segment.index + 1} 段的失败候选并重新生成？已生成的 ${segment.generatedWords.toLocaleString()} 字将无法在此恢复。`)) return
+  if (!window.confirm(`清空第 ${segment.index + 1} 段的失败候选？已生成的 ${segment.generatedWords.toLocaleString()} 字将无法恢复。清空后不会自动生成。`)) return
   const scope = longScope
   await updateLongPlan(() => longGenerationApi.resetSegment(segment), () => {}, '重写准备失败，请刷新计划后重试')
   if (scope === longScope && !longPlanError.value) await loadLongPlan()
@@ -1655,6 +1659,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           :style-name="styleName" :disabled="longPlanBusy || longRunning || longAutoRun"
         />
         <p v-if="longPlanError" class="long-generation-error" role="alert">{{ longPlanError }}</p>
+        <p v-if="longSavedFailure" class="long-generation-state">失败段已保存文字，暂时锁定计划。{{ longFailedNeedsReset ? '该段已超长。' : '重试会保留断点。' }}清空后无法恢复。</p>
         <p v-if="longPlanLoading" class="long-generation-state" role="status">正在读取分段计划…</p>
         <template v-if="longPlan?.segments.length">
           <div class="long-generation-progress">
