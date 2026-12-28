@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { orgApi, type Organization, type OrganizationMember, type OrgRole } from '@/api/orgs'
 import { useOrgStore } from '@/stores/orgs'
 import { useShellStore } from '@/stores/shell'
@@ -26,9 +26,31 @@ const roleLabels: Record<OrgRole, string> = {
 
 function roleLabel(role: OrgRole) { return roleLabels[role] }
 
-async function loadMembers() {
-  if (!activeOrgId.value) { members.value = []; return }
-  members.value = await orgApi.members(activeOrgId.value)
+const readingMembers = ref(false)
+let requestId = 0
+
+function syncSeats() {
+  if (activeOrg.value) activeOrg.value.seats_used = members.value.length
+}
+
+async function selectTeam(id: string) {
+  const request = ++requestId
+  activeOrgId.value = id
+  members.value = []
+  error.value = message.value = inviteEmail.value = ''
+  inviteRole.value = 'writer'
+  readingMembers.value = !!id
+  if (!id) return
+  try {
+    const rows = await orgApi.members(id)
+    if (request !== requestId) return
+    members.value = rows
+    syncSeats()
+  } catch {
+    if (request === requestId) error.value = '成员读取失败，请重新选择团队。'
+  } finally {
+    if (request === requestId) readingMembers.value = false
+  }
 }
 
 async function load() {
@@ -36,8 +58,7 @@ async function load() {
   error.value = ''
   try {
     organizations.value = await orgApi.list()
-    activeOrgId.value = organizations.value[0]?.id ?? ''
-    await loadMembers()
+    await selectTeam(organizations.value[0]?.id ?? '')
     orgStore.organizations.splice(0, orgStore.organizations.length, ...organizations.value)
     orgStore.loaded = true
   } catch (caught) {
@@ -49,14 +70,14 @@ async function load() {
 
 async function createTeam() {
   const name = newTeamName.value.trim()
-  if (!name) return
+  if (busy.value || !name) return
+  message.value = error.value = ''
   busy.value = true
   try {
     const created = await orgApi.create(name)
     organizations.value.push(created)
-    activeOrgId.value = created.id
     newTeamName.value = ''
-    await loadMembers()
+    await selectTeam(created.id)
     orgStore.organizations.splice(0, orgStore.organizations.length, ...organizations.value)
     message.value = `已创建 ${created.name}`
   } catch (caught) {
@@ -65,11 +86,13 @@ async function createTeam() {
 }
 
 async function invite() {
-  if (!activeOrgId.value || !inviteEmail.value.trim() || !canManageMembers.value) return
+  if (busy.value || readingMembers.value || !activeOrgId.value || !inviteEmail.value.trim() || !canManageMembers.value) return
+  message.value = error.value = ''
   busy.value = true
   try {
     const member = await orgApi.addMember(activeOrgId.value, inviteEmail.value.trim(), inviteRole.value)
     members.value.push(member)
+    syncSeats()
     inviteEmail.value = ''
     message.value = `已添加 ${member.name}`
   } catch (caught) {
@@ -77,11 +100,15 @@ async function invite() {
   } finally { busy.value = false }
 }
 
-async function updateRole(member: OrganizationMember) {
-  if (!activeOrgId.value || !canManageMembers.value) return
+async function updateRole(member: OrganizationMember, event: Event) {
+  if (busy.value || readingMembers.value || !activeOrgId.value || !canManageMembers.value) return
+  message.value = error.value = ''
   busy.value = true
   try {
-    const updated = await orgApi.updateMember(activeOrgId.value, member.user_id, member.role)
+    const control = event.target as HTMLSelectElement
+    const role = control.value as OrgRole
+    control.value = member.role
+    const updated = await orgApi.updateMember(activeOrgId.value, member.user_id, role)
     Object.assign(member, updated)
     message.value = `已更新 ${member.name} 的角色`
   } catch (caught) {
@@ -90,18 +117,19 @@ async function updateRole(member: OrganizationMember) {
 }
 
 async function removeMember(member: OrganizationMember) {
-  if (!activeOrgId.value || !canManageMembers.value) return
+  if (busy.value || readingMembers.value || !activeOrgId.value || !canManageMembers.value) return
+  message.value = error.value = ''
   busy.value = true
   try {
     await orgApi.removeMember(activeOrgId.value, member.user_id)
     members.value = members.value.filter((item) => item.user_id !== member.user_id)
+    syncSeats()
     message.value = `已移除 ${member.name}`
   } catch (caught) {
     error.value = caught instanceof Error ? caught.message : '成员移除失败'
   } finally { busy.value = false }
 }
 
-watch(activeOrgId, () => { void loadMembers().catch(() => { error.value = '成员读取失败' }) })
 onMounted(() => { shell.setCrumb('团队与成员'); void load() })
 </script>
 
@@ -109,7 +137,7 @@ onMounted(() => { shell.setCrumb('团队与成员'); void load() })
   <div class="team-page">
     <aside class="team-list">
       <div class="team-list-head"><span>团队空间</span><strong>{{ organizations.length }}</strong></div>
-      <button v-for="org in organizations" :key="org.id" type="button" :aria-current="org.id === activeOrgId" @click="activeOrgId = org.id">
+      <button v-for="org in organizations" :key="org.id" type="button" :aria-current="org.id === activeOrgId" :disabled="busy" @click="selectTeam(org.id)">
         <strong>{{ org.name }}</strong><small>{{ roleLabel(org.role) }} · {{ org.seats_used }}/{{ org.seats }} 席</small>
       </button>
       <form class="team-create" @submit.prevent="createTeam">
@@ -128,7 +156,8 @@ onMounted(() => { shell.setCrumb('团队与成员'); void load() })
         </header>
         <p v-if="message" class="team-message" role="status">{{ message }}</p>
         <p v-if="error" class="team-error" role="alert">{{ error }}</p>
-        <section v-if="activeOrg" class="team-section">
+        <p v-if="readingMembers" role="status">正在读取成员…</p>
+        <section v-if="activeOrg && !readingMembers" class="team-section">
           <div class="team-section-head"><h2>成员与角色</h2><span>{{ members.length }} 人</span></div>
           <form v-if="canManageMembers" class="team-invite" @submit.prevent="invite">
             <input v-model="inviteEmail" type="email" placeholder="成员邮箱">
@@ -136,7 +165,7 @@ onMounted(() => { shell.setCrumb('团队与成员'); void load() })
             <button class="wk-btn" data-primary="true" type="submit" :disabled="busy || !inviteEmail.trim()">添加成员</button>
           </form>
           <div class="team-table-wrap"><table class="team-table"><thead><tr><th>成员</th><th>角色</th><th>权限范围</th><th /></tr></thead><tbody>
-            <tr v-for="member in members" :key="member.user_id"><td><strong>{{ member.name }}</strong><small>{{ member.email ?? member.user_id }}</small></td><td><select v-model="member.role" :disabled="!canManageMembers || member.role === 'owner'" @change="updateRole(member)"><option value="owner">团队所有者</option><option value="lead">团队管理员</option><option value="writer">作者</option><option value="editor">编辑</option><option value="viewer">只读</option></select></td><td>{{ member.role === 'owner' || member.role === 'lead' ? '成员、作品与任务管理' : member.role === 'writer' ? '正文、章纲与生成' : member.role === 'editor' ? '正文、设定与校订' : '查看作品与进度' }}</td><td><button v-if="canManageMembers && member.role !== 'owner'" class="wk-btn wk-btn-xs" type="button" :disabled="busy" @click="removeMember(member)">移除</button></td></tr>
+            <tr v-for="member in members" :key="member.user_id"><td><strong>{{ member.name }}</strong><small>{{ member.email ?? member.user_id }}</small></td><td><select :value="member.role" :disabled="busy || !canManageMembers || member.role === 'owner'" @change="updateRole(member, $event)"><option disabled value="owner">团队所有者</option><option value="lead">团队管理员</option><option value="writer">作者</option><option value="editor">编辑</option><option value="viewer">只读</option></select></td><td>{{ member.role === 'owner' || member.role === 'lead' ? '成员、作品与任务管理' : member.role === 'writer' ? '正文、章纲与生成' : member.role === 'editor' ? '正文、设定与校订' : '查看作品与进度' }}</td><td><button v-if="canManageMembers && member.role !== 'owner'" class="wk-btn wk-btn-xs" type="button" :disabled="busy" @click="removeMember(member)">移除</button></td></tr>
             <tr v-if="!members.length"><td colspan="4" class="team-empty">当前团队还没有其他成员。</td></tr>
           </tbody></table></div>
         </section>
