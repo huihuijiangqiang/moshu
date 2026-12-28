@@ -616,6 +616,7 @@ export interface GenerateOptions {
   model: 'basic' | 'advanced'
   modelId?: string
   expectedProvider?: ModelBinding
+  expectedBilling?: { mode: 'platform'; rateId: string; estimatedReservedCredits: number }
   useStyleProfile: boolean
   dialogueDensity: 'low' | 'mid' | 'high'
   contextMode?: ContextMode

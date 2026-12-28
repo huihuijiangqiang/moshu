@@ -39,7 +39,7 @@ export interface GenerationPreview {
   targetWords: number
   model: { id: string; tier: string }
   provider: ModelBinding
-  billing?: { mode: 'platform' | 'user_key'; estimatedReservedCredits: number }
+  billing?: { mode: 'platform' | 'user_key'; estimatedReservedCredits: number; rateId?: string }
   tokenBudget: {
     total: number
     prompt: number

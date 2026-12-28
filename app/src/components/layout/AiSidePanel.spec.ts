@@ -341,7 +341,84 @@ describe('writing reference side panel', () => {
     await flushPromises()
     expect(check.mock.calls[0][0].expectedProvider).toEqual(provider)
     expect(wrapper.emitted('generate')![0][0]).toMatchObject({ expectedProvider: provider })
+    expect(wrapper.emitted('generate')![0][0]).not.toHaveProperty('expectedBilling')
     expect(JSON.stringify(wrapper.emitted('generate'))).not.toMatch(/do-not-forward|service\.example/)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['预留上升', 'a', 48, true],
+    ['仅费率变化', 'b', 40, true],
+    ['预留降低', 'a', 32, false]
+  ] as const)('关闭预览后再生成，%s 时核对费用并只回传最新报价', async (_, id, amount, needsConfirm) => {
+    const { wrapper } = await mountPanel()
+    const initial = await generationApi.previewGeneration({
+      chapterId: 'ch87', model: 'basic', useStyleProfile: true, dialogueDensity: 'mid', targetWords: 3000
+    })
+    const first = { mode: 'platform' as const, rateId: 'a'.repeat(64), estimatedReservedCredits: 40 }
+    const second = { ...first, rateId: id.repeat(64), estimatedReservedCredits: amount }
+    vi.spyOn(generationApi, 'previewGeneration')
+      .mockResolvedValueOnce({ ...initial, billing: first }).mockResolvedValue({ ...initial, billing: second })
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '预览提示词')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.prompt-preview').text()).toContain('最多预留 40 积分')
+    await wrapper.get('.prompt-preview-close').trigger('click')
+    const submit = () => wrapper.get('.assistant-generation button[data-primary="true"]').trigger('click')
+    await submit()
+    await flushPromises()
+    if (needsConfirm) {
+      expect(wrapper.emitted('generate')).toBeUndefined()
+      expect(wrapper.text()).toContain('请核对新费用')
+      expect(wrapper.text()).toContain(`确认生成 · 最多 ${amount} 积分`)
+      await submit()
+      await flushPromises()
+    }
+    expect(wrapper.emitted('generate')).toHaveLength(1)
+    expect(wrapper.emitted('generate')![0][0]).toMatchObject({ expectedBilling: second })
+    wrapper.unmount()
+  })
+
+  it('首次自动检查先展示积分上限，服务端拒绝旧报价时清空价格并只能重新预览', async () => {
+    const { wrapper } = await mountPanel()
+    const opts = { model: 'basic' as const, useStyleProfile: true, dialogueDensity: 'mid' as const, targetWords: 3000 }
+    const initial = await generationApi.previewGeneration({ ...opts, chapterId: 'ch87' })
+    const billing = { mode: 'platform' as const, rateId: 'a'.repeat(64), estimatedReservedCredits: 37 }
+    const check = vi.spyOn(generationApi, 'previewGeneration').mockResolvedValue({ ...initial, billing })
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    await wrapper.get('.assistant-generation button[data-primary="true"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    expect(wrapper.text()).toContain('确认生成 · 最多 37 积分')
+    await wrapper.setProps({ generationError: '费用变动', generationErrorCode: 'GENERATION_QUOTE_CHANGED',
+      lastGenerationOptions: { ...opts, expectedBilling: billing } })
+    expect(wrapper.text()).not.toContain('37 积分')
+    const actions = wrapper.findAll('.generation-recovery-actions button')
+    expect(actions.map(button => button.text())).toEqual(['重新预览费用', '查看已保留片段'])
+    check.mockResolvedValue({ ...initial, billing: { ...billing, estimatedReservedCredits: 51 } })
+    await actions[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.prompt-preview').text()).toContain('最多预留 51 积分')
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('从已报价的高级档降档时先读基础档费用，不沿用原报价重试', async () => {
+    const { wrapper } = await mountPanel()
+    const opts = { model: 'advanced' as const, useStyleProfile: true, dialogueDensity: 'mid' as const, targetWords: 3000 }
+    const billing = { mode: 'platform' as const, rateId: 'a'.repeat(64), estimatedReservedCredits: 138 }
+    const check = vi.spyOn(generationApi, 'previewGeneration')
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    await wrapper.get('.generation-settings select').setValue('advanced')
+    await wrapper.setProps({ generationError: '积分不足', generationErrorCode: 'INSUFFICIENT_CREDITS',
+      lastGenerationOptions: { ...opts, expectedBilling: billing } })
+    await wrapper.findAll('.generation-recovery-actions button').find(button => button.text() === '预览基础档费用')!.trigger('click')
+    await flushPromises()
+    expect(check.mock.calls[0][0]).toMatchObject({ model: 'basic' })
+    expect(check.mock.calls[0][0]).not.toHaveProperty('expectedBilling')
+    expect(wrapper.get('.prompt-preview').text()).toContain('本次提示词')
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    expect(wrapper.emitted('downgradeGeneration')).toBeUndefined()
     wrapper.unmount()
   })
 

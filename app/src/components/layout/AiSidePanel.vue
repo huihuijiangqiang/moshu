@@ -542,6 +542,7 @@ const previewStale = computed(() => Boolean(preview.value && previewOptionsKey.v
 const currentPreview = computed(() => previewStale.value ? null : preview.value)
 
 watch(() => generationOptionsKey(), () => {
+  generationNotice.value = ''
   cancelBudgetRequest()
   budgetExpanded.value = false
   contextBudget.value = null
@@ -609,9 +610,18 @@ async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview 
   }
 }
 
+function platformQuote(result: GenerationPreview | null): GenerationControls['expectedBilling'] {
+  const billing = result?.billing
+  if (result?.provider.source !== 'platform' || billing?.mode !== 'platform' || !billing.rateId) return
+  return { mode: 'platform', rateId: billing.rateId, estimatedReservedCredits: billing.estimatedReservedCredits }
+}
+
+const visibleQuote = computed(() => platformQuote(currentPreview.value))
+
 async function requestGeneration() {
   if (previewLoading.value || props.generating || props.generationDisabledReason || !props.online) return
   generationNotice.value = ''
+  const previous = visibleQuote.value
   // 只复用刚展示的同章检查。生成端仍按最新内容装配并校验权限和预算后才预扣。
   const recent = previewOpen.value && Date.now() - previewTime < 30_000 ? currentPreview.value : null
   const result = recent ?? await loadPromptPreview(false)
@@ -620,7 +630,25 @@ async function requestGeneration() {
     previewOpen.value = true
     return
   }
-  emit('generate', { ...generationOptions(), expectedProvider: result.provider })
+  const quote = platformQuote(result)
+  if (quote && (!previous || previous.rateId !== quote.rateId ||
+      previous.estimatedReservedCredits < quote.estimatedReservedCredits)) {
+    generationNotice.value = previous
+      ? '平台费率或预留积分已变化。请核对新费用后再确认，本次未扣积分。'
+      : '请确认本次积分上限，未使用的积分会退回。'
+    return
+  }
+  emit('generate', {
+    ...generationOptions(), expectedProvider: result.provider, ...(quote && { expectedBilling: quote })
+  })
+}
+
+async function downgradeGeneration() {
+  if (!props.lastGenerationOptions?.expectedBilling) return emit('downgradeGeneration')
+  model.value = 'basic'
+  // 等待旧档位的检查失效，避免参数监听器取消刚发起的新预览。
+  await nextTick()
+  openPromptPreview()
 }
 
 function openPromptPreview() {
@@ -771,6 +799,12 @@ function refreshModelNotice() {
 
 watch(() => props.generationErrorCode, code => {
   if (code === 'MODEL_CONFIG_CHANGED' || code === 'MODEL_CONFIG_UNAVAILABLE') refreshModelNotice()
+  if (code === 'GENERATION_QUOTE_CHANGED') {
+    closePromptPreview()
+    preview.value = null
+    previewOptionsKey.value = ''
+    generationNotice.value = ''
+  }
 })
 watch([() => availableTabs.value.includes('ai') && props.online, modelRefresh], async ([canGenerate], _, onCleanup) => {
   if (!canGenerate) return
@@ -803,6 +837,8 @@ const modelLabel = computed(() => {
 })
 function billingLabel(result: GenerationPreview) {
   if (result.provider.source === 'user') return '由服务商计费，站内不扣积分'
+  const quote = platformQuote(result)
+  if (quote) return `最多预留 ${quote.estimatedReservedCredits.toLocaleString()} 积分，按实际用量结算`
   const hold = result.billing?.estimatedReservedCredits
   return hold == null ? '按平台实际用量计费' : `预计预留 ${hold.toLocaleString()} 积分，按实际用量结算`
 }
@@ -823,16 +859,19 @@ function openGuard(issue?: GuardIssue) {
 }
 
 const canRetryGeneration = computed(() => Boolean(props.generationError && props.lastGenerationOptions
-  && props.generationErrorCode !== 'MODEL_CONFIG_CHANGED'))
+  && props.generationErrorCode !== 'MODEL_CONFIG_CHANGED' && props.generationErrorCode !== 'GENERATION_QUOTE_CHANGED'))
 const canDowngradeGeneration = computed(() => Boolean(
   canRetryGeneration.value && !personalModel.value && (
     props.lastGenerationOptions?.model === 'advanced'
-    || props.generationErrorCode === 'INSUFFICIENT_CREDITS'
-    || props.generationErrorCode === 'insufficient_credits'
+    || (!props.lastGenerationOptions?.expectedBilling && (
+      props.generationErrorCode === 'INSUFFICIENT_CREDITS' || props.generationErrorCode === 'insufficient_credits'
+    ))
   )
 ))
 const generationErrorLabel = computed(() => {
   switch (props.generationErrorCode) {
+    case 'GENERATION_QUOTE_CHANGED':
+      return '平台费用已变化'
     case 'MODEL_CONFIG_CHANGED':
       return '模型配置已变更'
     case 'MODEL_CONFIG_UNAVAILABLE':
@@ -1337,7 +1376,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <button
           v-else class="wk-btn wk-btn-block" type="button" data-primary="true"
           :disabled="previewLoading || !project.active || !props.online || !!props.generationDisabledReason" @click="requestGeneration"
-        >{{ previewLoading ? '正在预览提示词…' : '按章纲生成整章' }}</button>
+        >{{ previewLoading ? '正在预览提示词…' : visibleQuote
+          ? `确认生成 · 最多 ${visibleQuote.estimatedReservedCredits.toLocaleString()} 积分` : '按章纲生成整章' }}</button>
         <p v-if="!props.generating && (props.generationDisabledReason || generationNotice)" class="prompt-preview-note" role="status">
           {{ props.generationDisabledReason || generationNotice }}
         </p>
@@ -1347,6 +1387,10 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           </div>
           <p>{{ props.generationError }}</p>
           <div class="generation-recovery-actions">
+            <button v-if="props.generationErrorCode === 'GENERATION_QUOTE_CHANGED'"
+              class="wk-btn wk-btn-xs" type="button" :disabled="props.generating || previewLoading || !props.online"
+              @click="openPromptPreview"
+            >重新预览费用</button>
             <button
               v-if="canRetryGeneration"
               class="wk-btn wk-btn-xs"
@@ -1360,8 +1404,8 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
               type="button"
               :disabled="props.generating || previewLoading || !!props.generationDisabledReason"
               data-primary="true"
-              @click="emit('downgradeGeneration')"
-            >切换基础档重试</button>
+              @click="downgradeGeneration"
+            >{{ props.lastGenerationOptions?.expectedBilling ? '预览基础档费用' : '切换基础档重试' }}</button>
             <button class="wk-btn wk-btn-xs" type="button" @click="openTab('drafts')">
               查看已保留片段
             </button>
