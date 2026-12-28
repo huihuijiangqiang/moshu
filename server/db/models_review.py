@@ -4,9 +4,25 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from db.base import Base, TimestampMixin
+
+
+class ChapterOutlineReview(Base):
+    """Latest editorial dispositions for a specific saved body and outline."""
+
+    __tablename__ = "chapter_outline_reviews"
+
+    chapter_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("chapters.id", ondelete="CASCADE"), primary_key=True
+    )
+    basis: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    decisions: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False)
+
+    __table_args__ = (CheckConstraint("version > 0", name="ck_outline_review_version_positive"),)
 
 
 class ChapterReviewRound(Base, TimestampMixin):

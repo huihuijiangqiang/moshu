@@ -3,11 +3,13 @@
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
 
 from db.models_codex import CodexEntry
+from db.models_consistency import ChapterOutlineState, OutboxEvent
 from db.models_core import ChapterBody
-from db.models_org import Org, OrgMember
+from db.models_org import ChapterAssignment, Org, OrgMember
+from db.models_usage import UsageLog
 
 pytestmark = pytest.mark.asyncio
 
@@ -66,6 +68,8 @@ async def test_review_uses_current_outline_saved_paragraphs_and_revision_scoped_
     assert set(result) == {
         "chapterId",
         "bodyRev",
+        "outlineRevision",
+        "decisions",
         "checks",
         "handoffState",
         "extractState",
@@ -155,15 +159,109 @@ async def test_authorized_read_only_member_can_review_first_chapter(
     await db.flush()
     response = await app_client.get(_path(), headers=auth_headers("reader"))
     assert response.status_code == 200
-    assert response.json() == {
+    report = response.json()
+    assert not report["decisions"]["editable"]
+    assert report == {
         "chapterId": "ch_a",
         "bodyRev": 4,
+        "outlineRevision": 0,
+        "decisions": {"version": 0, "editable": False, "items": {}, "basis": report["decisions"]["basis"]},
         "checks": [],
         "handoffState": "none",
         "extractState": None,
         "summaryState": None,
         "scanState": None,
     }
+
+
+async def test_manual_marks_are_independent_of_lexical_matches_and_do_not_update_the_story(
+    async_db_session, app_client, seed_project, auth_headers,
+):
+    db = async_db_session
+    chapter, = await seed_project()
+    chapter.outline = ["船夫回家。", "船夫回家。", "遇见驿卒。"]
+    body = _body(chapter.id, "<p>船夫回家。</p>")
+    db.add(body)
+    await db.commit()
+    headers = auth_headers("user_a")
+    first = (await app_client.get(_path(), headers=headers)).json()
+    marks = first["decisions"]
+    assert marks["editable"] and not marks["items"] and marks["version"] == 0
+    for step, (order, choice) in enumerate([(1, "missing"), (2, "replanned"), (3, "fulfilled"), (1, "pending")]):
+        result = await app_client.patch(_path() + "/outline", headers=headers, json={
+            "order": order, "decision": choice, "basis": marks["basis"], "baseVersion": step,
+        })
+        assert result.status_code == 200 and result.headers["cache-control"] == "private, no-store"
+        assert result.json()["version"] == step + 1
+    latest = (await app_client.get(_path(), headers=headers)).json()
+    assert latest["checks"] == first["checks"]
+    assert latest["decisions"]["items"] == {"2": "replanned", "3": "fulfilled"}
+    assert body.rev == 4 and body.content_html == "<p>船夫回家。</p>"
+    assert chapter.outline == ["船夫回家。", "船夫回家。", "遇见驿卒。"]
+    assert await db.scalar(select(OutboxEvent)) is None and await db.scalar(select(UsageLog)) is None
+    for invalid in [dict(order=4), dict(order=True), dict(decision="invented"), dict(instruction="extra")]:
+        request = {"order": 1, "decision": "missing", "basis": marks["basis"], "baseVersion": 4, **invalid}
+        assert (await app_client.patch(_path() + "/outline", headers=headers, json=request)).status_code == 422
+
+
+@pytest.mark.parametrize("change", ["body", "outline", "order", "another_window"])
+async def test_outline_mark_refuses_an_outdated_review(
+    change, async_db_session, app_client, seed_project, auth_headers,
+):
+    db = async_db_session
+    chapter, = await seed_project()
+    chapter.outline = ["送回木箱。", "烧毁密信。"]
+    body = _body("ch_a", "<p>他没找到木箱。</p>")
+    state = ChapterOutlineState(chapter_id="ch_a", revision=2)
+    db.add_all([body, state])
+    await db.commit()
+    headers = auth_headers("user_a")
+    mark = (await app_client.get(_path(), headers=headers)).json()["decisions"]
+    request = {"order": 1, "decision": "missing", "basis": mark["basis"], "baseVersion": 0}
+    path = _path() + "/outline"
+    assert (await app_client.patch(path, headers=headers, json=request)).status_code == 200
+    if change == "body":
+        body.rev += 1
+    elif change == "outline":
+        state.revision += 1
+    elif change == "order":
+        chapter.outline = list(reversed(chapter.outline))
+    await db.commit()
+    if change != "another_window":
+        request["baseVersion"] = 1
+    conflict = await app_client.patch(path, headers=headers, json={**request, "decision": "fulfilled"})
+    assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "MANUSCRIPT_REVIEW_STALE"
+    fresh = (await app_client.get(_path(), headers=headers)).json()["decisions"]
+    assert fresh["items"] == ({"1": "missing"} if change == "another_window" else {})
+    request.update(baseVersion=fresh["version"], basis=fresh["basis"], order=2)
+    result = await app_client.patch(path, headers=headers, json=request)
+    assert result.status_code == 200 and result.json()["items"]["2"] == "missing"
+    assert ("1" in result.json()["items"]) == (change == "another_window")
+
+
+@pytest.mark.parametrize("role", ["viewer", "editor", "writer", "outsider"])
+async def test_outline_marks_enforce_membership_and_assignment(
+    role, async_db_session, app_client, seed_project, make_user, auth_headers,
+):
+    db = async_db_session
+    db.add_all([Org(id="team", name="编辑部"), make_user("reader")])
+    await db.flush()
+    chapter, = await seed_project(org_id="team")
+    chapter.outline = ["船夫回家。"]
+    if role != "outsider":
+        db.add(OrgMember(org_id="team", user_id="reader", role=role))
+    db.add_all([_body("ch_a", "<p>他离开了。</p>"),
+                ChapterAssignment(chapter_id="ch_a", assigned_to="user_a", assigned_by="user_a")])
+    await db.commit()
+    basis = (await app_client.get(_path(), headers=auth_headers("user_a"))).json()["decisions"]["basis"]
+    headers = auth_headers("reader")
+    if role != "outsider":
+        data = (await app_client.get(_path(), headers=headers)).json()
+        assert data["decisions"]["editable"] == (role == "editor")
+    result = await app_client.patch(_path() + "/outline", headers=headers, json={
+        "basis": basis, "order": 1, "decision": "replanned", "baseVersion": 0,
+    })
+    assert result.status_code == (200 if role == "editor" else 403)
 
 
 async def test_failed_background_phase_exposes_only_display_evidence(

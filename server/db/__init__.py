@@ -35,7 +35,7 @@ from db.models_org import ChapterAssignment, Org, OrgMember
 from db.models_positioning import ProjectPositioning, ProjectPositioningRevision
 from db.models_production_assets import ProductionAsset
 from db.models_production_jobs import ProductionJob
-from db.models_review import ChapterReviewRound, ReviewComment
+from db.models_review import ChapterOutlineReview, ChapterReviewRound, ReviewComment
 from db.models_scene_cards import ChapterScene
 from db.models_timeline import TimelineEntry
 from db.models_usage import (
@@ -112,6 +112,7 @@ __all__ = [
     "ChapterAssignment",
     "ProjectPositioning",
     "ProjectPositioningRevision",
+    "ChapterOutlineReview",
     "ChapterReviewRound",
     "ReviewComment",
     "UserModelConfig",
