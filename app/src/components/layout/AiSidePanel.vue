@@ -142,6 +142,7 @@ const longContextMode = ref<ContextMode>('smart')
 const longAutoRun = ref(false)
 let longPollTimer: number | null = null
 let longAutoProvider: ModelBinding | undefined
+let longAutoRateId: string | undefined
 let longScope = 0
 let referenceStateRequest = 0
 let previewRequest: AbortController | undefined
@@ -310,7 +311,9 @@ async function updateLongPlan<T>(
   } catch (error) {
     if (scope !== longScope) return
     longAutoRun.value = false
-    longPlanError.value = modelChanged(error) ? refreshModelNotice()
+    longPlanError.value = conflictCode(error) === 'GENERATION_QUOTE_CHANGED'
+      ? '平台费率已变化，已暂停连续生成。本段未扣积分，请核对用量与费用后继续。'
+      : modelChanged(error) ? refreshModelNotice()
       : error instanceof ApiError ? fallback : error instanceof Error ? error.message : fallback
   } finally {
     if (scope === longScope) {
@@ -344,12 +347,14 @@ async function queueLongNext() {
   }
   await updateLongPlan(() => longGenerationApi.queueSegment(segment.id, {
     expectedProvider,
+    expectedRateId: longAutoRun.value ? longAutoRateId : undefined,
     model: longModel.value,
     contextMode: longContextMode.value,
     dialogueDensity: longDialogue.value,
     useStyleProfile: longUseStyle.value,
     instruction: longInstruction.value.trim()
   }), queued => {
+    if (longAutoRun.value && queued.rateId) longAutoRateId = queued.rateId
     if (longPlan.value) {
       longPlan.value = {
         ...longPlan.value,
@@ -382,6 +387,7 @@ async function pumpLongAutoRun() {
 function startLongAutoRun() {
   if (!longPlan.value || longRunning.value || !longNextSegment.value || longPlanBusy.value) return
   longAutoProvider = writingProvider()
+  longAutoRateId = undefined
   longAutoRun.value = true
   void pumpLongAutoRun()
 }
@@ -784,9 +790,28 @@ function writingProvider(): ModelBinding | undefined {
   if (choice.source === 'platform') return { source: 'platform', configId: null }
 }
 
+function conflictCode(error: unknown): string | undefined {
+  if (!(error instanceof ApiError) || error.status !== 409) return
+  try { return JSON.parse(error.message)?.detail?.code } catch { return undefined }
+}
+
 function modelChanged(error: unknown) {
-  if (!(error instanceof ApiError) || error.status !== 409) return false
-  try { return JSON.parse(error.message)?.detail?.code === 'MODEL_CONFIG_CHANGED' } catch { return false }
+  return conflictCode(error) === 'MODEL_CONFIG_CHANGED'
+}
+
+function segmentProblem(segment: LongGenerationPlan['segments'][number]) {
+  if (segment.validation?.checks.some(check => check.id === 'length' && !check.ok)) return '字数未通过校验'
+  switch (segment.errorCode) {
+    case 'generation_quote_changed': return '排队期间费率已变化，本段未扣积分，请核对费用后再试'
+    case 'model_config_changed': return '排队期间模型配置已变更，请确认后重试'
+    case 'insufficient_credits': return '可用积分不足，本段未下发'
+    case 'generation_access_revoked': return '已失去本章写作权限，生成已停止'
+    case 'generation_preflight_blocked': return '上下文超出预算，请缩小范围后重试'
+    case 'generation_preparation_failed': return '生成准备失败，请检查模型配置后重试'
+    case 'stream_interrupted': return '生成中断，可从已保存的内容继续'
+    case 'worker_dispatch_failed': return '分段暂时无法排队，请稍后重试'
+    default: return '本段生成未完成，请检查已保存的内容后重试'
+  }
 }
 
 function refreshModelNotice() {
@@ -1467,10 +1492,11 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           <label><span>目标字数</span><input v-model.number="longTargetWords" type="number" min="800" max="1000000" step="1000" :disabled="longPlanLocked" /></label>
           <label><span>每段字数</span><input v-model.number="longSegmentWords" type="number" min="800" max="32000" step="200" :disabled="longPlanLocked" /></label>
           <div v-if="personalModel" class="personal-model"><span>个人模型</span><strong :title="personalModel">{{ personalModel }}</strong></div>
-          <label v-else><span>模型档位</span><select v-model="longModel"><option value="basic">均衡</option><option value="advanced">高级</option></select></label>
-          <label><span>上下文</span><select v-model="longContextMode"><option value="smart">智能</option><option value="standard">标准</option><option value="deep">深度</option><option value="fast">快速</option></select></label>
+          <label v-else><span>模型档位</span><select v-model="longModel" :disabled="longPlanBusy || longRunning || longAutoRun"><option value="basic">基础档</option><option value="advanced">高级档</option></select></label>
+          <label><span>上下文</span><select v-model="longContextMode" :disabled="longPlanBusy || longRunning || longAutoRun"><option value="smart">智能</option><option value="standard">标准</option><option value="deep">深度</option><option value="fast">快速</option></select></label>
         </div>
         <p v-if="personalModel" class="model-billing">由服务商按段计费，站内不扣积分</p>
+        <p v-else-if="configuredModel.source === 'platform'" class="model-billing">平台按段结算积分，连写期间费率变化会暂停。<RouterLink to="/usage">查看费用</RouterLink></p>
         <ProseControls
           v-model:dialogue="longDialogue" v-model:use-style="longUseStyle"
           v-model:instruction="longInstruction" scope="segment"
@@ -1487,7 +1513,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             <div v-for="segment in longPlan.segments" :key="segment.id" class="long-generation-segment" :data-status="segment.status">
               <span class="long-generation-index">{{ String(segment.index + 1).padStart(2, '0') }}</span>
               <span class="long-generation-segment-main"><strong>{{ segment.status === 'running' ? '生成中' : segment.status === 'ready' ? '待合并' : segment.status === 'accepted' ? '已采纳' : segment.status === 'failed' ? '需要重试' : segment.status === 'skipped' ? '已跳过' : '待生成' }}</strong><small>{{ segment.generatedWords.toLocaleString() }} / {{ segment.targetWords.toLocaleString() }} 字</small></span>
-              <span v-if="segment.errorCode" class="long-generation-segment-error">{{ segment.validation?.checks.some((check) => check.id === 'length' && !check.ok) ? '字数未通过校验' : segment.errorCode === 'model_config_changed' ? '排队期间模型配置已变更，请确认后重试' : segment.errorCode === 'generation_preparation_failed' ? '生成准备失败，请检查模型配置后重试' : segment.errorCode }}</span>
+              <span v-if="segment.errorCode" class="long-generation-segment-error">{{ segmentProblem(segment) }}</span>
             </div>
           </div>
           <div class="long-generation-actions"><button v-if="!longPlanLocked" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="createLongPlan">更新计划</button><button class="wk-btn" type="button" :disabled="longPlanBusy || longRunning || !longNextSegment || longFailedNeedsReset" @click="queueLongNext">{{ longPlanBusy ? '排队中…' : longRunning ? '当前段生成中…' : longNextSegment?.status === 'failed' ? '重试当前段' : '生成下一段' }}</button><button v-if="longNextSegment?.status === 'failed' && longNextSegment.generatedWords > 0" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="resetLongFailedSegment">清空并重写</button><button class="wk-btn" type="button" :disabled="longPlanBusy || (!longAutoRun && (longRunning || !longNextSegment))" @click="toggleLongAutoRun">{{ longAutoRun ? '暂停连续生成' : '连续生成剩余' }}</button><button class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || !longReadyCount" @click="mergeLongPlan">{{ longComplete ? '合并全部候选' : '合并已完成段落' }}</button></div>

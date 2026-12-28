@@ -126,6 +126,7 @@ export interface LongGenerationOptions {
   model?: GenerateOptions['model']
   providerModel?: string
   expectedProvider?: ModelBinding
+  expectedRateId?: string
   useStyleProfile?: boolean
   dialogueDensity?: GenerateOptions['dialogueDensity']
   contextMode?: ContextMode
@@ -137,6 +138,7 @@ export function longGenerationPayload(options: LongGenerationOptions = {}) {
     model: options.model ?? 'basic',
     modelId: options.providerModel,
     expectedProvider: options.expectedProvider,
+    expectedRateId: options.expectedRateId,
     useStyleProfile: options.useStyleProfile ?? true,
     dialogueDensity: options.dialogueDensity ?? 'mid',
     contextMode: options.contextMode ?? 'smart',
@@ -287,7 +289,7 @@ export const longGenerationApi = {
     return request<LongGenerationPlan>(`/generate/long-plan/${encodeURIComponent(chapterId)}`)
   },
 
-  async queueSegment(segmentId: string, options: LongGenerationOptions = {}): Promise<LongGenerationSegment & { taskId?: string }> {
+  async queueSegment(segmentId: string, options: LongGenerationOptions = {}): Promise<LongGenerationSegment & { taskId?: string; rateId?: string }> {
     if (USE_MOCK) throw new GenerationError('long_generation_requires_real_service', '长篇分段需要连接真实服务')
     return request<LongGenerationSegment & { taskId?: string }>(`/generate/long-segments/${encodeURIComponent(segmentId)}/generate`, {
       method: 'POST',

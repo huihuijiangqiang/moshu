@@ -841,6 +841,36 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it('连续生成沿用首段费率，下一段变价未排队时停止自动下发', async () => {
+    const segments = ['one', 'two'].map((id, index) => ({
+      id, index, targetWords: 1200, status: 'pending' as const, revision: 0, generatedWords: 0
+    }))
+    const plan = { chapterId: 'ch87', totalSegments: 2, segments }
+    const rateId = 'f'.repeat(64)
+    vi.spyOn(generationApi.longGenerationApi, 'getPlan').mockResolvedValueOnce(plan)
+      .mockResolvedValue({ ...plan, segments: [{ ...segments[0], status: 'ready' }, segments[1]] })
+    const queue = vi.spyOn(generationApi.longGenerationApi, 'queueSegment')
+      .mockResolvedValueOnce({ ...segments[0], status: 'running', rateId })
+      .mockRejectedValue(new ApiError(409, JSON.stringify({ detail: { code: 'GENERATION_QUOTE_CHANGED' } })))
+    const { wrapper } = await mountPanel()
+    await wrapper.findAll('.wk-tab').find(button => button.text() === '长篇')!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.long-generation-actions button').find(button => button.text() === '连续生成剩余')!.trigger('click')
+    await flushPromises()
+    expect(queue.mock.calls[0][1]?.expectedRateId).toBeUndefined()
+    expect(wrapper.get('.long-generation-fields select').attributes('disabled')).toBeDefined()
+    const refresh = () => wrapper.get('[aria-label="刷新长篇计划"]').trigger('click')
+    await refresh()
+    await flushPromises()
+    expect(queue).toHaveBeenCalledWith('two', expect.objectContaining({ expectedRateId: rateId }))
+    expect(wrapper.text()).toContain('平台费率已变化，已暂停连续生成')
+    expect(wrapper.text()).not.toContain('连续生成已开启')
+    await refresh()
+    await flushPromises()
+    expect(queue).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it('offers a fenced rewrite when a failed long segment is already over length', async () => {
     const failed = {
       id: 'segment-overflow', index: 0, targetWords: 12000, status: 'failed' as const,
