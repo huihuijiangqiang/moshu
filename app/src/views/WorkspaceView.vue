@@ -8,6 +8,7 @@ import { shortTitle } from '@/components/layout/manuscript-title'
 import ChapterPanel from '@/components/layout/ChapterPanel.vue'
 import AiSidePanel from '@/components/layout/AiSidePanel.vue'
 import AiFloatingBar from '@/components/editor/AiFloatingBar.vue'
+import GenerationCostDialog from '@/components/editor/GenerationCostDialog.vue'
 import DraftComparison from '@/components/editor/DraftComparison.vue'
 import ChapterVersionDrawer from '@/components/editor/ChapterVersionDrawer.vue'
 import TextReplacementDrawer from '@/components/editor/TextReplacementDrawer.vue'
@@ -61,6 +62,7 @@ const visibleReaderParagraphs = computed(() => readerParagraphs.value.slice(
 ))
 const chapterId = computed(() => store.activeId)
 const generating = ref(false)
+const costDialog = ref<InstanceType<typeof GenerationCostDialog>>()
 const generationError = ref('')
 const generationErrorCode = ref('')
 const lastGenerationOptions = ref<GenerationControls | null>(null)
@@ -954,10 +956,13 @@ async function rejectGenerationDraft(id: string) {
   }
 }
 
-function continueGenerationDraft(draft: GenerationDraftDetail, options: GenerationControls) {
+async function continueGenerationDraft(draft: GenerationDraftDetail, options: GenerationControls) {
   if (!store.canGenerate || editorActionBlocked()) return
   if (!editor.value || draft.chapterId !== store.activeId || !draft.content.trim() || generating.value || readOnly.value) return
   if (draft.status !== 'failed' || acceptingDraft.value) return
+  const confirmed = await costDialog.value?.confirm({ chapterId: draft.chapterId, ...options }, draft.id)
+  if (!confirmed || disposed || !store.canGenerate || !editor.value || draft.chapterId !== store.activeId ||
+      generating.value || acceptingDraft.value || readOnly.value || editorActionBlocked()) return
   generationError.value = ''
   generationErrorCode.value = ''
   generating.value = true
@@ -966,7 +971,7 @@ function continueGenerationDraft(draft: GenerationDraftDetail, options: Generati
   try {
     const stop = generationDraftApi.continue(
       draft.id,
-      options,
+      { ...options, ...confirmed },
       {
         onChunk: (text) => {
           if (candidateId && draft.chapterId === store.activeId) editor.value?.commands.appendDraftText(text)
@@ -1140,7 +1145,13 @@ async function generateWhenEditorReady(expectedChapter: string, options: Generat
       !bodyReady.value || hasRenderableChapterContent(html.value) || recoveryDraft.value || saveConflict.value) return
     const current = editor.value
     if (!disposed && current && !current.isDestroyed && current.view.dom.isConnected) {
-      generate(options)
+      const confirmed = await costDialog.value?.confirm({
+        chapterId: expectedChapter, ...options, expectedProvider: aiPanel.value?.writingProvider()
+      })
+      if (confirmed && !disposed && bodyReady.value && store.activeId === expectedChapter &&
+          !hasRenderableChapterContent(html.value) && !recoveryDraft.value && !saveConflict.value) {
+        generate({ ...options, ...confirmed })
+      }
       return
     }
     await new Promise<void>((resolve) => window.setTimeout(resolve, 16))
@@ -1176,7 +1187,7 @@ function downgradeGeneration() {
   }
 }
 
-function runInline(action: string) {
+async function runInline(action: string) {
   if (!store.canGenerate || editorActionBlocked()) return
   if (!editor.value || !store.activeId || generating.value || readOnly.value) return
   const { from, to } = editor.value.state.selection
@@ -1189,22 +1200,26 @@ function runInline(action: string) {
     ? 800
     : Math.max(300, Math.min(3000, selectedText.length * (inlineAction === '扩写' ? 2 : 1)))
 
+  const source = editor.value.state.doc
+  const options: InlineGenerateOptions = {
+    expectedProvider: aiPanel.value?.writingProvider(),
+    chapterId: store.activeId, targetWords, model: 'basic',
+    useStyleProfile: inlineAction === '按我的风格', dialogueDensity: 'mid',
+    action: inlineAction, selectedText, nearbyText
+  }
+  const confirmed = await costDialog.value?.confirm(options)
+  if (!confirmed || disposed || !store.canGenerate || !editor.value || options.chapterId !== store.activeId ||
+      generating.value || readOnly.value || editorActionBlocked()) return
+  if (!editor.value.state.doc.eq(source) || editor.value.state.selection.from !== from || editor.value.state.selection.to !== to) {
+    chapterActionError.value = '正文或选区已变动，请重新选择后操作。未发起生成。'
+    return
+  }
   generationError.value = ''
   generationErrorCode.value = ''
   generating.value = true
   editor.value.chain().focus().insertAiDraft().run()
   abort = streamInline(
-    {
-      expectedProvider: aiPanel.value?.writingProvider(),
-      chapterId: store.activeId,
-      targetWords,
-      model: 'basic',
-      useStyleProfile: inlineAction === '按我的风格',
-      dialogueDensity: 'mid',
-      action: inlineAction,
-      selectedText,
-      nearbyText
-    },
+    { ...options, ...confirmed },
     {
       onChunk: (text) => editor.value?.commands.appendDraftText(text),
       onMeta: attachDraftIdentity,
@@ -1272,6 +1287,7 @@ function openActiveSceneGuard() {
 
 <template>
   <div class="wk-cols manuscript" :data-zen="shell.zen" :style="{ gridTemplateColumns: cols }">
+    <GenerationCostDialog ref="costDialog" :chapter-id="store.activeId" :online="online" />
     <!-- 左：章节 -->
     <aside class="wk-pane wk-pane-left" :data-collapsed="!shell.leftOpen" aria-label="章节">
       <button class="panel-mobile-close" type="button" title="关闭章节" aria-label="关闭章节" @click="shell.leftOpen = false">

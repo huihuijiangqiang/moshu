@@ -220,6 +220,28 @@ export const manuscriptApi = {
   }
 }
 
+export interface GenerationEstimate {
+  chapterId: string
+  modelId: string
+  provider: ModelBinding
+  targetWords: number
+  promptTokens: number
+  reservedOutput: number
+  billing: NonNullable<GenerateOptions['expectedBilling']> | { mode: 'user_key'; estimatedReservedCredits: 0 }
+}
+
+export const generationCostApi = {
+  async estimate(options: GenerateOptions | InlineGenerateOptions, draftId?: string, signal?: AbortSignal) {
+    if (USE_MOCK) return null
+    const { chapterId, ...continuation } = options
+    return request<GenerationEstimate>(
+      draftId ? `/generate/drafts/${encodeURIComponent(draftId)}/continue/estimate` : '/generate/estimate',
+      { method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draftId ? continuation : { chapterId, ...continuation }) }
+    )
+  }
+}
+
 export const generationDraftApi = {
   async list(chapterId: string): Promise<GenerationDraftSummary[]> {
     if (USE_MOCK) return []
@@ -260,6 +282,8 @@ export const generationDraftApi = {
     model?: GenerateOptions['model']
     modelId?: string
     expectedProvider?: ModelBinding
+    expectedBilling?: GenerateOptions['expectedBilling']
+    stopAtParagraph?: boolean
     contextMode?: ContextMode
     useStyleProfile?: boolean
     dialogueDensity?: GenerateOptions['dialogueDensity']
