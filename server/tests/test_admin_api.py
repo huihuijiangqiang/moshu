@@ -41,7 +41,8 @@ async def test_admin_overview_returns_real_counts(
         "projects": 1,
         "active_consistency_runs": 0,
         "open_guard_issues": 0,
-        "active_sessions": 0,
+        # The administrator making this request has an active, revocable session.
+        "active_sessions": 1,
     }
 
 
