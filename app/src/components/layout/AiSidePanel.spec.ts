@@ -919,6 +919,10 @@ describe('writing reference side panel', () => {
     expect(quote.mock.calls[0][3]).toBe('one')
     expect(queue).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('连续生成已开启')
+    const actions = wrapper.get('.long-generation-actions').text()
+    expect(actions).toContain('待确认费用')
+    expect(actions).not.toContain('排队中')
+    expect(actions).not.toContain('暂停连续生成')
     await wrapper.get('dialog input').setValue('24')
     expect(wrapper.get('dialog').text()).toContain('本轮最多 48 积分')
     if (scenario === '换章' || scenario === '取消') {

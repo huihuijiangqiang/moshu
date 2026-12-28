@@ -144,6 +144,7 @@ const longDialogue = ref<GenerationControls['dialogueDensity']>('mid')
 const longUseStyle = ref(true)
 const longPlanLoading = ref(false)
 const longPlanBusy = ref(false)
+const longSubmitting = ref(false)
 const longPlanError = ref('')
 const longModel = ref<'basic' | 'advanced'>('basic')
 const longContextMode = ref<ContextMode>('smart')
@@ -270,6 +271,7 @@ function resetLongScope() {
   clearLongPoll()
   longPlanLoading.value = false
   longPlanBusy.value = false
+  longSubmitting.value = false
   longPlan.value = null
   longPlanError.value = ''
 }
@@ -415,10 +417,15 @@ async function queueLongNext() {
       }
       longApprovedSegments.delete(segment.id)
     }
-    return longGenerationApi.queueSegment(segment.id, {
-      ...options, expectedProvider: provider, expectedRevision: segment.revision,
-      expectedBilling: billing, expectedRateId: automatic ? longAutoRateId : billing?.rateId
-    })
+    longSubmitting.value = true
+    try {
+      return await longGenerationApi.queueSegment(segment.id, {
+        ...options, expectedProvider: provider, expectedRevision: segment.revision,
+        expectedBilling: billing, expectedRateId: automatic ? longAutoRateId : billing?.rateId
+      })
+    } finally {
+      if (scope === longScope) longSubmitting.value = false
+    }
   }, queued => {
     if (!queued) return
     if (longAutoRun.value && !longAutoRateId && queued.rateId) longAutoRateId = queued.rateId
@@ -1673,7 +1680,22 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
               <span v-if="segment.errorCode" class="long-generation-segment-error">{{ segmentProblem(segment) }}</span>
             </div>
           </div>
-          <div class="long-generation-actions"><button v-if="!longPlanLocked" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="createLongPlan">更新计划</button><button class="wk-btn" type="button" :disabled="longPlanBusy || longRunning || !longNextSegment || longFailedNeedsReset" @click="queueLongNext">{{ longPlanBusy ? '排队中…' : longRunning ? '当前段生成中…' : longNextSegment?.status === 'failed' ? '重试当前段' : '生成下一段' }}</button><button v-if="longNextSegment?.status === 'failed' && longNextSegment.generatedWords > 0" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="resetLongFailedSegment">清空并重写</button><button class="wk-btn" type="button" :disabled="longPlanBusy || (!longAutoRun && (longRunning || !longNextSegment))" @click="toggleLongAutoRun">{{ longAutoRun ? '暂停连续生成' : '连续生成剩余' }}</button><button class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || !longReadyCount" @click="mergeLongPlan">{{ longComplete ? '合并全部候选' : '合并已完成段落' }}</button></div>
+          <div class="long-generation-actions">
+            <button v-if="!longPlanLocked" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="createLongPlan">更新计划</button>
+            <button class="wk-btn" type="button"
+              :disabled="longPlanBusy || longRunning || !longNextSegment || longFailedNeedsReset" @click="queueLongNext">
+              {{ longCostDialog?.shown && !longAutoRun ? '待确认费用' : longSubmitting ? '排队中…' :
+                longRunning ? '当前段生成中…' : longNextSegment?.status === 'failed' ? '重试当前段' : '生成下一段' }}
+            </button>
+            <button v-if="longNextSegment?.status === 'failed' && longNextSegment.generatedWords > 0"
+              class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="resetLongFailedSegment">清空并重写</button>
+            <button class="wk-btn" type="button"
+              :disabled="longPlanBusy || (!longAutoRun && (longRunning || !longNextSegment))" @click="toggleLongAutoRun">
+              {{ longAutoRun ? (longCostDialog?.shown ? '待确认费用' : '暂停连续生成') : '连续生成剩余' }}
+            </button>
+            <button class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || !longReadyCount"
+              @click="mergeLongPlan">{{ longComplete ? '合并全部候选' : '合并已完成段落' }}</button>
+          </div>
           <p v-if="longAutoRun && (!longPlanBusy || longRunning)" class="long-generation-state" role="status">连续生成已开启，每段完成后自动排队下一段，遇到失败会暂停。</p>
         </template>
         <button v-else class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || longPlanLoading || !project.activeId" @click="createLongPlan">{{ longPlanBusy ? '创建中…' : '创建长篇计划' }}</button>

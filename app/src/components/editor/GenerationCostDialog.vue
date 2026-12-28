@@ -92,7 +92,7 @@ function confirm(
 
 watch(() => [props.chapterId, props.online], () => finish())
 onBeforeUnmount(() => finish())
-defineExpose({ confirm })
+defineExpose({ confirm, shown })
 </script>
 
 <template>
