@@ -6,6 +6,7 @@ surface lexical evidence and leave the final judgement to the author.
 """
 
 import re
+from collections import defaultdict
 from typing import Any
 
 _COMMON_BIGRAMS = {
@@ -150,20 +151,27 @@ def build_prompt_coverage(
 ) -> dict[str, Any]:
     """Report which planning requirements reached the exact prompt package."""
     checks = [dict(check) for check in guidance.get("inputChecks", [])]
-    outline_requirements = _outline_dramatic_requirements(outline_nodes or [], outline_source_id)
+    outline_requirements = _outline_dramatic_requirements(
+        outline_nodes or [], outline_source_id, include_plain=task == "chapter",
+    )
     all_requirements = [*guidance.get("requirements", []), *outline_requirements]
     applicability = "chapter" if task == "chapter" else "reference"
     for requirement in all_requirements:
         raw_expected = [str(value) for value in requirement.get("expected", []) if str(value).strip()]
         included = bool(raw_expected) and all(value in included_content for value in raw_expected)
-        expected = [value if len(value) <= 240 else value[:237] + "..." for value in raw_expected]
         source_type = requirement.get("sourceType", "plan")
+        expected = [
+            value if len(value) <= 240 else
+            (value[:120] + "..." + value[-117:] if source_type == "outline" else value[:237] + "...")
+            for value in raw_expected
+        ]
         checks.append(
             {
                 "id": requirement["id"],
                 "checkType": "requirement",
                 "sourceType": source_type,
                 "sourceId": requirement.get("sourceId"),
+                **({"outlineOrder": requirement["outlineOrder"]} if "outlineOrder" in requirement else {}),
                 "semanticType": requirement.get("semanticType"),
                 "sceneOrder": requirement.get("sceneOrder"),
                 "label": requirement["label"],
@@ -196,13 +204,10 @@ def build_prompt_coverage(
 def _outline_dramatic_requirements(
     outline_nodes: list[str],
     source_id: str | None,
+    *,
+    include_plain: bool = True,
 ) -> list[dict[str, Any]]:
-    """Turn legacy structural outline lines into auditable drama contracts.
-
-    Imported projects often predate scene cards.  Their outline still carries
-    the most important dramatic promises, so keep those promises in the same
-    coverage and post-draft checks as scene-card requirements.
-    """
+    """Keep positional identity even for repeated plain or structured lines."""
     if not source_id:
         return []
     labels: tuple[tuple[str, str, str], ...] = (
@@ -217,30 +222,167 @@ def _outline_dramatic_requirements(
     )
     requirements: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw_node in outline_nodes:
-        node = str(raw_node).strip()
-        for prefix, semantic_type, label in labels:
-            if not node.startswith(prefix):
-                continue
-            value = node[len(prefix) :].strip().rstrip("】")
-            if not value:
-                continue
-            key = f"{semantic_type}:{value}"
-            if key in seen:
-                continue
-            seen.add(key)
-            requirements.append(
-                {
-                    "id": f"outline.{source_id}.{semantic_type}",
-                    "sourceType": "outline",
-                    "sourceId": source_id,
-                    "label": label,
-                    "expected": [value],
-                    "semanticType": semantic_type,
-                }
-            )
-            break
+    for order, raw_node in enumerate(outline_nodes, 1):
+        node = raw_node.strip() if isinstance(raw_node, str) else ""
+        if not node:
+            continue
+        semantic_type, label, value = "event", f"细纲 {order}", node
+        for prefix, kind, title in labels:
+            if node.startswith(prefix):
+                suffix = node[len(prefix):].strip().rstrip("】")
+                if prefix.endswith("（"):
+                    suffix = re.sub(r"^[^）]+）[：:]?", "", suffix).strip()
+                semantic_type, label, value = kind, title, suffix
+                break
+        if not value or (semantic_type == "event" and not include_plain):
+            continue
+        # Legacy named contracts keep their original public IDs.
+        key = semantic_type if semantic_type != "event" and semantic_type not in seen else f"{semantic_type}.{order}"
+        seen.add(semantic_type)
+        requirements.append({
+            "id": f"outline.{source_id}.{key}",
+            "sourceType": "outline",
+            "sourceId": source_id,
+            "outlineOrder": order,
+            "label": label,
+            "expected": [value],
+            "semanticType": semantic_type,
+        })
     return requirements
+
+
+_ACTION_ALIASES = {
+    "归还": "交还", "还给": "交还", "回绝": "拒绝", "答允": "答应",
+    "揭露": "揭穿", "摧毁": "毁掉", "烧毁": "烧掉", "救下": "救出",
+    "找着": "找到", "逃离": "逃出", "签名": "签字", "同意": "答应",
+}
+_ACTION_WORD = re.compile("|".join(_ACTION_ALIASES))
+_OUTLINE_WORD = re.compile(r"[\u3400-\u9fff]{2,}|[a-z0-9][a-z0-9_-]{1,}")
+_DENIAL = re.compile(r"没有|并未|未曾|没能|未能|尚未|拒绝|不肯|不愿|拒不|不会|不曾")
+_HYPOTHESIS = re.compile(r"如果|打算|准备|计划|假如|假设|推演|想象|想要")
+
+
+def _outline_terms(text: str) -> set[str]:
+    """Use whole Latin words and overlapping Han pairs, retaining only distinct terms."""
+    words = set()
+    normalized = _ACTION_WORD.sub(lambda match: _ACTION_ALIASES[match.group()], text.lower())
+    for run in _OUTLINE_WORD.findall(normalized):
+        if run.isascii():
+            words.add(run)
+        else:
+            words.update(run[i:i + 2] for i in range(len(run) - 1))
+    return words - _COMMON_BIGRAMS
+
+
+def _outline_evidence(checks: list[dict], content: str) -> dict[str, dict]:
+    """Index a candidate once. Rank nearby evidence rather than collecting
+    unrelated names across an entire chapter. A match is not a semantic verdict.
+    """
+    nodes = [
+        check for check in checks
+        if check.get("sourceType") == "outline" and check.get("checkType") == "requirement"
+        and check.get("applicability") != "reference"
+    ]
+    if not nodes:
+        return {}
+    clauses = {
+        node["id"]: [
+            (part, terms)
+            for value in node.get("expected", [])
+            for part in re.split(r"[。！？；!?\n]+|\.{3}", str(value))
+            if (terms := _outline_terms(part))
+        ]
+        for node in nodes
+    }
+    vocabulary = {word for parts in clauses.values() for _, terms in parts for word in terms}
+    excerpts: list[tuple[int, str]] = []
+    postings: dict[str, list[int]] = defaultdict(list)
+    paragraphs = (line.strip() for line in content.splitlines() if line.strip())
+    for number, paragraph in enumerate(paragraphs, 1):
+        # An imported draft may have no line breaks. Don't cite its opening
+        # sentence for a match thousands of characters later.
+        for start in range(0, len(paragraph), 120):
+            part = paragraph[start:start + 144]
+            for word in _outline_terms(part) & vocabulary:
+                if len(postings[word]) <= 64:
+                    postings[word].append(len(excerpts))
+            excerpts.append((number, part))
+            if start + 144 >= len(paragraph):
+                break
+
+    results = {}
+    for node in nodes:
+        parts = clauses[node["id"]]
+        found: dict[int, str] = {}
+        anchors: list[int] = []
+        complete = bool(parts) and not node.get("expectedTruncated")
+        for phrase, words in parts:
+            # Ignore ubiquitous names and speech patterns as independent proof.
+            # A short exchange often spans several adjacent paragraphs. Build
+            # clusters only around indexed matches; repeated words count once.
+            candidates: dict[int, set[str]] = defaultdict(set)
+            for word in words:
+                indexes = postings.get(word, ())
+                if len(indexes) <= 64:
+                    for index in indexes:
+                        candidates[index].add(word)
+            if not candidates:
+                complete = False
+                continue
+            best_rank = (0, 0, 0, 0)
+            for start in candidates:
+                matched: set[str] = set()
+                length = 0
+                for end in range(start, min(start + 4, len(excerpts))):
+                    length += len(excerpts[end][1])
+                    if length > 144:
+                        break
+                    if end not in candidates:
+                        continue
+                    matched.update(candidates[end])
+                    rarity = sum(64 // len(postings[word]) for word in matched)
+                    rank = (len(matched), rarity, -length, -start)
+                    if rank > best_rank:
+                        best_rank = rank
+                        first, last = start, end
+            hits = best_rank[0]
+            excerpt = "".join(part for _, part in excerpts[first:last + 1])
+            if hits >= 2 or (len(words) == 1 and len(phrase.strip()) <= 4):
+                matches = [i for i in range(first, last + 1) if i in candidates]
+                anchor = max(matches, key=lambda i: len(candidates[i]))
+                anchors.append(excerpts[anchor][0])
+                for index in matches:
+                    number, part = excerpts[index]
+                    found.setdefault(number, part)
+            # A shared character's name, intention or denial is insufficient.
+            # Short promises need a close match. Long sentences usually span
+            # several paragraphs; require a cluster for each separate sentence.
+            if (
+                hits < 3 or (hits * 2 < len(words) if len(words) <= 9 else hits * 6 < len(words))
+                or any(bool(pattern.search(phrase)) != bool(pattern.search(excerpt))
+                       for pattern in (_DENIAL, _HYPOTHESIS))
+            ):
+                complete = False
+        level = "supported" if complete else "partial" if found else "not_found"
+        message = {
+            "supported": "找到与细纲相符的局部措辞。请对照人物、行动和实际结果。",
+            "partial": "只有部分字面证据，或行动仍是计划、否定和推演。请核对是否已兑现。",
+            "not_found": "未找到明确字面证据。可能换了说法或主动改纲，请核对后决定是否补写。",
+        }[level]
+        if node.get("expectedTruncated"):
+            message = "长节点仅核对首尾节选，请查看完整细纲。" + message
+        # Show evidence from separate clauses before filling the remaining
+        # slots with more lines of a single exchange.
+        numbers = sorted(list(dict.fromkeys([*anchors, *found]))[:3])
+        results[node["id"]] = {
+            "matchLevel": level,
+            "status": "evidence_found" if complete else "author_review",
+            "severity": "warning" if level == "not_found" else "info",
+            "message": message,
+            "paragraphNumbers": numbers,
+            "evidence": [f"第 {number} 段 · {found[number]}" for number in numbers],
+        }
+    return results
 
 
 def _salient_terms(values: list[str]) -> list[str]:
@@ -936,12 +1078,17 @@ def assess_draft_coverage(prompt_coverage: dict[str, Any] | None, content: str) 
         return None
     normalized_content = (content or "").lower()
     checks: list[dict[str, Any]] = []
+    outline = _outline_evidence(prompt_coverage.get("checks", []), content or "")
     for original in prompt_coverage.get("checks", []):
         if original.get("checkType") != "requirement":
             checks.append(dict(original))
             continue
 
         check = dict(original)
+        if check.get("sourceType") == "outline" and check["id"] in outline:
+            check.update(outline[check["id"]])
+            checks.append(check)
+            continue
         expected = [str(value) for value in check.get("expected", []) if str(value).strip()]
         terms = _salient_terms(expected)
         matches = [term for term in terms if term.lower() in normalized_content]

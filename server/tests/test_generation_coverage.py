@@ -238,11 +238,85 @@ def test_legacy_outline_weak_hook_is_reviewed_in_draft():
     assert by_id["quality.chapter_hook"]["status"] == "author_review"
 
 
-def test_legacy_outline_without_drama_nodes_remains_compatible():
+def _outline_report(outline, task="chapter", included=None):
+    return build_prompt_coverage(
+        {}, included_content=included if included is not None else "\n".join(outline),
+        task=task, outline_nodes=outline, outline_source_id="c",
+    )
+
+
+def test_plain_outline_keeps_original_order_and_legacy_ids_on_repeated_nodes():
+    line = "唐露把钥匙交还木匠"
+    turn = "策略失效：木匠已将锁换成了两个互不通用的铜芯"
+    report = _outline_report(
+        ["  ", line, turn, None, line, turn, "策略失效："], included=turn,
+    )
+    checks = [item for item in report["checks"] if item["checkType"] == "requirement"]
+    assert [item["outlineOrder"] for item in checks] == [2, 3, 5, 6]
+    assert [item["id"] for item in checks] == [
+        "outline.c.event.2", "outline.c.turn", "outline.c.event.5", "outline.c.turn.6",
+    ]
+    assert [item["status"] for item in checks] == ["attention", "included", "attention", "included"]
+    assert checks[0]["label"] == "细纲 2"
+    assert report["blocking"] is False
+
+
+def test_plain_outline_matches_local_action_alias_and_preserves_paragraph_locations():
+    prompt = _outline_report(["唐露把钥匙归还木匠。木匠烧毁了旧图纸。", "黄鹂扑进窗户"])
+    report = assess_draft_coverage(
+        prompt, "院里落过雪。\n\n 唐露把钥匙还给木匠。 \r\n \n 木匠烧掉了旧图纸。\n",
+    )
+    matched, missing = report["checks"][:2]
+    assert matched["status"] == "evidence_found"
+    assert matched["matchLevel"] == "supported"
+    assert matched["paragraphNumbers"] == [2, 3]
+    assert matched["evidence"] == ["第 2 段 · 唐露把钥匙还给木匠。", "第 3 段 · 木匠烧掉了旧图纸。"]
+    assert missing["matchLevel"] == "not_found"
+    assert missing["paragraphNumbers"] == missing["evidence"] == []
+    assert report["blocking"] is False
+    assert prompt["checks"][0]["status"] == "included"
+
+
+def test_plain_outline_distinguishes_partial_evidence_and_modality():
+    for draft in (
+        "唐露没有把钥匙交还木匠。",
+        "唐露打算把钥匙交还木匠。",
+        "唐露把钥匙交还木匠。",
+    ):
+        second_event = "" if "没有" in draft or "打算" in draft else "木匠烧掉了旧图纸。"
+        prompt = _outline_report(["唐露把钥匙交还木匠。" + second_event])
+        check = assess_draft_coverage(prompt, draft)["checks"][0]
+        assert check["matchLevel"] == "partial"
+        assert check["status"] == "author_review"
+        assert check["severity"] == "info"
+        assert check["paragraphNumbers"] == [1]
+
+
+def test_plain_outline_does_not_pool_distant_matches_or_ubiquitous_names():
+    prompt = _outline_report(["唐露到树林交还船票"])
+    unrelated = "唐露来了。\n" * 80 + "树林里很静。\n" + "闻得到香气。\n" * 8 + "船票涨价。"
+    assert assess_draft_coverage(prompt, unrelated)["checks"][0]["matchLevel"] == "not_found"
+
+
+def test_plain_outline_finds_late_evidence_in_single_line_and_bounds_long_nodes():
+    action = "唐露把钥匙归还木匠"
+    long_line = action + "一" * 260 + "火盆旁有一对灰手套"
+    prompt = _outline_report([action, long_line])
+    report = assess_draft_coverage(prompt, "雨。" * 400 + action + "，火盆旁有一对灰手套。")
+    plain, clipped = report["checks"][:2]
+    assert action in plain["evidence"][0]
+    assert len(plain["evidence"][0]) < 160
+    assert clipped["expectedTruncated"] is True
+    assert len(clipped["expected"][0]) == 240
+    assert clipped["expected"][0].endswith("火盆旁有一对灰手套")
+    assert clipped["matchLevel"] == "partial"
+
+
+def test_plain_outline_does_not_require_entire_chapter_in_inline_tasks():
     report = build_prompt_coverage(
         {"inputChecks": [], "requirements": []},
         included_content="沈禾去粮铺谈青谷收购价",
-        task="chapter",
+        task="continue",
         outline_nodes=["沈禾去粮铺谈青谷收购价"],
         outline_source_id="chapter-plain",
     )
