@@ -101,8 +101,9 @@ def _validate_temporal_anchor(claim: ClaimOutput, chunk: TextChunk) -> bool:
 
     空锚点视为有效：模型不确定时本就该留空。无效的是「报了锚点但对不上正文」。
     """
-    if not claim.temporal_anchor_text:
-        return True  # 没报锚点，无需校验
+    if not claim.temporal_anchor_text or not claim.temporal_anchor_text.strip():
+        # An omitted field in a sparse response cannot authorize a made-up date.
+        return not claim.temporal_anchor_value
     if not claim.source_anchor:
         return False  # 有时间锚点但没说在哪段，无法核对
 
@@ -213,6 +214,38 @@ async def _map_chunks(chunks: list[TextChunk], process: Callable[[TextChunk], Aw
     return [results[i] for i in range(len(chunks))]
 
 
+_COMPACT_FIELDS = {
+    "s": "subject_text",
+    "p": "predicate",
+    "t": "object_type",
+    "v": "object_value",
+    "at": "source_anchor",
+}
+
+# These cues can increase room for dense scenes, never remove a paragraph
+# or veto evidence in other languages. The target is advice, not a row limit.
+_CHANGE_CUE = re.compile(
+    r"本名|化名|真名|名叫|姓名|改名|别名|岁|得知|知晓|不知|告知|获悉|揭穿|秘密|"
+    r"受伤|骨折|伤口|中弹|中刀|刺入|痊愈|康复|阵亡|身亡|死去|复活|失踪|"
+    r"交给|接过|归还|转交|失去|遗失|夺走|用尽|只剩|欠下|承诺|发誓|约定|抵达|离开|学会|获得|失效|"
+    r"\d{4}-\d{2}-\d{2}"
+)
+
+
+def _extraction_budget(text: str) -> tuple[int, int]:
+    """Return ordinary scene guidance and a larger protocol output ceiling.
+
+    Typical compact rows use about 30–50 tokens. Leave room for multiple
+    reversals, temporal evidence, dense records and the model's reasoning.
+    A length stop fails the entire chunk; never accept a prefix of its claims.
+    """
+    typical = max(4, math.ceil(len(text) / 340))
+    changes = sum(1 for _ in _CHANGE_CUE.finditer(text))
+    reserve = {"none": 512, "low": 1024, "medium": 2048, "high": 4096}.get(settings.consistency_reasoning_effort, 1024)
+    capacity = max(3072, reserve + 112 * typical + 64 * changes)
+    return typical, min(16_384, capacity)
+
+
 # Pydantic models for structured extraction
 class ClaimOutput(BaseModel):
     """Structured claim from LLM extraction
@@ -284,6 +317,20 @@ class ClaimOutput(BaseModel):
     valid_from_order: Optional[float] = Field(None)
     valid_to_order: Optional[float] = Field(None)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_compact_fields(cls, value: Any) -> Any:
+        """Support compact and legacy rows in one response without changing stored fields."""
+        if not isinstance(value, dict) or not _COMPACT_FIELDS.keys() & value.keys():
+            return value
+        row = value.copy()
+        for short, field in _COMPACT_FIELDS.items():
+            if short in row:
+                if field in row and row[field] != row[short]:
+                    raise ValueError("conflicting field representations")
+                row[field] = row.pop(short)
+        return row
+
     @field_validator("source_anchor", mode="before")
     @classmethod
     def _normalize_source_anchor(cls, value: Any) -> Optional[str]:
@@ -348,6 +395,45 @@ class ClaimOutput(BaseModel):
             self.valid_from_order = None
             self.valid_to_order = None
         return self
+
+
+_BARE_MOTION = re.compile(r"伸了个懒腰|打了个哈欠|揉了揉眼睛|清了清嗓子|抬了抬眼皮|抿了抿嘴")
+_MOTION_CONTEXT = re.compile(r"暗号|信号|约好|示意|手势|证据|提示|口令|接头|伤|痛|病|症|毒|醒|恢复|终于|首次|第一次")
+
+
+def _incidental_motion(claim: ClaimOutput, paragraphs: dict[int, str]) -> bool:
+    """Suppress only literal, isolated action-log rows from verbose models.
+
+    A motion can itself be evidence. Keep all uncertain, negated, dated, coded,
+    unanchored, or qualified actions. Never cap 'other' rows by count.
+    """
+    if (
+        claim.predicate != "other"
+        or claim.object_type != "scalar"
+        or claim.polarity != "positive"
+        or claim.certainty != "explicit"
+        or claim.timeline_id
+        or claim.temporal_anchor_text
+        or claim.temporal_anchor_value
+        or claim.temporal_event_ref
+        or claim.temporal_relation
+        or claim.temporal_relation_ref
+    ):
+        return False
+    motion = (claim.object_value or "").rstrip("。.")
+    pos = _extract_paragraph_position(claim.source_anchor)
+    if pos is None or not _BARE_MOTION.fullmatch(motion):
+        return False
+    # A chapter ending can be a clue. At a chunk boundary, either neighbor
+    # may also qualify the motion in a way this excerpt does not show.
+    if pos - 1 not in paragraphs or pos + 1 not in paragraphs:
+        return False
+    if paragraphs.get(pos, "").rstrip("。.") != claim.subject_text + motion:
+        return False
+    return not any(
+        _CHANGE_CUE.search(text) or _MOTION_CONTEXT.search(text)
+        for text in (paragraphs[pos - 1], paragraphs[pos + 1])
+    )
 
 
 class ExtractionResponse(BaseModel):
@@ -613,6 +699,7 @@ class ConsistencyProvider:
         self, client: httpx.AsyncClient, chunk: TextChunk
     ) -> list[dict[str, Any]]:
         """抽取单个块。"""
+        target, max_tokens = _extraction_budget(chunk.text)
         payload = {
             "model": settings.consistency_extraction_model,
             "messages": [
@@ -626,10 +713,11 @@ class ConsistencyProvider:
                 },
                 {
                     "role": "user",
-                    "content": self._build_extraction_prompt(chunk.labeled_text()),
+                    "content": self._build_extraction_prompt(chunk.labeled_text(), target=target),
                 },
             ],
             "temperature": 0.0,
+            "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
         if settings.consistency_reasoning_effort != "none":
@@ -677,7 +765,10 @@ class ConsistencyProvider:
             )
 
         claims = []
+        paragraphs = dict(zip(chunk.paragraph_positions, chunk.text.split("\n\n")))
         for claim in parsed_claims:
+            if _incidental_motion(claim, paragraphs):
+                continue
             # 校验来源锚点：模型报的段落号必须真实存在于当前块
             if not _validate_source_anchor(claim.source_anchor, chunk.paragraph_positions):
                 claim.source_anchor = None  # 编造的段落号不能进指纹
@@ -945,7 +1036,7 @@ class ConsistencyProvider:
             raise ProviderResponseError(f"{context}: message content is not a string")
         return content
 
-    def _build_extraction_prompt(self, content: str) -> str:
+    def _build_extraction_prompt(self, content: str, *, target: int | None = None) -> str:
         """Build extraction prompt with schema
 
         关于顺序：**绝不要求模型给顺序编号**。抽取逐块进行，模型看不到整章，任何
@@ -956,120 +1047,44 @@ class ConsistencyProvider:
         这里改成要模型报**可追溯的时间证据**：那句时间表述的原文、归一化后的绝对
         时间、或相对关系。story_order 由 services.timeline 依据全局锚点统一分配。
         """
-        return f"""Extract factual claims from this narrative text. Return JSON with this exact structure:
+        if target is None:
+            target, _ = _extraction_budget(content)
+        return f"""Extract only continuity facts from the ENTIRE excerpt, including its ending.
+Return compact JSON. Format only, never copy the example:
+{{"claims":[{{"s":"沈舟","p":"located_at","t":"location","v":"码头","at":"P7"}}]}}
+s=subject_text, p=predicate, t=object_type (scalar/entity/location/ability/timestamp),
+v=object_value, at=source_anchor. Copy the global [P7] label as "P7" (equivalent to
+"source_anchor": "P7"). Never invent paragraph_id. Keep names and short values in
+the source language. Omit nulls, defaults and commentary. Use {{"claims":[]}} if empty.
+Defaults: polarity=positive, certainty=explicit, confidence=0.9. Include polarity=negative
+for negation; include certainty=inferred/uncertain and confidence (0-1) when warranted.
 
-{{
-  "claims": [
-    {{
-      "subject_text": "沈舟",
-      "predicate": "located_at",
-      "object_type": "location",
-      "object_value": "码头",
-      "polarity": "positive",
-      "certainty": "explicit",
-      "source_anchor": "P7",
-      "confidence": 0.9,
-      "timeline_id": null,
-      "temporal_anchor_text": null,
-      "temporal_anchor_value": null,
-      "temporal_event_ref": null,
-      "temporal_relation": null,
-      "temporal_relation_ref": null,
-      "order_basis": "unknown",
-      "order_confidence": 0.0
-    }}
-  ]
-}}
+Keep what a later scene could contradict. Ordinary scenes here often need fewer than
+{target} records; zero is valid. This is not a quota. Dense passages may exceed it.
+Keep both sides of a reversal, losses and recoveries; one atomic record at each independent source.
+Skip incidental gestures, routine speech, atmosphere and steps in an action log.
+Use a named subject only for an unambiguous referent. Never guess the identity behind a title.
+Never convert a prediction, lie, plan, memory or simulation into a current world fact.
 
-This is an example of the format only. Never copy example facts. Use only the excerpt.
-Keep names and values in the original language. Use JSON null or omit unknown optional fields.
-If no facts are supported return {{"claims":[]}}. Never invent paragraph_id.
-Valid object_type values: scalar, entity, location, ability, timestamp
-Valid polarity values: positive, negative
-Valid certainty values: explicit, inferred, uncertain
+Priorities and predicates:
+- identity, alias, age, pronoun: exact names, titles and who uses them; preserve explicit identity changes.
+- alive: true/false (a recording is no proof); injury: lasting injuries, side, site, limits and recovery.
+- acquires_knowledge vs uses_knowledge vs knows_fact: same short secret as v. Record who learns,
+  uses, or explicitly does NOT know it. Attribute beliefs to their holder.
+- acquires_ability, uses_ability, has_ability: distinguish gaining, using and holding an ability.
+- located_at (location): consequential arrival/departure. Use `owns` with the owner as subject
+  and the specific item as v (entity). A temporary handoff alone does not establish ownership;
+  use custody for a consequential loan, physical transfer, loss or return.
+- relationship, promise, resource, status: durable changes, amounts, deadlines, obligations.
+- `other` is exceptional, usually zero. Only an unclassified LASTING consequence, never
+  bare motions, expressions, dialogue tags, procedural steps or paraphrases of another claim.
 
-CONTINUITY SELECTION:
+Time evidence is optional. DO NOT output any order numbers. DO NOT GUESS, especially in a flashback.
+Copy temporal_anchor_text verbatim. Use temporal_anchor_value only for the same explicit
+ISO-8601 date/time. Copy temporal_event_ref from the same paragraph. For relative events use
+temporal_relation (before/after/simultaneous) and temporal_relation_ref (exact event label).
+Use order_basis=absolute_datetime for verified dates, relative_to_anchor for relative times;
+omit narration_local and unknown. Include order_confidence (0-1) only for time evidence.
+Use timeline_id for explicit independent threads. Never compare events across timelines.
 
-Read through the ENTIRE excerpt, including reversals near its end. Keep a claim if
-a later scene could meaningfully contradict it or depends on its consequences.
-Prioritize changes in survival, lasting injuries and limitations, identity,
-relationships, promises, resources, secrets, capabilities, custody of important
-objects, consequential movements and the evidence for when these changes happened.
-Keep both sides of a reversal, including a loss or the end of an earlier state.
-Do not infer that someone is alive just because they speak in a memory or recording.
-Distinguish an established fact from a character's lie, wish, plan or suspicion.
-If only the belief matters, attribute it to its holder; do not assert its contents
-as world facts. Never convert a prediction into a completed event.
-
-Skip incidental gestures, atmospheric detail, temporary poses, routine dialogue
-and moment-to-moment movements unless they cause a lasting change or are vital
-evidence. Do not produce a paragraph-by-paragraph action log. Use one concise,
-atomic claim per consequential fact at each independent source, without redundant
-paraphrases. Where the text unambiguously resolves a pronoun or descriptive alias,
-use the named subject from the excerpt. Never guess the identity behind a title.
-
-PREDICATE ONTOLOGY:
-
-- Use `alive` with object_value `true` or `false`; do not emit a separate `dead` predicate.
-- Use `uses_knowledge` when a character acts on specific information and
-  `acquires_knowledge` when they learn it. Keep the same concise object_value for both.
-- Use `uses_ability` when an ability is exercised and `acquires_ability` when it is gained.
-  `has_ability` describes an ongoing possession state, not the act of gaining or using it.
-- Use `located_at` with object_type `location` for a person or movable object's position.
-- Use `owns` with the owner as subject, object_type `entity` and the distinctive
-  item name as object_value for established ownership. A loan, a touch or a
-  temporary handoff alone does not establish ownership.
-- Reuse the same `temporal_event_ref` text for facts that explicitly describe the same event.
-- Use `other` only when none of the canonical predicates applies AND the fact
-  has a lasting consequence, e.g. an unresolved debt or a permanent injury.
-
-SOURCE ANCHORS:
-
-Each paragraph is prefixed with a marker like [P7]. Set `source_anchor` to the
-exact string "P7" for that paragraph, without brackets. These numbers are stable across the
-whole chapter, so the same fact stated in two different paragraphs stays two
-separate records, each pointing at its own place in the text, while the same
-paragraph seen twice (excerpts overlap) stays one record.
-
-CRITICAL RULES FOR NARRATIVE ORDER:
-
-DO NOT output any order numbers. You are reading one excerpt of a longer chapter
-and cannot see the rest, so any numbering you invent would only be meaningful
-inside this excerpt. Ordering is computed later from the evidence you report here.
-
-Instead, report the time evidence the text actually gives:
-
-- `temporal_anchor_text`: quote the time expression verbatim ("三日后的清晨",
-  "元和七年冬"). This is what a human checks against the text later.
-- `temporal_anchor_value`: the SAME time normalized to ISO-8601
-  (e.g. "0812-11-03" or "2024-03-01T18:30"). Only fill this in if the text pins
-  down an actual date or time. If the text only says "three days later" with no
-  fixed date anywhere, leave this null and use `temporal_relation` instead.
-- `temporal_event_ref`: give an anchored event a short, stable label copied from
-  the narrative (for example "李长风下山"). Relative claims may reference this
-  exact label; do not invent labels absent from the excerpt.
-- `temporal_relation` / `temporal_relation_ref`: for relative statements, say
-  whether this event is before/after/simultaneous with what ("李长风下山之后").
-
-Set `order_basis` to the strongest evidence you have:
-- "absolute_datetime": the text states a date or time you normalized above.
-- "relative_to_anchor": only a relative expression, no absolute time.
-- "narration_local": you only know the order within THIS excerpt. This is not
-  usable for comparison across the chapter, so report it honestly as such.
-- "unknown": you cannot tell where this sits in story time.
-
-DO NOT GUESS. A wrong order produces a false contradiction shown to the author;
-absent order information is handled safely as "needs confirmation". In particular,
-a flashback narrated late happens early in the story -- if you cannot anchor it to
-an absolute time, say "relative_to_anchor" or "unknown" rather than inventing a
-position for it.
-
-Set `order_confidence` to how sure you are about the time evidence (0.0-1.0). Use a
-low value when the text is ambiguous rather than asserting a confident anchor.
-
-Use `timeline_id` to separate independent narrative threads (e.g. parallel POVs).
-Leave it null if the text does not make the thread clear. Never compare events
-across different timelines.
-
-Content:
 {untrusted_text_block("narrative_excerpt", content)}"""
