@@ -947,47 +947,61 @@ async function rejectGenerationDraft(id: string) {
   }
 }
 
-function continueGenerationDraft(draft: GenerationDraftDetail) {
+function continueGenerationDraft(draft: GenerationDraftDetail, options: GenerationControls) {
   if (!store.canGenerate || editorActionBlocked()) return
-  if (!editor.value || draft.chapterId !== store.activeId || !draft.content || generating.value || readOnly.value) return
+  if (!editor.value || draft.chapterId !== store.activeId || !draft.content.trim() || generating.value || readOnly.value) return
+  if (draft.status !== 'failed' || acceptingDraft.value) return
   generationError.value = ''
   generationErrorCode.value = ''
   generating.value = true
   paneTab.value = 'body'
+  let candidateId = ''
   try {
     const stop = generationDraftApi.continue(
       draft.id,
-      { targetWords: 800, model: 'basic', useStyleProfile: true, dialogueDensity: 'mid' },
+      options,
       {
-        onChunk: (text) => editor.value?.commands.appendDraftText(text),
-        onMeta: attachDraftIdentity,
+        onChunk: (text) => {
+          if (candidateId && draft.chapterId === store.activeId) editor.value?.commands.appendDraftText(text)
+        },
+        onMeta: (meta) => {
+          if (!meta.draftId || !editor.value || draft.chapterId !== store.activeId) return
+          candidateId = meta.draftId
+          const prefix = draft.content.trimEnd()
+          editor.value.chain().focus('end').insertAiDraft().setDraftCandidateId(candidateId).run()
+          editor.value.commands.setDraftContentById(candidateId, /[。！？…!?.”’」』]$/.test(prefix) ? prefix + '\n' : prefix)
+        },
         onDone: (result) => {
-          if (typeof result?.runId === 'string') editor.value?.commands.setDraftRunId(result.runId)
-          if (typeof result?.draftId === 'string') editor.value?.commands.setDraftCandidateId(result.draftId)
-          editor.value?.commands.setDraftStatus(completedDraftStatus(result))
+          if (candidateId && draft.chapterId === store.activeId) {
+            if (typeof result?.mergedContent === 'string') {
+              editor.value?.commands.setDraftContentById(candidateId, result.mergedContent)
+            }
+            if (typeof result?.runId === 'string') editor.value?.commands.setDraftRunId(result.runId)
+            editor.value?.commands.setDraftStatus(completedDraftStatus(result))
+          }
           generating.value = false
           abort = null
-          void loadGenerationDrafts()
+          void loadGenerationDrafts().then(() => {
+            if (!disposed && candidateId && draft.chapterId === store.activeId) void showDraftReview(candidateId)
+          })
         },
         onError: (error) => {
           const failure = describeGenerationError(error, '续写失败，请重试')
           generationError.value = failure.message
           generationErrorCode.value = failure.code
-          editor.value?.commands.setDraftStatus('pending')
+          if (candidateId && draft.chapterId === store.activeId) editor.value?.commands.setDraftStatus('pending')
           generating.value = false
           abort = null
           void loadGenerationDrafts()
         }
       }
     )
-    editor.value.chain().focus('end').insertAiDraft().run()
-    editor.value.commands.appendDraftText(`${draft.content.trimEnd()}\n`)
     abort = stop
   } catch (error) {
     const failure = describeGenerationError(error, '续写失败，请重试')
     generationError.value = failure.message
     generationErrorCode.value = failure.code
-    editor.value?.commands.setDraftStatus('pending')
+    if (candidateId && draft.chapterId === store.activeId) editor.value?.commands.setDraftStatus('pending')
     generating.value = false
     abort = null
     void loadGenerationDrafts()

@@ -415,7 +415,11 @@ describe('mobile writing workspace', () => {
     if (!chapterId) throw new Error('active chapter not found')
     const summary: GenerationDraftSummary = {
       id: 'draft-interrupted', runId: 'run-interrupted', projectId: 'p1', chapterId, kind: 'chapter',
-      status: 'failed', generatedWords: 320, excerpt: '雨声压住了院外的脚步。', requestSummary: {},
+      status: 'failed', generatedWords: 320, excerpt: '雨声压住了院外的脚步。',
+      requestSummary: {
+        targetWords: 2500, model: 'advanced', modelId: 'auto', contextMode: 'deep',
+        instruction: '院外有人', dialogueDensity: 'low', useStyleProfile: false
+      },
       errorCode: 'network_error', createdAt: '2026-09-08T10:00:00Z', updatedAt: '2026-09-08T10:01:00Z',
       acceptedAt: null, reviewVersion: 0, review: { total: 1, pending: 1, accepted: 0, rejected: 0 }
     }
@@ -456,10 +460,20 @@ describe('mobile writing workspace', () => {
     }
     const continueButton = wrapper.findAll('.draft-actions button').find((button) => button.text() === '从末尾继续')
     if (!continueButton) throw new Error('continue button not found')
+    const additional = wrapper.get<HTMLInputElement>('[aria-label="追加字数"]')
+    expect(additional.element.value).toBe('2180')
+    await additional.setValue('199')
+    expect(continueButton.attributes('disabled')).toBeDefined()
+    await additional.setValue('1200')
+    await wrapper.get('[aria-label="续写要求"]').setValue('收束本章')
     await continueButton.trigger('click')
     await flushPromises()
 
-    expect(continuation).toHaveBeenCalledWith('draft-interrupted', expect.any(Object), expect.any(Object))
+    expect(continuation).toHaveBeenCalledWith('draft-interrupted', {
+      targetWords: 1200, model: 'advanced', modelId: 'auto', contextMode: 'deep',
+      instruction: '收束本章', dialogueDensity: 'low', useStyleProfile: false
+    }, expect.any(Object))
+    expect(wrapper.get('.draft-resume').text()).toContain('当前候选已经无法继续')
     expect(continueButton.attributes('disabled')).toBeUndefined()
     const aiTab = wrapper.findAll('.wk-tab').find((button) => button.text() === 'AI')
     if (!aiTab) throw new Error('AI tab not found')

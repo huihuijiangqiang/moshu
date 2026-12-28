@@ -51,6 +51,21 @@ describe('AiDraft', () => {
     editor.destroy()
   })
 
+  it('续写结束用服务端拼接结果更新指定候选，不触发正文保存', () => {
+    const editor = makeEditor()
+    const changes: string[] = []
+    editor.on('update', () => changes.push(canonicalBody(editor).html))
+    editor.commands.insertPersistedDraft({ id: 'first', runId: null, content: '另一个候选' })
+    editor.chain().focus('end').insertAiDraft().setDraftCandidateId('resumed').run()
+    expect(editor.commands.setDraftContentById('resumed', '左手')).toBe(true)
+    editor.commands.appendDraftText('左手打开门。')
+    expect(editor.commands.setDraftContentById('resumed', '左手打开门。\n天亮了。')).toBe(true)
+    expect(editor.commands.setDraftContentById('unknown', '不能写入')).toBe(false)
+    expect(draftParagraphTexts(editor)).toEqual(['另一个候选', '左手打开门。', '天亮了。'])
+    expect(changes).toHaveLength(0)
+    editor.destroy()
+  })
+
   it('插入草稿容器并流式追加文本', () => {
     const editor = makeEditor()
     editor.commands.insertAiDraft()

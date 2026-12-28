@@ -609,6 +609,7 @@ export interface GenerateOptions {
   chapterId: string
   targetWords: number
   model: 'basic' | 'advanced'
+  modelId?: string
   useStyleProfile: boolean
   dialogueDensity: 'low' | 'mid' | 'high'
   contextMode?: ContextMode
@@ -696,6 +697,8 @@ export interface GenerationDraftSummary {
     action?: InlineGenerateOptions['action']
     instruction?: string
     model?: GenerateOptions['model']
+    modelId?: string | null
+    contextMode?: ContextMode
     targetWords?: number
     useStyleProfile?: boolean
     dialogueDensity?: GenerateOptions['dialogueDensity']

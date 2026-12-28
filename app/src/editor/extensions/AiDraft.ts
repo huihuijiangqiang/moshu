@@ -11,6 +11,7 @@ declare module '@tiptap/core' {
       insertAiDraft: () => ReturnType
       insertPersistedDraft: (draft: { id: string; runId: string | null; content: string }) => ReturnType
       appendDraftText: (text: string) => ReturnType
+      setDraftContentById: (draftId: string, content: string) => ReturnType
       setDraftStatus: (status: DraftStatus) => ReturnType
       setDraftRunId: (runId: string) => ReturnType
       setDraftCandidateId: (draftId: string) => ReturnType
@@ -133,6 +134,20 @@ export const AiDraft = Node.create({
               insertAt += part.length
             }
           }
+          markCandidate(tr)
+          if (dispatch) dispatch(tr)
+          return true
+        },
+
+      setDraftContentById:
+        (draftId, content) =>
+        ({ state, tr, dispatch }) => {
+          const found = findDraftById(state, draftId)
+          if (!found) return false
+          const paragraphs = content.replace(/\r\n?/g, '\n').split('\n').map((text) =>
+            state.schema.nodes.paragraph.create(null, text ? state.schema.text(text) : undefined)
+          )
+          tr.replaceWith(found.pos + 1, found.pos + found.size - 1, Fragment.fromArray(paragraphs))
           markCandidate(tr)
           if (dispatch) dispatch(tr)
           return true

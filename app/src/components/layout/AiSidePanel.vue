@@ -48,7 +48,7 @@ const emit = defineEmits<{
   downgradeGeneration: []
   stop: []
   insertDraft: [draft: GenerationDraftDetail]
-  continueDraft: [draft: GenerationDraftDetail]
+  continueDraft: [draft: GenerationDraftDetail, options: GenerationControls]
   rejectDraft: [id: string]
   refreshDrafts: []
   refreshReviews: []
@@ -91,6 +91,15 @@ const contextMode = ref<ContextMode>('smart')
 const loadingContext = ref(false)
 const contextError = ref('')
 const selectedDraft = ref<GenerationDraftDetail | null>(null)
+const additionalWords = ref(800)
+const continuationNote = ref('')
+const canContinueDraft = computed(() => {
+  const draft = selectedDraft.value
+  return draft?.status === 'failed' && !!draft.content.trim()
+    && !props.mobileReadOnly && !props.generationRestricted && !props.chapterLocked
+})
+const validWordCount = computed(() => Number.isInteger(additionalWords.value)
+  && additionalWords.value >= 200 && additionalWords.value <= 20000)
 const draftDetailLoading = ref(false)
 const draftDetailError = ref('')
 const draftReviewBusy = ref(false)
@@ -882,6 +891,10 @@ async function openDraft(draft: Pick<GenerationDraftSummary, 'id'>) {
       return
     }
     selectedDraft.value = data
+    const original = data.requestSummary
+    const remaining = (original.targetWords ?? 0) - data.generatedWords
+    additionalWords.value = remaining > 0 ? Math.min(20000, Math.max(200, remaining)) : 800
+    continuationNote.value = original.instruction ?? ''
   } catch {
     if (sequence === draftRequest) draftDetailError.value = '候选内容加载失败，请刷新列表重试。'
   } finally {
@@ -889,7 +902,23 @@ async function openDraft(draft: Pick<GenerationDraftSummary, 'id'>) {
   }
 }
 
+function resumeDraft() {
+  const draft = selectedDraft.value
+  if (!draft || !canContinueDraft.value || !validWordCount.value || props.generating || draftReviewBusy.value) return
+  const original = draft.requestSummary
+  emit('continueDraft', draft, {
+    targetWords: additionalWords.value,
+    instruction: continuationNote.value.trim(),
+    model: original.model ?? 'basic',
+    modelId: original.modelId ?? undefined,
+    contextMode: original.contextMode ?? 'smart',
+    dialogueDensity: original.dialogueDensity ?? 'mid',
+    useStyleProfile: original.useStyleProfile ?? true
+  })
+}
+
 function draftLabel(draft: GenerationDraftSummary) {
+  if (draft.requestSummary.continuationOfDraftId) return draft.kind === 'chapter' ? '整章续写' : '行内续写'
   if (draft.requestSummary.action) return draft.requestSummary.action
   return draft.kind === 'chapter' ? '整章生成' : '行内生成'
 }
@@ -1363,16 +1392,25 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           </article>
         </div>
         <div v-else class="draft-prose">{{ selectedDraft.content || '没有可恢复的内容。' }}</div>
-        <p v-if="selectedDraft.status === 'failed'" class="draft-warning">这次生成提前中断，已保留完成的部分。</p>
+        <section v-if="canContinueDraft" class="draft-resume" aria-label="中断续写">
+          <label>追加字数
+            <input v-model.number="additionalWords" type="number" min="200" max="20000" required aria-label="追加字数">
+          </label>
+          <p v-if="!validWordCount" class="draft-warning" role="alert">请填写 200 到 20000 之间的整数。</p>
+          <textarea v-model="continuationNote" rows="2" maxlength="2000" aria-label="续写要求" placeholder="想怎样接下去写？可选填" />
+          <small>从已保存的末尾继续，生成一份新候选。原稿和正文会保留，新增请求按模型用量计费。</small>
+          <p v-if="props.generationError" class="draft-warning" role="alert">{{ props.generationError }}</p>
+        </section>
+        <p v-else-if="selectedDraft.status === 'failed'" class="draft-warning">{{ selectedDraft.content.trim() ? '这次生成提前中断，已保留完成的部分。' : '生成中断，尚未保存正文片段。' }}</p>
         <p v-else-if="selectedDraft.status === 'streaming'" class="draft-warning">候选仍在写入，完成或停止后才能处理。</p>
         <p v-if="draftDetailError" class="draft-warning" role="alert">{{ draftDetailError }}</p>
         <div v-if="!props.mobileReadOnly" class="draft-actions">
           <button
-            v-if="selectedDraft.status === 'failed' && !props.generationRestricted"
+            v-if="canContinueDraft"
             class="wk-btn wk-btn-xs"
             type="button"
-            :disabled="draftReviewBusy || props.generating"
-            @click="emit('continueDraft', selectedDraft)"
+            :disabled="draftReviewBusy || props.generating || !props.online || props.acceptingDraft || !validWordCount"
+            @click="resumeDraft"
           >从末尾继续</button>
           <button class="wk-btn wk-btn-xs" type="button" :disabled="selectedDraft.status === 'streaming' || draftReviewBusy || props.acceptingDraft" @click="rejectSelected">舍弃</button>
           <button
@@ -1885,6 +1923,12 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 .long-generation-actions { display: flex; flex-wrap: wrap; gap: var(--u2); }
 @media (max-width: 420px) { .long-generation-fields { grid-template-columns: 1fr; } }
 .draft-warning { margin: 0; color: var(--alert-ink); font-size: var(--fs-sm); line-height: 1.6; }
+.draft-resume { display: grid; gap: var(--u2); min-width: 0; color: var(--ink-2); font-size: var(--fs-sm); }
+.draft-resume label { display: flex; justify-content: space-between; align-items: center; gap: var(--u2); }
+.draft-resume input, .draft-resume textarea { min-width: 0; padding: 7px 9px; color: var(--ink); border: var(--hair) solid var(--line-strong); border-radius: 6px; background: var(--panel); font: inherit; }
+.draft-resume input { width: 7em; }
+.draft-resume textarea { resize: vertical; line-height: 1.6; }
+.draft-resume small { color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.6; }
 .draft-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--u2); position: sticky; bottom: 0; padding: var(--u3) 0; border-top: var(--hair) solid var(--line); background: var(--panel); }
 .draft-actions .wk-btn { min-height: 32px; font-size: var(--fs-sm); }
 .generation-recovery {

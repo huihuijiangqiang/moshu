@@ -243,6 +243,8 @@ export const generationDraftApi = {
   continue(id: string, options: {
     targetWords: number
     model?: GenerateOptions['model']
+    modelId?: string
+    contextMode?: ContextMode
     useStyleProfile?: boolean
     dialogueDensity?: GenerateOptions['dialogueDensity']
     instruction?: string
