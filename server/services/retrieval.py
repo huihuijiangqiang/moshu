@@ -16,7 +16,9 @@ pending 条目解析出去，模型的猜测就以作者事实的身份进入了
 默认值不是「不过滤」：默认放开的接口，漏传参数就等于降级授权，而这个降级不会
 报错 —— 取值收敛见 db.models_codex.resolve_codex_statuses。
 """
+import asyncio
 import hashlib
+import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -150,6 +152,43 @@ def _codex_content(entry: CodexEntry) -> str:
     return f"{prefix}\n{description}" if description else prefix
 
 
+class PromptQueryVectors(dict[str, list[float]]):
+    """Only one prompt's optional embeddings, with a shared time limit.
+
+    Cancel only provider I/O. Timing out a database operation instead could
+    leave the transaction unusable for exact matches and chapter summaries.
+    """
+
+    def __init__(self, timeout: float):
+        super().__init__()
+        self.timeout = timeout
+        self.deadline: float | None = None
+        self.incomplete = False
+
+    async def load(self, provider: EmbeddingProvider, texts: list[str]) -> None:
+        missing = list(dict.fromkeys(text for text in texts if text not in self))
+        if not missing or self.incomplete:
+            return
+        if self.deadline is None:
+            self.deadline = time.monotonic() + self.timeout
+        try:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
+                if len(missing) == 1:
+                    vectors = [await provider.embed_text(missing[0])]
+                else:
+                    vectors = await provider.embed_batch(missing)
+            if len(vectors) != len(missing):
+                raise ValueError("incomplete query embedding batch")
+            self.update(zip(missing, vectors, strict=True))
+        except Exception:
+            # A single outage must not cause another attempt per group.
+            # Cancellation of the calling task still propagates.
+            self.incomplete = True
+
+
 class ConsistencyRetrieval:
     """Retrieval service for consistency checking context"""
 
@@ -160,6 +199,11 @@ class ConsistencyRetrieval:
         """Share exact query inputs within one assembly, never its database hits."""
         if vectors is None:
             return await self.embedding_provider.embed_text(text)
+        if isinstance(vectors, PromptQueryVectors):
+            await vectors.load(self.embedding_provider, [text])
+            if text not in vectors:
+                raise RuntimeError("prompt query embedding unavailable")
+            return vectors[text]
         if text not in vectors:
             vectors[text] = await self.embedding_provider.embed_text(text)
         return vectors[text]
@@ -683,6 +727,17 @@ class ConsistencyRetrieval:
         base_budget, remainder = divmod(top_k, len(active_groups))
         if query_vectors is None:
             query_vectors = {}
+        if isinstance(query_vectors, PromptQueryVectors):
+            await query_vectors.load(
+                self.embedding_provider,
+                [
+                    "\n".join(normalized_queries[group])
+                    for group in active_groups[:top_k]
+                    if eligible_chapters
+                    or needed_entity_kinds is None
+                    or not needed_entity_kinds.isdisjoint(_QUERY_GROUP_CODEX_KINDS[group])
+                ],
+            )
         results: list[dict[str, Any]] = []
 
         for position, group in enumerate(active_groups):

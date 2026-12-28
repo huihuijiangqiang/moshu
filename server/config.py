@@ -185,6 +185,8 @@ class Settings(BaseSettings):
     # 留空时严格要求网关返回 embedding_dimensions，适用于远程生产网关。
     embedding_source_dimensions: Optional[int] = Field(default=None, ge=1, le=2048)
     embedding_request_timeout: float = Field(default=120.0, ge=1.0, le=600.0)
+    # The editor cannot wait through the background indexer's per-request retries.
+    generation_retrieval_timeout: float = Field(default=8.0, ge=0.1, le=60.0)
 
     @field_validator("embedding_source_dimensions", mode="before")
     @classmethod

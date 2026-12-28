@@ -177,6 +177,10 @@ async def test_one_query_vector_per_assembly_serves_both_codex_and_distant_prose
             calls.append(text)
             return unit_vector(0)
 
+        async def embed_batch(self, texts, model=None):
+            calls.extend(texts)
+            return [unit_vector(0) for _ in texts]
+
     assembler = ContextAssembler(seeded, tokenizer, ConsistencyRetrieval(CountingProvider({})))
     for _ in range(2):
         context = await assembler.build("proj_pg", "ch_pg", ["近似角色"])

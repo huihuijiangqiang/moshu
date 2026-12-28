@@ -19,8 +19,9 @@ from db.models_consistency_extended import ConsistencyClaim, DocumentSummary
 from db.models_core import Chapter, ChapterBody, Volume
 from db.models_positioning import ProjectPositioning
 from db.models_scene_cards import ChapterScene
+from config import settings
 from services.codex_states import latest_author_states
-from services.retrieval import ConsistencyRetrieval, normalize_query_term
+from services.retrieval import ConsistencyRetrieval, PromptQueryVectors, normalize_query_term
 from services.timeline import author_override_offset
 
 
@@ -215,7 +216,7 @@ class ContextAssembler:
         # retrieval route instead of creating a second RAG implementation.
         retrieval_nodes = [*outline_nodes, *guidance.pop("retrievalNodes", [])]
         # Local to this call even when a service instance prepares several chapters.
-        query_vectors: dict[str, list[float]] = {}
+        query_vectors = PromptQueryVectors(settings.generation_retrieval_timeout)
         structured_results = await self._retrieve_structured_evidence(
             project_id,
             chapter_id,
@@ -231,6 +232,12 @@ class ContextAssembler:
             structured_results=structured_results,
             query_vectors=query_vectors,
         )
+        if query_vectors.incomplete:
+            guidance.setdefault("inputChecks", []).append({
+                "id": "retrieval.incomplete",
+                "status": "attention",
+                "message": "向量检索未完成，本次仍会使用可用的设定、摘要和相邻正文。关键情节请核对远距线索。",
+            })
 
         # Layer 3: 前情摘要（本卷章摘要 + 更早的卷摘要）
         layer3 = await self._build_layer3_summary(
