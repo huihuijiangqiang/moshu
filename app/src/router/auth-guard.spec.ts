@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RouteLocationNormalized } from 'vue-router'
 import { setSession } from '@/api/session'
-import { authGuard, unauthorizedRedirect } from './index'
+import { authGuard, loginDestination, unauthorizedRedirect } from './index'
 
 const storage = new Map<string, string>()
 vi.stubGlobal('localStorage', {
@@ -17,6 +17,14 @@ function route(name: string, fullPath: string, meta: Record<string, unknown> = {
 
 describe('authentication route guard', () => {
   beforeEach(() => storage.clear())
+
+  it('opens the shelf for direct sign-in, marketing pages and nested login links', () => {
+    for (const target of [undefined, null, '/', '/login?redirect=/login', '//example.org', '/missing', ['/teams']]) {
+      expect(loginDestination(target)).toBe('/workspace')
+    }
+    expect(loginDestination('/projects/book/write?chapter=two#p1')).toBe('/projects/book/write?chapter=two#p1')
+    expect(loginDestination('/teams')).toBe('/teams')
+  })
 
   it('redirects an anonymous user to login and preserves the destination', () => {
     expect(authGuard(route('workspace', '/projects/p1/write'), false)).toEqual({

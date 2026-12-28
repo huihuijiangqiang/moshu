@@ -64,4 +64,14 @@ export function unauthorizedRedirect(to: Pick<RouteLocationNormalized, 'name' | 
   return { name: 'login' as const, query: { redirect: to.fullPath } }
 }
 
+/** Continue a protected work session. Direct sign-in leads to the author's shelf. */
+export function loginDestination(value: unknown): string {
+  const home = '/workspace'
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') ||
+      value.includes('\\') || /[\r\n\t]/.test(value)) return home
+  const target = router.resolve(value)
+  if (!target.name || target.meta.public || target.name === 'login' || target.name === 'password-reset') return home
+  return target.fullPath
+}
+
 router.beforeEach((to) => authGuard(to))

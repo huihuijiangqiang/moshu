@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { authApi } from '@/api/auth'
 import { ApiError } from '@/api/http'
 import { accountSecurityApi } from '@/api/account-security'
+import { loginDestination } from '@/router'
 
 type Mode = 'login' | 'register' | 'forgot'
 
@@ -127,10 +128,7 @@ async function submit() {
       : undefined
     if (mode.value === 'login') await authApi.login(email.value, password.value, captcha)
     else await authApi.register(name.value, email.value, password.value, captcha)
-    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
-      ? route.query.redirect
-      : '/'
-    await router.replace(redirect)
+    await router.replace(loginDestination(route.query.redirect))
   } catch (error) {
     const code = errorCode(error)
     if (code === 'CAPTCHA_REQUIRED' || code === 'CAPTCHA_INVALID') {
