@@ -32,6 +32,35 @@ describe('mobile writing workspace', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
   })
 
+  it.each(['viewer', 'assigned'])('keeps the shared chapter read-only without loading drafts for %s', async access => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/projects/:projectId/write', component: WorkspaceView }]
+    })
+    await router.push('/projects/p1/write')
+    const store = useProjectStore()
+    await router.isReady()
+    await Promise.all([store.load('p1'), useCodexStore().load('p1')])
+    store.project!.orgId = 'team'
+    store.project!.permissions = access === 'viewer' ? ['view'] : ['view', 'edit_body', 'manage_outline', 'generate']
+    if (access === 'assigned') store.chapters.forEach(chapter => { chapter.assignedElsewhere = true })
+    const list = vi.spyOn(generationDraftApi, 'list').mockResolvedValue([])
+    vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
+    const view = mount(WorkspaceView, { attachTo: document.body, global: { plugins: [pinia, router] } })
+    await flushPromises()
+    expect(view.get('.ProseMirror').attributes('contenteditable')).toBe('false')
+    expect(view.get('.mobile-readonly-banner').text()).toContain('本章只读')
+    expect(view.find('.ai-floating').exists()).toBe(false)
+    expect(view.get('.chapter-create').attributes('disabled')).toBeDefined()
+    expect(view.text()).not.toContain('按章纲生成整章')
+    expect(view.findAll('.wk-pane-right .wk-tab').map(button => button.text())).toEqual(['笔记', '资料'])
+    expect(list).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
   it('keeps manuscript read-only and opens the persistent quick-note panel', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)

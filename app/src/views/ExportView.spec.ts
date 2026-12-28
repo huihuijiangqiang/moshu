@@ -16,6 +16,9 @@ async function mountExport() {
   })
   await router.push('/projects/p1/export')
   const store = useProjectStore()
+  store.project = {
+    id: 'p1', title: '测试书', volumes: [], styleProfile: null, dailyGoal: 0, dailyWords: 0, permissions: ['view', 'export']
+  }
   store.loadedProjectId = 'p1'
   store.chapters = [1250, 0, 0].map((words, i) => ({
     id: 'c' + i, index: i + 1, title: '篇章', volumeId: 'v', words,
@@ -27,6 +30,14 @@ async function mountExport() {
 
 describe('导出清单', () => {
   afterEach(() => vi.restoreAllMocks())
+  it('访问直达链接时也根据当前团队权限隐藏下载和备份', async () => {
+    const { wrapper, store } = await mountExport()
+    store.project!.permissions = ['view']
+    await flushPromises()
+    expect(wrapper.text()).toContain('需要作品导出权限')
+    expect(wrapper.find('.primary-action').exists()).toBe(false)
+    expect(wrapper.find('.backup-band').exists()).toBe(false)
+  })
   it('默认只导出已写章节，勾选的资料传到所有格式，切书后重置', async () => {
     const request = vi.spyOn(exportApi, 'manuscript').mockRejectedValue(new ApiError(409,
       JSON.stringify({ detail: { chapter_id: 'c0', message: 'untrusted' } })))

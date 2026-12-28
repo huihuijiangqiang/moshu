@@ -5,6 +5,7 @@ import type { Chapter, ChapterPlanPatch, ChapterVersionDetail, ChapterVersionRes
 interface ProjectDto {
   id: string
   org_id: string | null
+  permissions?: Project['permissions']
   title: string
   genre: string | null
   status: 'ongoing' | 'finished' | 'archived'
@@ -54,6 +55,7 @@ interface ChapterListDto {
   id: string
   resume?: boolean
   has_candidate?: boolean
+  assigned_elsewhere?: boolean
   volume_id: string | null
   title: string
   idx: number
@@ -744,6 +746,7 @@ function projectFromDto(dto: ProjectDto): Project {
   return {
     id: dto.id,
     orgId: dto.org_id,
+    permissions: dto.permissions,
     title: dto.title,
     genre: dto.genre,
     status: dto.status,
@@ -788,6 +791,7 @@ function chapterFromDto(dto: ChapterListDto, status: Chapter['status']): Chapter
     words: dto.words,
     status,
     hasCandidate: dto.has_candidate === true,
+    assignedElsewhere: dto.assigned_elsewhere === true,
     outline: dto.outline ?? [],
     outlineNote: dto.outline_note ?? '',
     outlineRevision: dto.outline_revision ?? 0,

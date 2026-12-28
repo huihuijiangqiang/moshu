@@ -49,7 +49,7 @@ const rail = computed<RailEntry[]>(() => {
     if (isSystemAdmin) entries.push({ to: '/admin', icon: 'tools', label: '系统管理', shortLabel: '系统' })
     return entries
   }
-  return entries.concat([
+  const bookEntries: RailEntry[] = [
     { to: projectPath(projectId.value, 'write'), icon: 'write', label: '写作台', shortLabel: '正文' },
     { to: projectPath(projectId.value, 'outline'), icon: 'outline', label: '大纲', shortLabel: '大纲' },
     { to: projectPath(projectId.value, 'codex'), icon: 'codex', label: '设定库', shortLabel: '设定', dot: codex.pending.length > 0 },
@@ -60,7 +60,8 @@ const rail = computed<RailEntry[]>(() => {
     { to: projectPath(projectId.value, 'style'), icon: 'style', label: '风格档', shortLabel: '风格' },
     { to: projectPath(projectId.value, 'ai-ratio'), icon: 'ratio', label: 'AI 来源账本', shortLabel: 'AI 来源' },
     { to: projectPath(projectId.value, 'tools'), icon: 'tools', label: '写作工具箱', shortLabel: '工具' }
-  ])
+  ]
+  return entries.concat(bookEntries.filter(item => item.icon !== 'export' || project.can('export')))
 })
 
 const railFoot = computed<RailEntry[]>(() => projectId.value ? [

@@ -74,7 +74,9 @@ const reviewAnchor = ref<ReviewAnchor>()
 const reviewLoading = ref(false)
 const reviewBusy = ref(false)
 const reviewError = ref('')
-const mobileReadOnly = ref(false)
+const smallScreen = ref(false)
+const teamReadOnly = computed(() => !!store.project && !store.canEditChapter)
+const readOnly = computed(() => smallScreen.value || teamReadOnly.value)
 const activeScene = ref<ChapterScene | null>(null)
 let abort: (() => void) | null = null
 let disposed = false
@@ -137,7 +139,7 @@ const {
 } = useAutosave(chapterId, html)
 
 const activeRecovery = computed(() => recoveryDraft.value?.chapterId === store.activeId ? recoveryDraft.value : null)
-const canEditBody = computed(() => bodyReady.value && !mobileReadOnly.value && !largeChapter.value && !activeRecovery.value)
+const canEditBody = computed(() => bodyReady.value && !readOnly.value && !largeChapter.value && !activeRecovery.value)
 watch([canEditBody, editor], ([editable, current]) => {
   if (current && !current.isDestroyed && current.isEditable !== editable) current.setEditable(editable, false)
 })
@@ -326,7 +328,9 @@ watch(
         suppressRouteCleanupWatch = false
       }
       if (disposed || sequence !== chapterLoadSequence || route.path !== toProject('write') || store.activeId !== id) return
-      if (draftId) {
+      if (draftId && !store.canEditChapter) {
+        chapterActionError.value = '当前没有查看本章候选的权限。'
+      } else if (draftId) {
         if (/^[a-zA-Z0-9_-]{1,32}$/.test(draftId)) {
           await showDraftReview(draftId)
         } else {
@@ -364,12 +368,12 @@ onActivated(() => shell.setCrumb(crumb.value))
 let layout: 'overlay' | 'single' | 'wide' | undefined
 function syncViewport() {
   const next = window.innerWidth <= 840 ? 'overlay' : window.innerWidth <= 1200 ? 'single' : 'wide'
-  mobileReadOnly.value = window.innerWidth <= 700
+  smallScreen.value = window.innerWidth <= 700
   if (next === layout) return
   const previous = layout
   layout = next
   if (shell.zen) return
-  const reading = aiPanel.value?.reviewingDraft || (aiPanel.value?.previewOpen && !mobileReadOnly.value)
+  const reading = aiPanel.value?.reviewingDraft || (aiPanel.value?.previewOpen && !readOnly.value)
   if (next !== 'wide' && shell.rightOpen && reading) {
     // 缩放时保留候选审阅进度和提示词预览。手机仍只展示笔记、候选。
     shell.leftOpen = false
@@ -407,7 +411,7 @@ function handleChapterPick() {
 }
 
 async function createChapter() {
-  if (creatingChapter.value || generating.value || acceptingDraft.value || mobileReadOnly.value || !store.project?.volumes.length) return
+  if (!store.can('manage_outline') || creatingChapter.value || generating.value || acceptingDraft.value || readOnly.value || !store.project?.volumes.length) return
   creatingChapter.value = true
   chapterActionError.value = ''
   const currentId = store.activeId
@@ -462,7 +466,7 @@ async function handleChapterReplaced(event: Event) {
 
 function handleWorkspaceShortcut(event: KeyboardEvent) {
   if (route.path !== toProject('write')) return
-  if (!mobileReadOnly.value && (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'f') {
+  if (!readOnly.value && (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     void openTextReplacement()
   }
@@ -628,7 +632,7 @@ function replaceEditorContent(content: string, rev?: number) {
     readerParagraphs.value = []
     readerPage.value = 1
     largeChapter.value = false
-    currentEditor.setEditable(!mobileReadOnly.value && !activeRecovery.value, false)
+    currentEditor.setEditable(!readOnly.value && !activeRecovery.value, false)
     currentEditor.commands.setContent(content, { emitUpdate: false })
   }
   loadedChapter.value = id
@@ -749,7 +753,7 @@ async function loadGenerationDrafts() {
   const id = store.activeId
   const sequence = ++draftLoadSequence
   draftsError.value = ''
-  if (!id) {
+  if (!id || !store.canEditChapter) {
     draftsLoading.value = false
     generationDrafts.value = []
     return
@@ -775,7 +779,7 @@ async function loadGenerationDrafts() {
   }
 }
 
-watch(() => store.activeId, () => {
+watch([() => store.activeId, () => store.canEditChapter], () => {
   generationDrafts.value = []
   generationError.value = ''
   generationErrorCode.value = ''
@@ -903,7 +907,7 @@ function attachDraftIdentity(meta: { draftId?: string }) {
 }
 
 function editorActionBlocked() {
-  if (!bodyReady.value) return true
+  if (!bodyReady.value || teamReadOnly.value) return true
   if (activeRecovery.value) {
     chapterActionError.value = '请先选择要保留的草稿，再继续写作。'
     return true
@@ -914,7 +918,7 @@ function editorActionBlocked() {
 }
 
 async function insertGenerationDraft(draft: GenerationDraftDetail) {
-  if (editorActionBlocked() || acceptingDraft.value || generating.value || mobileReadOnly.value) return
+  if (editorActionBlocked() || acceptingDraft.value || generating.value || readOnly.value) return
   if (!editor.value || draft.chapterId !== store.activeId || !draft.content) return
   paneTab.value = 'body'
   // Reuse a streamed placeholder. After a reload the persisted text goes at
@@ -934,8 +938,8 @@ async function rejectGenerationDraft(id: string) {
 }
 
 function continueGenerationDraft(draft: GenerationDraftDetail) {
-  if (editorActionBlocked()) return
-  if (!editor.value || draft.chapterId !== store.activeId || !draft.content || generating.value || mobileReadOnly.value) return
+  if (!store.canGenerate || editorActionBlocked()) return
+  if (!editor.value || draft.chapterId !== store.activeId || !draft.content || generating.value || readOnly.value) return
   generationError.value = ''
   generationErrorCode.value = ''
   generating.value = true
@@ -997,7 +1001,7 @@ async function showDraftReview(id: string) {
 
 async function handleDraftAction(event: Event) {
   const detail = (event as CustomEvent<{ action?: string; draftId?: string }>).detail
-  if (!detail?.draftId || acceptingDraft.value || mobileReadOnly.value || editorActionBlocked()) return
+  if (!detail?.draftId || acceptingDraft.value || readOnly.value || editorActionBlocked()) return
   if (detail.action === 'review') return showDraftReview(detail.draftId)
   if (detail.action === 'reject') {
     await rejectGenerationDraft(detail.draftId)
@@ -1058,8 +1062,8 @@ async function acceptGenerationDraft(id: string) {
 }
 
 function generate(options: GenerationControls) {
-  if (editorActionBlocked()) return
-  if (!editor.value || generating.value || mobileReadOnly.value) return
+  if (!store.canGenerate || editorActionBlocked()) return
+  if (!editor.value || generating.value || readOnly.value) return
   if (!store.activeId) return
   lastGenerationOptions.value = { ...options }
   generationError.value = ''
@@ -1141,8 +1145,8 @@ function downgradeGeneration() {
 }
 
 function runInline(action: string) {
-  if (editorActionBlocked()) return
-  if (!editor.value || !store.activeId || generating.value || mobileReadOnly.value) return
+  if (!store.canGenerate || editorActionBlocked()) return
+  if (!editor.value || !store.activeId || generating.value || readOnly.value) return
   const { from, to } = editor.value.state.selection
   const selectedText = editor.value.state.doc.textBetween(from, to, '\n')
   const contextFrom = Math.max(0, from - 6000)
@@ -1240,7 +1244,7 @@ function openActiveSceneGuard() {
         <AppIcon name="close" />
       </button>
       <ChapterPanel v-if="shell.leftOpen" :create-chapter-action="createChapter"
-        :create-disabled="creatingChapter || mobileReadOnly || generating || acceptingDraft" @pick="handleChapterPick" />
+        :create-disabled="!store.can('manage_outline') || creatingChapter || readOnly || generating || acceptingDraft" @pick="handleChapterPick" />
       <button v-else class="wk-stub" type="button" title="展开章节栏" @click="openPanel('left')">
         章节 {{ store.chapters.length }}
       </button>
@@ -1280,25 +1284,26 @@ function openActiveSceneGuard() {
             fontWeight: saveState === 'offline' || saveState === 'error' ? 700 : 400
           }"
         >{{ saveLabel }}</span>
-        <button v-if="!mobileReadOnly" class="paper-history-button" type="button" title="正文版本历史" aria-label="正文版本历史" @click="openVersionHistory">
+        <button v-if="!readOnly" class="paper-history-button" type="button" title="正文版本历史" aria-label="正文版本历史" @click="openVersionHistory">
           <AppIcon name="history" :size="16" />
         </button>
-        <button v-if="!mobileReadOnly" class="paper-history-button" type="button" title="全书查找与替换" aria-label="全书查找与替换" @click="openTextReplacement">
+        <button v-if="!readOnly" class="paper-history-button" type="button" title="全书查找与替换" aria-label="全书查找与替换" @click="openTextReplacement">
           <AppIcon name="search" :size="15" />
         </button>
         <button class="wk-btn wk-btn-xs zen-toggle" type="button" :title="shell.zen ? '退出纯净模式 ⌘\\' : '纯净模式 ⌘\\'" @click="shell.toggleZen()">
           {{ shell.zen ? '退出纯净' : '纯净模式' }}
         </button>
-        <button class="paper-panel-toggle paper-panel-toggle-right" type="button" :title="mobileReadOnly ? '打开灵感速记' : '打开 AI 面板'" @click="openPanel('right')">
-          {{ mobileReadOnly ? '速记' : 'AI' }}
+        <button class="paper-panel-toggle paper-panel-toggle-right" type="button" :title="readOnly ? '打开灵感速记' : '打开 AI 面板'" @click="openPanel('right')">
+          {{ readOnly ? '速记' : 'AI' }}
         </button>
         <button v-if="shell.rightOpen" type="button" class="panel-collapse icon-button" title="收起助手栏" aria-label="收起助手栏" @click="shell.rightOpen = false">
           <AppIcon name="panel-right" :size="18" />
         </button>
       </div>
 
-      <div v-if="mobileReadOnly" class="mobile-readonly-banner">
-        <span><strong>手机只读</strong> 正文不会在小屏上被误改</span>
+      <div v-if="readOnly" class="mobile-readonly-banner">
+        <span v-if="teamReadOnly"><strong>本章只读</strong>{{ store.active?.assignedElsewhere ? '本章已分派给其他作者' : '你可以阅读正文和记录私人灵感' }}</span>
+        <span v-else><strong>手机只读</strong> 正文不会在小屏上被误改</span>
         <button type="button" @click="openPanel('right')">记一条灵感</button>
       </div>
 
@@ -1322,7 +1327,7 @@ function openActiveSceneGuard() {
       </div>
 
       <div v-if="!online" :style="{ padding: '5px var(--u4)', fontSize: 'var(--fs-sm)', fontWeight: 700, background: 'var(--alert)', color: 'var(--on-alert)' }">
-        {{ mobileReadOnly ? '离线中 · 当前正文保持只读' : storageWarning ? '离线中 · 本地保存异常，请先复制正文备份' : '离线中 · 联网后会自动同步本地修改' }}
+        {{ readOnly ? '离线中 · 当前正文保持只读' : storageWarning ? '离线中 · 本地保存异常，请先复制正文备份' : '离线中 · 联网后会自动同步本地修改' }}
       </div>
 
       <div
@@ -1344,7 +1349,7 @@ function openActiveSceneGuard() {
         </header>
         <DraftComparison :key="activeRecovery.owner" :cloud="store.active?.content ?? ''"
           :local="activeRecovery.html" :chapter="store.active?.index" />
-        <footer v-if="!mobileReadOnly">
+        <footer v-if="!readOnly">
           <span>恢复后会自动同步。{{ recoveryCopies.length > 1 ? '其他副本会保留。' : '' }}</span>
           <button class="wk-btn wk-btn-xs" type="button" @click="discardDraft">舍弃这份本地稿</button>
           <button class="wk-btn wk-btn-xs" type="button" data-primary="true" @click="recoverDraft">恢复本地草稿</button>
@@ -1359,7 +1364,7 @@ function openActiveSceneGuard() {
         <div :style="{ width: '100%', fontWeight: 700, color: 'var(--alert-ink)' }">云端正文已更新，请选择保留哪一版</div>
         <DraftComparison :cloud="activeSaveConflict.serverContentHtml" :local="activeSaveConflict.clientContentHtml"
           :chapter="store.active?.index" :revision="activeSaveConflict.serverRev" />
-        <div v-if="!mobileReadOnly" :style="{ display: 'flex', gap: 'var(--u2)', alignItems: 'center', flexWrap: 'wrap' }">
+        <div v-if="!readOnly" :style="{ display: 'flex', gap: 'var(--u2)', alignItems: 'center', flexWrap: 'wrap' }">
           <button class="wk-btn wk-btn-xs" type="button" @click="useServerVersion">采用云端</button>
           <button class="wk-btn wk-btn-xs" type="button" data-primary="true" @click="keepLocalVersion">保留本地并保存</button>
         </div>
@@ -1378,7 +1383,7 @@ function openActiveSceneGuard() {
         :style="{ padding: '7px var(--u4)', display: 'flex', alignItems: 'center', gap: 'var(--u3)', background: 'var(--alert-soft)', borderBottom: 'var(--hair) solid var(--alert-line)', color: 'var(--alert-ink)' }"
       >
         <strong>{{ storageWarning ? '保存失败，请复制正文备份后再重试' : '云端保存失败，本地草稿仍在' }}</strong>
-        <button v-if="!mobileReadOnly" class="wk-btn wk-btn-xs" type="button" @click="retrySave">重试保存</button>
+        <button v-if="!readOnly" class="wk-btn wk-btn-xs" type="button" @click="retrySave">重试保存</button>
       </div>
 
       <div v-if="paneTab === 'body' && !bodyReady" class="workspace-loading">
@@ -1420,11 +1425,11 @@ function openActiveSceneGuard() {
       <!-- v-show 而非 v-if：编辑器不能因为切标签被卸载 -->
       <div v-show="bodyReady && paneTab === 'body' && !largeChapter" class="prose">
         <EditorContent :editor="editor" />
-        <AiFloatingBar v-if="canEditBody && !shell.zen" @run="runInline" />
+        <AiFloatingBar v-if="canEditBody && store.canGenerate && !shell.zen" @run="runInline" />
       </div>
 
       <footer v-if="bodyReady && paneTab === 'body' && (!largeChapter || readerPage === readerPageCount)" class="chapter-end">
-        <ChapterCheck v-if="!mobileReadOnly && !shell.zen"
+        <ChapterCheck v-if="!readOnly && !shell.zen"
           :save-label="saveLabel" :online="online" :drafts="generationDrafts" :drafts-loading="draftsLoading"
           :drafts-error="draftsError" :review-workspace="reviewWorkspace" :review-loading="reviewLoading"
           :review-error="reviewError" @open="openChapterCheckTarget" />
@@ -1441,7 +1446,7 @@ function openActiveSceneGuard() {
       <div v-if="paneTab === 'outline'" class="prose" :style="{ paddingTop: 'var(--u6)' }">
         <div class="row" :style="{ justifyContent: 'space-between', marginBottom: 'var(--u3)', paddingBottom: 'var(--u3)', borderBottom: 'var(--hair) solid var(--line)' }">
           <div class="wk-label">章纲节点</div>
-          <button v-if="!mobileReadOnly" class="wk-btn wk-btn-xs" type="button" @click="editChapterPlan">修改章纲</button>
+          <button v-if="!readOnly && store.can('manage_outline')" class="wk-btn wk-btn-xs" type="button" @click="editChapterPlan">修改章纲</button>
         </div>
         <p
           v-if="store.active?.bodyNeedsRevision"
@@ -1461,8 +1466,8 @@ function openActiveSceneGuard() {
     </main>
 
     <!-- 右：AI -->
-    <aside class="wk-pane wk-pane-right" :data-collapsed="!shell.rightOpen" :aria-label="mobileReadOnly ? '灵感速记与候选预览' : 'AI 面板'">
-      <button class="panel-mobile-close" type="button" :aria-label="mobileReadOnly ? '关闭速记与预览' : '关闭 AI 面板'" @click="shell.rightOpen = false">
+    <aside class="wk-pane wk-pane-right" :data-collapsed="!shell.rightOpen" :aria-label="readOnly ? '灵感速记与候选预览' : 'AI 面板'">
+      <button class="panel-mobile-close" type="button" :aria-label="readOnly ? '关闭速记与预览' : '关闭 AI 面板'" @click="shell.rightOpen = false">
         <AppIcon name="close" />
       </button>
       <AiSidePanel
@@ -1471,7 +1476,7 @@ function openActiveSceneGuard() {
         :online="online"
         :drafts-error="draftsError"
         @edit-outline="editChapterPlan"
-        :inert="(!bodyReady || !!activeRecovery) && !mobileReadOnly"
+        :inert="(!bodyReady || !!activeRecovery) && !readOnly"
         :generating="generating"
         :generation-disabled-reason="generationDisabledReason"
         :generation-error="generationError"
@@ -1486,7 +1491,9 @@ function openActiveSceneGuard() {
         :review-busy="reviewBusy"
         :review-error="reviewError"
         :review-submit-disabled-reason="reviewSubmitDisabledReason"
-        :mobile-read-only="mobileReadOnly"
+        :mobile-read-only="smallScreen"
+        :chapter-locked="teamReadOnly"
+        :generation-restricted="!!store.project && !store.canGenerate"
         @generate="generate"
         @retry-generation="retryGeneration"
         @downgrade-generation="downgradeGeneration"
@@ -1503,14 +1510,14 @@ function openActiveSceneGuard() {
         @decide-review="decideReview"
         @locate-review-comment="locateReviewComment"
       />
-      <button v-else class="wk-stub" type="button" :title="mobileReadOnly ? '打开灵感速记' : '展开 AI 面板'" @click="openPanel('right')">
-        {{ mobileReadOnly ? '灵感速记' : 'AI 面板' }}
+      <button v-else class="wk-stub" type="button" :title="readOnly ? '打开灵感速记' : '展开 AI 面板'" @click="openPanel('right')">
+        {{ readOnly ? '灵感速记' : 'AI 面板' }}
       </button>
     </aside>
 
     <CodexSuggestList />
     <ChapterVersionDrawer
-      v-if="!mobileReadOnly && versionOpen && store.activeId"
+      v-if="!readOnly && versionOpen && store.activeId"
       :chapter-id="store.activeId"
       :chapter-title="store.active?.title || '未命名章节'"
       :current-content="html"
@@ -1521,7 +1528,7 @@ function openActiveSceneGuard() {
       @restore="restoreVersion"
     />
     <TextReplacementDrawer
-      v-if="!mobileReadOnly && replacementOpen && store.project"
+      v-if="!readOnly && replacementOpen && store.project"
       :project-id="store.project.id"
       :active-chapter-id="store.activeId ?? undefined"
       :active-volume-id="store.active?.volumeId || undefined"

@@ -62,7 +62,7 @@ watch([format, split, includeEmpty, includeOutline, includeCodex], () => {
 
 async function exportNow() {
   const id = projectId.value
-  if (!id || !loaded.value || !hasSelection.value || busy.value) return
+  if (!id || !loaded.value || !store.can('export') || !hasSelection.value || busy.value) return
   busy.value = 'export'
   error.value = ''
   message.value = ''
@@ -98,7 +98,7 @@ async function exportNow() {
 
 async function backupNow() {
   const id = projectId.value
-  if (!id || !loaded.value || busy.value) return
+  if (!id || !loaded.value || !store.can('export') || busy.value) return
   busy.value = 'backup'
   error.value = ''
   message.value = ''
@@ -156,7 +156,10 @@ async function restoreBackup(event: Event) {
       <div class="export-total"><strong>{{ store.totalWords.toLocaleString() }}</strong><span>字 · 已写 {{ writtenCount }} / {{ store.totalChapters }} 章</span></div>
     </header>
 
-    <main class="export-grid">
+    <p v-if="loaded && !store.can('export')" class="export-feedback" role="status">
+      你可以阅读这部作品，导出和下载备份需要作品导出权限。
+    </p>
+    <main v-else class="export-grid">
       <section class="export-config" aria-labelledby="export-options-title">
         <h2 id="export-options-title">导出设置</h2>
         <fieldset :disabled="busy !== null">
@@ -210,7 +213,7 @@ async function restoreBackup(event: Event) {
       </aside>
     </main>
 
-    <section class="backup-band" aria-labelledby="backup-title">
+    <section v-if="store.can('export')" class="backup-band" aria-labelledby="backup-title">
       <div>
         <h2 id="backup-title">作品备份与恢复</h2>
         <p>JSON 备份包含每章最近 50 条正文历史、章纲、设定关系和我的笔记。恢复时创建新作品，原稿保留。</p>

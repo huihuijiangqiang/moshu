@@ -137,6 +137,7 @@ export interface Chapter {
   status: ChapterStatus
   /** 仅标记本账号有权限打开、且已有文字的候选。 */
   hasCandidate?: boolean
+  assignedElsewhere?: boolean
   /** 章纲节点，一键成章按它逐点推进 */
   outline: string[]
   outlineNote: string
@@ -403,9 +404,15 @@ export interface ProjectPositioningSummary {
   updatedAt: string
 }
 
+export type ProjectPermission =
+  | 'view' | 'edit_body' | 'manage_outline' | 'manage_codex' | 'manage_timeline'
+  | 'run_guard' | 'resolve_guard' | 'generate' | 'export' | 'manage_project'
+  | 'manage_members' | 'review_chapter'
+
 export interface Project {
   id: string
   orgId?: string | null
+  permissions?: ProjectPermission[]
   title: string
   genre?: string | null
   status?: 'ongoing' | 'finished' | 'archived'

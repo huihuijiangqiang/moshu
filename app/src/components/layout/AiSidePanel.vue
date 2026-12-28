@@ -38,6 +38,8 @@ const props = withDefaults(defineProps<{
   reviewError?: string
   reviewSubmitDisabledReason?: string
   mobileReadOnly?: boolean
+  chapterLocked?: boolean
+  generationRestricted?: boolean
 }>(), { online: true })
 const emit = defineEmits<{
   editOutline: []
@@ -136,9 +138,12 @@ const CONTEXT_MODES: ReadonlyArray<{ value: ContextMode; label: string; budget: 
 const CONTEXT_MODE_BUDGET = Object.fromEntries(
   CONTEXT_MODES.map((item) => [item.value, item.budget])
 ) as Record<ContextMode, number>
-const availableTabs = computed<PanelTab[]>(() => props.mobileReadOnly
-  ? ['notes', 'drafts']
-  : ['ai', 'long', 'drafts', 'refs', 'review', 'notes'])
+const availableTabs = computed<PanelTab[]>(() => {
+  if (props.chapterLocked) return props.mobileReadOnly ? ['notes'] : ['notes', 'refs']
+  if (props.mobileReadOnly) return ['notes', 'drafts']
+  if (props.generationRestricted) return ['drafts', 'refs', 'review', 'notes']
+  return ['ai', 'long', 'drafts', 'refs', 'review', 'notes']
+})
 const tabCounts = computed<Partial<Record<PanelTab, number>>>(() => ({
   drafts: props.draftsLoading || props.draftsError ? undefined : props.drafts?.length,
   review: props.reviewLoading || props.reviewError ? undefined
@@ -171,9 +176,9 @@ function moveTab(event: KeyboardEvent) {
 const reviewingDraft = computed(() => tab.value === 'drafts' && !!(selectedDraft.value || draftDetailLoading.value))
 defineExpose({ openTab, openDraft, reviewingDraft, previewOpen })
 
-watch(() => props.mobileReadOnly, (value) => {
-  if (value) {
-    if (tab.value !== 'drafts') tab.value = 'notes'
+watch(availableTabs, (tabs) => {
+  if (!tabs.includes(tab.value)) {
+    tab.value = tabs[0]!
     closePromptPreview()
   }
 }, { immediate: true })
@@ -853,6 +858,7 @@ watch(() => selectedDraft.value?.review.pending, count => {
 })
 
 async function openDraft(draft: Pick<GenerationDraftSummary, 'id'>) {
+  if (props.chapterLocked) return
   const sequence = ++draftRequest
   const chapter = project.activeId
   openTab('drafts')
@@ -1358,7 +1364,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <p v-if="draftDetailError" class="draft-warning" role="alert">{{ draftDetailError }}</p>
         <div v-if="!props.mobileReadOnly" class="draft-actions">
           <button
-            v-if="selectedDraft.status === 'failed'"
+            v-if="selectedDraft.status === 'failed' && !props.generationRestricted"
             class="wk-btn wk-btn-xs"
             type="button"
             :disabled="draftReviewBusy || props.generating"

@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { contentApi } from '@/api/content'
 import { ApiError, USE_MOCK } from '@/api/http'
-import type { Chapter, ChapterPlanPatch, Project, ProjectPatch, ProjectTrash } from '@/types'
+import type { Chapter, ChapterPlanPatch, Project, ProjectPatch, ProjectPermission, ProjectTrash } from '@/types'
 
 function initialChapterId(list: Chapter[]) {
   // 深链和本机阅读位置由工作台优先恢复。旧版目录未标注续写章节时，跳过预建的空章。
@@ -22,6 +22,16 @@ export const useProjectStore = defineStore('project', () => {
   const pendingBodies = new Map<string, Promise<void>>()
 
   const active = computed(() => chapters.value.find((c) => c.id === activeId.value) ?? null)
+
+  function can(permission: ProjectPermission) {
+    const current = project.value
+    if (!current) return false
+    // Older personal books have no permissions array. Shared books must have
+    // an explicit grant even when an older server omits the new field.
+    return current.permissions?.includes(permission) ?? !current.orgId
+  }
+  const canEditChapter = computed(() => can('edit_body') && !active.value?.assignedElsewhere)
+  const canGenerate = computed(() => canEditChapter.value && can('generate'))
 
   const byVolume = computed(() =>
     (project.value?.volumes ?? []).map((v) => ({
@@ -287,6 +297,7 @@ export const useProjectStore = defineStore('project', () => {
 
   return {
     project, chapters, activeId, active, byVolume, totalWords, totalChapters, loading, loadedProjectId,
+    can, canEditChapter, canGenerate,
     load, refreshStructure, openChapter, reloadReplacedChapters, setWords, setContent, setStyleProfile, updateChapterPlan,
     insertChapterAfter, updateProject, createVolume, updateVolume, reorderVolumes, moveChapter, updateChapterPov,
     trashChapter, trashVolume, getTrash, restoreTrash, deleteTrash
