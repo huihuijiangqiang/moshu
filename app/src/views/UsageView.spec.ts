@@ -63,6 +63,35 @@ describe('usage payment workflow', () => {
     qr.toDataURL.mockResolvedValue('data:image/png;base64,qr')
   })
 
+  it('keeps interrupted requests separate and never presents missing receipts as zero usage', async () => {
+    const base = {
+      feature: 'generate_chapter', label: '一键成章', model: 'test', credits: 0,
+      prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0,
+      billing_mode: 'platform', timestamp: summary.period_start
+    }
+    usage.summary.mockResolvedValueOnce({
+      ...summary, interrupted: { count: 2, unknown: 1, estimated: 1, prompt_tokens: 160, completion_tokens: 62 },
+      recent: [
+        { ...base, id: 1, interrupted: true, usage_source: 'unknown', attempts: 2 },
+        { ...base, id: 2, interrupted: true, usage_source: 'estimated', prompt_tokens: 160, completion_tokens: 62, billing_mode: 'user_key' },
+        { ...base, id: 3, usage_source: 'reported', output_limit: 80, completion_tokens: 90, over_output_limit: true }
+      ]
+    } satisfies UsageSummary)
+    const wrapper = mount(UsageView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(wrapper.get('.interrupted-note').text()).toContain('1 笔用量未知')
+    const [missing, estimated, reported] = wrapper.findAll('.recent-row')
+    expect(missing.text()).toContain('用量未知')
+    expect(missing.text()).toContain('尝试 2 次')
+    expect(missing.text()).toContain('未扣分')
+    expect(missing.text()).not.toContain('入 0')
+    expect(estimated.text()).toContain('本地估算')
+    expect(estimated.text()).toContain('自付')
+    expect(reported.text()).toContain('服务商回执')
+    expect(reported.text()).toContain('输出超过预留的 80 token')
+    wrapper.unmount()
+  })
+
   it('creates a configured-channel order, renders its QR and synchronizes payment', async () => {
     const wrapper = mount(UsageView, { attachTo: document.body, global: { plugins: [createPinia()] } })
     await flushPromises()

@@ -28,6 +28,11 @@ export interface UsageEvent {
   cached_tokens: number
   completion_tokens: number
   billing_mode: 'platform' | 'user_key'
+  usage_source?: 'reported' | 'estimated' | 'unknown' | 'legacy'
+  interrupted?: boolean
+  attempts?: number
+  output_limit?: number | null
+  over_output_limit?: boolean
   timestamp: string
 }
 
@@ -39,6 +44,13 @@ export interface UsageSummary {
   purchased_remaining: number
   available: number
   spent: number
+  interrupted?: {
+    count: number
+    unknown: number
+    estimated: number
+    prompt_tokens: number
+    completion_tokens: number
+  }
   period_start: string
   resets_at: string | null
   rates: CreditRates

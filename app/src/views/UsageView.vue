@@ -188,7 +188,7 @@ function resetDate(value: string | null) {
         <div class="statement-title">
           <span>MONTHLY MODEL LEDGER</span>
           <h1>{{ data.plan_label }}用量单</h1>
-          <p>每笔模型调用按实际 token 结算，失败与中断不会扣除积分。</p>
+          <p>中断的写作请求不扣平台积分。自带模型的费用以服务商账单为准。</p>
         </div>
         <div class="balance-block">
           <span>当前可用</span>
@@ -215,16 +215,39 @@ function resetDate(value: string | null) {
           </div>
           <div v-else class="empty-ledger">本期还没有已结算的模型调用。</div>
 
+          <div v-if="data.interrupted?.count" class="interrupted-note">
+            <strong>另有 {{ data.interrupted.count }} 笔写作中断</strong>
+            <span v-if="data.interrupted.unknown < data.interrupted.count">
+              已记录输入 {{ data.interrupted.prompt_tokens.toLocaleString() }}、输出 {{ data.interrupted.completion_tokens.toLocaleString() }} token<span v-if="data.interrupted.estimated">，含 {{ data.interrupted.estimated }} 笔估算</span>。
+            </span>
+            <span v-if="data.interrupted.unknown">{{ data.interrupted.unknown }} 笔用量未知。</span>
+          </div>
           <div class="section-line recent-head"><h2>逐笔明细</h2><span>最近 20 笔</span></div>
           <div v-if="data.recent.length" class="recent-list">
             <div v-for="item in data.recent" :key="item.id" class="recent-row">
               <time>{{ fullTime(item.timestamp) }}</time>
-              <div><strong>{{ item.label }}</strong><small>{{ item.model ?? '未记录模型' }}{{ item.billing_mode === 'user_key' ? ' · 自带模型' : '' }}</small></div>
-              <span class="mono">{{ item.prompt_tokens.toLocaleString() }} + {{ item.completion_tokens.toLocaleString() }} tok</span>
-              <b>{{ item.billing_mode === 'user_key' ? '自付' : `-${item.credits}` }}</b>
+              <div class="usage-event">
+                <strong>{{ item.label }}<em v-if="item.interrupted">已中断</em></strong>
+                <small>{{ item.model ?? '未记录模型' }}{{ item.billing_mode === 'user_key' ? ' · 自带模型' : '' }}</small>
+              </div>
+              <div class="event-amount">
+                <span v-if="item.usage_source === 'unknown'">用量未知</span>
+                <span v-else class="mono">入 {{ item.prompt_tokens.toLocaleString() }} · 出 {{ item.completion_tokens.toLocaleString() }}</span>
+                <small>
+                  <template v-if="item.usage_source === 'reported'">服务商回执</template>
+                  <template v-else-if="item.usage_source === 'estimated'">本地估算</template>
+                  <template v-else-if="item.usage_source === 'unknown'">未收到回执</template>
+                  <template v-else>历史记录</template>
+                  <template v-if="(item.attempts ?? 0) > 1"> · 尝试 {{ item.attempts }} 次</template>
+                </small>
+                <small v-if="item.over_output_limit && item.output_limit" class="over-budget">
+                  输出超过预留的 {{ item.output_limit.toLocaleString() }} token
+                </small>
+              </div>
+              <b>{{ item.billing_mode === 'user_key' ? '自付' : item.interrupted ? '未扣分' : item.credits ? `-${item.credits}` : '0' }}</b>
             </div>
           </div>
-          <div v-else class="empty-ledger">生成正文后，实际 token 和积分会逐笔出现在这里。</div>
+          <div v-else class="empty-ledger">生成正文后，可在这里核对每笔用量和积分。</div>
         </section>
 
         <aside class="ledger-side">
@@ -352,11 +375,16 @@ function resetDate(value: string | null) {
 .mono { font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); }
 .empty-ledger { min-height: 90px; display: grid; place-items: center; border-bottom: var(--hair) solid var(--line); color: var(--ink-3); }
 .recent-head { margin-top: 38px; }
-.recent-row { min-height: 58px; display: grid; grid-template-columns: 82px minmax(140px, 1fr) minmax(130px, auto) 46px; align-items: center; gap: 12px; border-bottom: var(--hair) solid var(--line); }
+.interrupted-note { padding: 12px; margin-top: 16px; background: var(--panel-sunken); color: var(--ink-2); font-size: 12px; line-height: 1.75; }
+.interrupted-note strong { display: block; color: var(--ink); }
+.recent-row { min-height: 62px; padding: 10px 0; display: grid; grid-template-columns: 82px minmax(0, 1fr) minmax(130px, auto) minmax(46px, max-content); align-items: center; gap: 12px; border-bottom: var(--hair) solid var(--line); }
 .recent-row time { color: var(--ink-3); font: 10px/1 var(--font-mono); }
 .recent-row div { min-width: 0; }
-.recent-row strong, .recent-row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.recent-row small { margin-top: 3px; color: var(--ink-3); }
+.recent-row strong, .recent-row small { display: block; overflow-wrap: anywhere; }
+.recent-row small { margin-top: 3px; color: var(--ink-2); line-height: 1.5; }
+.recent-row em, .recent-row .over-budget { color: var(--alert); font-size: 11px; font-style: normal; font-weight: 500; }
+.recent-row em { margin-left: 6px; }
+.event-amount { text-align: right; }
 .recent-row b { text-align: right; font-family: var(--font-mono); }
 .daily-chart { height: 182px; padding-top: 24px; display: grid; grid-template-columns: repeat(14, 1fr); align-items: end; gap: 4px; border-bottom: var(--hair) solid var(--line-strong); }
 .day-column { height: 100%; display: grid; grid-template-rows: 18px 1fr 22px; align-items: end; text-align: center; }
@@ -411,9 +439,13 @@ button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 @media (max-width: 560px) {
   .table-head { display: none; }
   .table-row { grid-template-columns: 1fr auto; padding: 9px 0; }
-  .table-row span { display: none; }
-  .recent-row { grid-template-columns: 64px 1fr 34px; }
-  .recent-row > .mono { display: none; }
+  .table-row span { font-size: 11px; }
+  .table-row b { grid-column: 2; grid-row: 2; }
+  .table-row span:not(.mono) { text-align: right; }
+  .recent-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+  .recent-row time { grid-column: 1 / -1; }
+  .recent-row b { grid-column: 2; grid-row: 2; }
+  .event-amount { grid-column: 1 / -1; text-align: left; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
   .order-row { grid-template-columns: 1fr auto; padding: 8px 0; }
   .order-actions { grid-column: 1 / -1; justify-content: flex-end; }
 }
