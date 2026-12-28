@@ -35,11 +35,21 @@ const shell = useShellStore()
 const route = useRoute()
 const router = useRouter()
 const { toProject } = useProjectNavigation()
-const LARGE_CHAPTER_HTML_LIMIT = 120_000
+// Paragraph IDs and provenance marks often take more space than dialogue.
+// Bound real text and editor complexity independently from serialized HTML.
+function requiresPagedReader(content: string): boolean {
+  if (content.length > 800_000) return true
+  if (content.length <= 100_000 && (content.match(/<[a-z]/gi)?.length ?? 0) < 2_500) return false
+  const template = document.createElement('template')
+  template.innerHTML = content
+  const body = template.content
+  return (body.textContent?.length ?? 0) > 100_000 ||
+    body.childElementCount > 2_500 || body.querySelectorAll('*').length > 8_000
+}
 const READER_PAGE_SIZE = 80
 const initialContent = store.active?.content ?? ''
 const html = ref(initialContent)
-const largeChapter = ref(initialContent.length > LARGE_CHAPTER_HTML_LIMIT)
+const largeChapter = ref(requiresPagedReader(initialContent))
 const readerParagraphs = shallowRef<{ id: string; text: string }[]>([])
 const readerPage = ref(1)
 const readerPageCount = computed(() => Math.max(1, Math.ceil(readerParagraphs.value.length / READER_PAGE_SIZE)))
@@ -609,7 +619,7 @@ function replaceEditorContent(content: string, rev?: number) {
   const id = store.activeId
   const currentEditor = editor.value
   if (!id || !currentEditor || currentEditor.isDestroyed) return
-  if (content.length > LARGE_CHAPTER_HTML_LIMIT) {
+  if (requiresPagedReader(content)) {
     const body = new DOMParser().parseFromString(content, 'text/html').body
     readerParagraphs.value = Array.from(body.children).flatMap((node) => {
       const text = node.textContent?.trim() ?? ''
@@ -1409,7 +1419,7 @@ function openActiveSceneGuard() {
         <div class="large-reader-nav">
           <div class="large-reader-status">
             <strong>分页阅读</strong>
-            <span>本章篇幅较长，直接编辑已暂停；云端正文未更改。</span>
+            <span>本章篇幅较长，已切为只读。原文已保留。</span>
           </div>
           <div class="large-reader-pages">
             <button type="button" title="上一页" aria-label="上一页" :disabled="readerPage <= 1" @click="setReaderPage(readerPage - 1)"><AppIcon name="collapse" :size="15" /></button>

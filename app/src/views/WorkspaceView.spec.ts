@@ -193,7 +193,10 @@ describe('mobile writing workspace', () => {
       `<p data-paragraph-id="large-${index + 1}">段落${index + 1}${'叙述'.repeat(350)}</p>`
     ).join('')
     expect(new DOMParser().parseFromString(large.content, 'text/html').body.children.length).toBe(200)
-    normal.content = '<p>普通章节正文</p>'
+    normal.content = Array.from({ length: 820 }, (_, index) =>
+      `<p data-paragraph-id="dialogue-${index}" data-origin="${'a'.repeat(110)}">普通章节正文，人物对话第${index}段。</p>`
+    ).join('')
+    expect(normal.content.length).toBeGreaterThan(120_000)
     store.activeId = large.id
     vi.spyOn(contentApi, 'getContextBudget').mockResolvedValue({ layers: [] })
     vi.spyOn(contentApi, 'listProjectNotes').mockResolvedValue([])
@@ -206,8 +209,10 @@ describe('mobile writing workspace', () => {
     await wrapper.get('button[aria-label="下一页"]').trigger('click')
     expect(wrapper.get('.large-reader-body p').text()).toContain('段落81')
     store.activeId = normal.id
-    await vi.waitFor(() => expect(wrapper.find('.large-reader').exists()).toBe(false))
+    await vi.waitFor(() => expect(wrapper.find('.large-reader').exists()).toBe(false), { timeout: 8000 })
     expect(wrapper.get('.ProseMirror').text()).toContain('普通章节正文')
+    expect(wrapper.get('.ProseMirror').text()).toContain('人物对话第819段。')
+    expect(wrapper.get('.ProseMirror').attributes('contenteditable')).toBe('true')
     wrapper.unmount()
   })
 
