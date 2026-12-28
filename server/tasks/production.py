@@ -17,6 +17,7 @@ from db.models_usage import UsageLog
 from db.session import AsyncSessionLocal
 from providers.production_images import ImageGatewayError, generate_storyboard_image
 from services.production_assets import IMAGE_EXTENSIONS, asset_path
+from services.project_permissions import ProjectPermission, job_permitted
 from services.usage import UsageReservation, release_reservation, settle_fixed_credits
 from tasks.generation import run_async
 
@@ -57,9 +58,21 @@ async def process_image_job(db: AsyncSession, job_id: str) -> str:
 
     target = None
     try:
-        adaptation = await db.get(Adaptation, adaptation_id)
+        adaptation = await db.get(Adaptation, adaptation_id, populate_existing=True)
         if adaptation is None:
             raise ImageGatewayError("image_adaptation_missing")
+        # The request may have been queued before a role change. Character
+        # sheets and storyboard shots have different permissions in the API.
+        if bool(job.visual_profile_id) == bool(job.shot_id):
+            raise ImageGatewayError("image_target_missing")
+        permission = (
+            ProjectPermission.MANAGE_CODEX if job.visual_profile_id
+            else ProjectPermission.MANAGE_OUTLINE
+        )
+        if not await job_permitted(
+            db, user_id=job.user_id, project_id=adaptation.project_id, permission=permission,
+        ):
+            raise ImageGatewayError("image_access_revoked")
         # Character sheets need a portrait canvas so the head-to-toe silhouette has
         # room even when the parent adaptation is configured for a landscape frame.
         image_aspect_ratio = "9:16" if job.visual_profile_id is not None else adaptation.aspect_ratio

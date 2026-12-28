@@ -393,3 +393,35 @@ async def test_expired_image_reservation_never_calls_provider(
     assert job.status == "failed" and job.error_code == "image_reservation_expired"
     assert log.status == "released"
     assert (await async_db_session.get(User, "image_owner")).quota_remaining == 1000
+
+
+@pytest.mark.parametrize("character", [False, True])
+async def test_disabled_creator_is_not_billed_and_no_image_data_is_sent(
+    app_client, async_db_session, seed_project, auth_headers, image_settings, monkeypatch, character,
+):
+    await seed_shot(async_db_session, seed_project)
+    db = async_db_session
+    headers = auth_headers("image_owner")
+    path = "/visual-profiles/image_profile/full-body" if character else "/shots/image_shot/image"
+    preview = (await app_client.get(path + "-preview", headers=headers)).json()
+    created = await app_client.post(path + "-jobs", headers=headers, json={
+        "client_request_id": "inactive-image-owner", "prompt_sha256": preview["prompt_sha256"],
+        "model": preview["model"], "credits": preview["credits"],
+    })
+    assert created.status_code == 201
+    user = await db.get(User, "image_owner")
+    user.is_active = False
+    await db.commit()
+    monkeypatch.setattr(
+        production, "generate_storyboard_image",
+        lambda *_args, **_kwargs: pytest.fail("revoked job sent to image provider"),
+    )
+    job_id = created.json()["id"]
+    assert await production.process_image_job(db, job_id) == "failed"
+    assert await production.process_image_job(db, job_id) == "not_queued"
+    job = await db.get(ProductionJob, job_id)
+    log = await db.get(UsageLog, job.usage_log_id)
+    assert job.error_code == "image_access_revoked"
+    assert log.status == "released" and log.credits == 0
+    assert (await db.get(User, "image_owner")).quota_remaining == 1000
+    assert await db.scalar(select(ProductionAsset.id)) is None
