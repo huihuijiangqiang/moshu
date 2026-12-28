@@ -903,6 +903,48 @@ async def test_manual_scan_rejects_empty_body_and_deduplicates_retries(
     assert len((await db.scalars(select(OutboxEvent))).all()) == 1
 
 
+async def test_evidence_coverage_is_read_only_and_counts_only_current_project_text(
+    app_client, async_db_session, seed_project, make_claim, auth_headers
+):
+    db = async_db_session
+    chapters = await seed_project(chapter_ids=("a", "b", "deleted"))
+    chapters[-1].deleted_at = datetime.now(timezone.utc)
+    await seed_project(user_id="another", project_id="outside", chapter_ids=("elsewhere",))
+    for chapter in ("a", "b", "deleted", "elsewhere"):
+        db.add(ChapterBody(chapter_id=chapter, rev=2, content_html="<p>正文</p>", content_json={}))
+    for status in ("confirmed", "pending"):
+        db.add(CodexEntry(id=status, project_id="proj_a", name=status, status=status,
+                          kind="character", description=""))
+    await db.flush()
+    values = [
+        {"subject_entry_id": "confirmed", "object_entry_id": "confirmed", "story_order": 0},
+        {"object_entry_id": "confirmed", "story_order": 5},
+        {"chapter_id": "b", "subject_entry_id": "pending", "order_basis": "narration_local"},
+        {"chapter_id": "deleted"},
+        {"body_rev": 1},
+        {"status": "rejected"},
+        {"status": "candidate"},
+        {"source_kind": "outline", "outline_rev": 2},
+        {"project_id": "outside", "chapter_id": "elsewhere"},
+    ]
+    for i, override in enumerate(values):
+        fields = dict(project_id="proj_a", chapter_id="a", body_rev=2, fingerprint=f"fact{i}")
+        db.add(make_claim(**{**fields, **override}))
+    await db.commit()
+
+    url = "/consistency/projects/proj_a/evidence-coverage"
+    headers = auth_headers("user_a")
+    response = await app_client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == dict(facts=3, chapters=2, linked=2, ordered=2, ordered_chapters=1)
+    scoped = await app_client.get(url, params={"chapter_id": "b"}, headers=headers)
+    assert scoped.json() == dict(facts=1, chapters=1, linked=0, ordered=0, ordered_chapters=0)
+    none = await app_client.get(url, params={"chapter_id": "elsewhere"}, headers=headers)
+    assert none.json() == dict(facts=0, chapters=0, linked=0, ordered=0, ordered_chapters=0)
+    assert (await app_client.get(url, headers=auth_headers("another"))).status_code == 403
+    assert (await app_client.get(url)).status_code == 401
+
+
 async def test_guard_overview_includes_unscreened_bodies_and_omits_stale_runs(
     app_client, async_db_session, seed_project, make_run, make_chapter, auth_headers
 ):

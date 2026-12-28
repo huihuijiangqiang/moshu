@@ -7,12 +7,13 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, func, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import ProjectPermission, get_current_user, get_project_permissions, verify_project_permission
+from db.models_codex import CodexEntry
 from db.models_consistency import OutboxEvent
-from db.models_consistency_extended import ConsistencyRun, GuardIssueEvidence, GuardResolution
+from db.models_consistency_extended import ConsistencyClaim, ConsistencyRun, GuardIssueEvidence, GuardResolution
 from db.models_core import Chapter, ChapterBody, User
 from db.models_guard import Foreshadow, GuardIssue
 from db.session import get_db
@@ -772,6 +773,54 @@ async def decide_project_temporal_review(
             rescan_run_ids=result.rescan_run_ids,
         ),
     )
+class EvidenceCoverage(BaseModel):
+    facts: int
+    chapters: int
+    linked: int
+    ordered: int
+    ordered_chapters: int
+
+
+@router.get("/projects/{project_id}/evidence-coverage", response_model=EvidenceCoverage)
+async def get_evidence_coverage(
+    project_id: str,
+    chapter_id: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """只在守卫页按需统计当前正文证据，避免在侧栏轮询时扫描整本事实库。"""
+    await verify_project_permission(project_id, ProjectPermission.VIEW, user, db)
+    claim = ConsistencyClaim
+    confirmed = select(CodexEntry.id).where(
+        CodexEntry.project_id == project_id, CodexEntry.status == "confirmed",
+    )
+    linked = or_(claim.subject_entry_id.in_(confirmed), claim.object_entry_id.in_(confirmed))
+    ordered = claim.story_order.is_not(None)
+    query = (
+        select(
+            func.count().label("facts"),
+            func.count(claim.chapter_id.distinct()).label("chapters"),
+            func.count().filter(linked).label("linked"),
+            func.count().filter(ordered).label("ordered"),
+            func.count(claim.chapter_id.distinct()).filter(ordered).label("ordered_chapters"),
+        )
+        .select_from(claim)
+        .join(Chapter, Chapter.id == claim.chapter_id)
+        .join(ChapterBody, ChapterBody.chapter_id == Chapter.id)
+        .where(
+            claim.project_id == project_id,
+            Chapter.project_id == project_id,
+            Chapter.deleted_at.is_(None),
+            claim.source_kind == "body",
+            claim.body_rev == ChapterBody.rev,
+            claim.status == "accepted",
+        )
+    )
+    if chapter_id is not None:
+        query = query.where(Chapter.id == chapter_id)
+    return (await db.execute(query)).mappings().one()
+
+
 @router.get("/projects/{project_id}/overview", response_model=ProjectConsistencyOverview)
 async def get_project_consistency_overview(
     project_id: str,
