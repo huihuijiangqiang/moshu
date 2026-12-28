@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.models_admin import SystemSetting
 from db.models_core import User
 from db.models_usage import CreditGrant, UsageLog
+from services.generation_meter import GenerationUsage
 
 DEFAULT_CREDIT_RATES = {
     "basic_input": 1,
@@ -406,6 +407,16 @@ async def settle_fixed_credits(db: AsyncSession, reservation: UsageReservation) 
     return charged
 
 
+def _attach_usage(log: UsageLog, measurement: GenerationUsage, *, interrupted: bool = False) -> None:
+    log.provider_requests = measurement.attempts
+    log.usage_estimated = measurement.source != "reported"
+    log.detail = {**(log.detail or {}), **measurement.detail, "interrupted": interrupted}
+    if interrupted:
+        log.prompt_tokens = measurement.prompt_tokens
+        log.cached_tokens = measurement.cached_tokens
+        log.completion_tokens = measurement.completion_tokens
+
+
 async def settle_generation(
     db: AsyncSession,
     reservation: UsageReservation,
@@ -414,6 +425,7 @@ async def settle_generation(
     prompt_tokens: int,
     cached_tokens: int,
     completion_tokens: int,
+    measurement: GenerationUsage | None = None,
 ) -> int:
     user, log = await _lock_reservation(db, reservation)
     if log is None or log.status != "reserved":
@@ -433,6 +445,8 @@ async def settle_generation(
     billable = min(actual, log.reserved_credits) if (log.detail or {}).get("quoted") else actual
     charged = await _settle_reserved_balance(db, log, user, billable)
     log.run_id = run_id
+    if measurement is not None:
+        _attach_usage(log, measurement)
     log.prompt_tokens = max(0, prompt_tokens)
     log.cached_tokens = min(log.prompt_tokens, max(0, cached_tokens))
     log.completion_tokens = max(0, completion_tokens)
@@ -444,7 +458,10 @@ async def settle_generation(
     return charged
 
 
-async def release_reservation(db: AsyncSession, reservation: UsageReservation, *, reason: str) -> None:
+async def release_reservation(
+    db: AsyncSession, reservation: UsageReservation, *, reason: str,
+    measurement: GenerationUsage | None = None, run_id: str | None = None,
+) -> None:
     user, log = await _lock_reservation(db, reservation)
     if log is None or log.status != "reserved":
         return
@@ -456,6 +473,9 @@ async def release_reservation(db: AsyncSession, reservation: UsageReservation, *
     log.credits = 0
     log.finalized_at = now
     log.detail = {**(log.detail or {}), "release_reason": reason[:100]}
+    if measurement is not None:
+        log.run_id = run_id
+        _attach_usage(log, measurement, interrupted=True)
 
 
 async def record_user_key_generation(
@@ -471,6 +491,8 @@ async def record_user_key_generation(
     cached_tokens: int,
     completion_tokens: int,
     estimated: bool = False,
+    measurement: GenerationUsage | None = None,
+    interrupted: bool = False,
 ) -> UsageLog:
     """Record externally billed token use without touching the platform quota."""
     now = datetime.now(UTC)
@@ -486,11 +508,13 @@ async def record_user_key_generation(
         completion_tokens=max(0, completion_tokens),
         reserved_credits=0,
         credits=0,
-        status="completed",
+        status="interrupted" if interrupted else "completed",
         detail={"billing_mode": "user_key", "model_config_id": config_id},
         timestamp=now,
         finalized_at=now,
     )
+    if measurement is not None:
+        _attach_usage(log, measurement, interrupted=interrupted)
     db.add(log)
     await db.flush()
     return log

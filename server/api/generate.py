@@ -32,20 +32,20 @@ from db.models_long_generation import GenerationSegment
 from db.models_usage import GenerationDraft, GenerationRun
 from db.session import AsyncSessionLocal, get_db
 from memory.assembler import ContextBudgetPolicy
-from memory.tokenizer import tokenizer
 from services.chunking import html_to_paragraphs
 from services.generation import (
     GenerationGateway,
     GenerationProviderError,
-    generation_failure_message,
     GenerationRoute,
     GenerationService,
     PromptPackage,
     count_generated_words,
+    generation_failure_message,
     platform_generation_tier,
     retryable_stream,
 )
 from services.generation_coverage import assess_draft_coverage
+from services.generation_meter import measure_generation
 from services.long_generation import (
     DEFAULT_SEGMENT_WORDS,
     MAX_LONG_WORDS,
@@ -509,7 +509,7 @@ def _generation_response(
     chunks: list[str] = []
     finalized = False
 
-    async def persist_failed_draft(session: AsyncSession, error_code: str) -> None:
+    async def persist_failed_draft(session: AsyncSession, error_code: str, reason: str) -> None:
         """Persist a recoverable draft using the supplied session.
 
         The request session is fine while the client is connected. A
@@ -521,11 +521,13 @@ def _generation_response(
             select(GenerationDraft).where(GenerationDraft.id == draft_id).with_for_update()
         )
         if failed_draft is None or failed_draft.status != "streaming":
+            if reservation is not None and failed_draft is None:
+                await release_reservation(session, reservation, reason=reason)
             return
         generated_prose = "".join(chunks)
         prose = _merge_continuation_content(initial_content, generated_prose)
+        measured = measure_generation(package, usage, generated_prose)
         if generated_prose and failed_draft.run_id is None:
-            cached = usage.get("prompt_tokens_details") or {}
             run = GenerationRun(
                 id=uuid.uuid4().hex,
                 user_id=user_id,
@@ -533,9 +535,9 @@ def _generation_response(
                 chapter_id=chapter_id,
                 task_type="chapter" if package.task == "chapter" else "inline",
                 model_tier=package.model_tier,
-                prompt_tokens=int(usage.get("prompt_tokens") or package.prompt_tokens),
-                cached_tokens=int(cached.get("cached_tokens") or 0),
-                completion_tokens=int(usage.get("completion_tokens") or tokenizer.count(generated_prose)),
+                prompt_tokens=measured.prompt_tokens,
+                cached_tokens=measured.cached_tokens,
+                completion_tokens=measured.completion_tokens,
                 generated_words=count_generated_words(generated_prose),
                 accepted_words=0,
                 layer_report={
@@ -545,6 +547,7 @@ def _generation_response(
                         "paragraph_hashes": generated_paragraph_hashes(prose),
                     },
                     "incomplete": True,
+                    "metering": measured.detail,
                 },
             )
             session.add(run)
@@ -554,6 +557,21 @@ def _generation_response(
         failed_draft.content_text = prose
         failed_draft.generated_words = count_generated_words(prose)
         failed_draft.error_code = error_code
+        attempted = package.attempts.count > 0 or bool(generated_prose or usage)
+        if reservation is not None:
+            await release_reservation(
+                session, reservation, reason=reason, run_id=failed_draft.run_id,
+                measurement=measured if attempted else None,
+            )
+        elif attempted:
+            await record_user_key_generation(
+                session, user_id=user_id, project_id=project_id,
+                feature="generate_chapter" if package.task == "chapter" else "generate_inline",
+                model=package.model_id, run_id=failed_draft.run_id,
+                config_id=package.route.config_id or "unknown",
+                prompt_tokens=measured.prompt_tokens, cached_tokens=measured.cached_tokens,
+                completion_tokens=measured.completion_tokens, measurement=measured, interrupted=True,
+            )
 
     async def cleanup_interrupted_stream() -> None:
         nonlocal finalized
@@ -566,9 +584,7 @@ def _generation_response(
             # independent recovery session takes the same locks.
             await db.rollback()
             async with AsyncSessionLocal() as cleanup_db:
-                await persist_failed_draft(cleanup_db, "stream_interrupted")
-                if reservation is not None:
-                    await release_reservation(cleanup_db, reservation, reason="stream_interrupted")
+                await persist_failed_draft(cleanup_db, "stream_interrupted", "stream_interrupted")
                 await cleanup_db.commit()
             finalized = True
 
@@ -643,9 +659,9 @@ def _generation_response(
             generated_prose = "".join(chunks)
             prose = _merge_continuation_content(initial_content, generated_prose)
             draft_quality = assess_draft_coverage(package.coverage, prose)
-            completion_tokens = int(usage.get("completion_tokens") or tokenizer.count(generated_prose))
-            prompt_tokens = int(usage.get("prompt_tokens") or package.prompt_tokens)
-            cached = usage.get("prompt_tokens_details") or {}
+            measured = measure_generation(package, usage, generated_prose)
+            completion_tokens = measured.completion_tokens
+            prompt_tokens = measured.prompt_tokens
             run = GenerationRun(
                 id=uuid.uuid4().hex,
                 user_id=user_id,
@@ -654,13 +670,14 @@ def _generation_response(
                 task_type="chapter" if package.task == "chapter" else "inline",
                 model_tier=package.model_tier,
                 prompt_tokens=prompt_tokens,
-                cached_tokens=int(cached.get("cached_tokens") or 0),
+                cached_tokens=measured.cached_tokens,
                 completion_tokens=completion_tokens,
                 generated_words=count_generated_words(generated_prose),
                 accepted_words=0,
                 layer_report={
                     **package.layer_report,
                     "draftQuality": draft_quality,
+                    "metering": measured.detail,
                     "provenance": {
                         "algorithm": PROVENANCE_ALGORITHM,
                         "paragraph_hashes": generated_paragraph_hashes(prose),
@@ -681,6 +698,7 @@ def _generation_response(
                     prompt_tokens=prompt_tokens,
                     cached_tokens=run.cached_tokens,
                     completion_tokens=completion_tokens,
+                    measurement=measured,
                 )
             else:
                 await record_user_key_generation(
@@ -694,6 +712,7 @@ def _generation_response(
                     prompt_tokens=prompt_tokens,
                     cached_tokens=run.cached_tokens,
                     completion_tokens=completion_tokens,
+                    measurement=measured,
                 )
                 charged = 0
             await db.commit()
@@ -708,6 +727,8 @@ def _generation_response(
                     "usage": {
                         "promptTokens": prompt_tokens,
                         "completionTokens": completion_tokens,
+                        "source": measured.source,
+                        "attempts": measured.attempts,
                         "cachedTokens": run.cached_tokens,
                         "credits": charged,
                     },
@@ -726,13 +747,9 @@ def _generation_response(
                 "STREAM_INTERRUPTED": "stream_interrupted",
                 "length": "output_limit",
             }.get(exc.code, "generation_provider_error")
-            await persist_failed_draft(db, error_code)
-            if reservation is not None:
-                await release_reservation(
-                    db,
-                    reservation,
-                    reason="stream_interrupted" if exc.code == "STREAM_INTERRUPTED" else "provider_error",
-                )
+            await persist_failed_draft(
+                db, error_code, "stream_interrupted" if exc.code == "STREAM_INTERRUPTED" else "provider_error",
+            )
             await db.commit()
             finalized = True
             yield _sse(
@@ -743,9 +760,7 @@ def _generation_response(
                 }
             )
         except Exception:
-            await persist_failed_draft(db, "generation_internal_error")
-            if reservation is not None:
-                await release_reservation(db, reservation, reason="internal_error")
+            await persist_failed_draft(db, "generation_internal_error", "internal_error")
             await db.commit()
             finalized = True
             yield _sse(

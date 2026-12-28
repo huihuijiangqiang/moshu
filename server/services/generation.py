@@ -34,8 +34,12 @@ from providers.text_stream import (
 from services.chunking import html_to_paragraphs
 from services.embedding import GatewayEmbeddingProvider
 from services.generation_coverage import build_prompt_coverage, extract_dramatic_fingerprint
+from services.generation_meter import StreamAttempts
 from services.model_configs import (
-    InvalidModelEndpointError, ModelBinding, UserGenerationRoute, assert_public_endpoint_resolution,
+    InvalidModelEndpointError,
+    ModelBinding,
+    UserGenerationRoute,
+    assert_public_endpoint_resolution,
 )
 from services.prompt_security import (
     author_instruction_block,
@@ -111,6 +115,7 @@ class PromptPackage:
     task: str
     coverage: dict[str, Any]
     preflight: dict[str, Any] = field(default_factory=dict)
+    attempts: StreamAttempts = field(default_factory=StreamAttempts, compare=False)
 
     @property
     def model_tier(self) -> str:
@@ -869,6 +874,8 @@ async def retryable_stream(
     """Retry only before the first visible delta so prose is never duplicated."""
     for attempt in range(retries + 1):
         emitted = False
+        if isinstance(package, PromptPackage):
+            package.attempts.count += 1
         try:
             async for event in gateway.stream(package):
                 if event.type == "chunk" or event.usage:

@@ -19,6 +19,7 @@ FEATURE_LABELS = {
     "wizard_plan": "开书规划",
     "generate_chapter": "一键成章",
     "generate_inline": "行内续写与润色",
+    "generate_long_segment": "长篇分段",
     "consistency": "一致性守卫",
     "style_extract": "风格档抽取",
     "embedding": "设定向量化",
@@ -34,18 +35,25 @@ async def usage_summary(
     current = await ensure_current_quota(db, user.id)
     now = datetime.now(UTC)
     period_start = month_start(now)
-    rows = (
+    events = (
         await db.execute(
             select(UsageLog)
             .where(
                 UsageLog.user_id == user.id,
                 UsageLog.platform_event_id.is_(None),
-                UsageLog.status == "completed",
+                UsageLog.status.in_(("completed", "interrupted", "released")),
                 UsageLog.timestamp >= period_start,
             )
             .order_by(UsageLog.timestamp.desc(), UsageLog.id.desc())
         )
     ).scalars().all()
+    # Failed attempts can have provider usage but must never become platform
+    # charges. Do not count unused or expired reservations as model calls.
+    visible = [
+        row for row in events if row.status == "completed" or (row.detail or {}).get("interrupted")
+    ]
+    rows = [row for row in visible if row.status == "completed"]
+    interrupted = [row for row in visible if row.status != "completed"]
     by_feature: dict[str, dict[str, int]] = defaultdict(
         lambda: {
             "count": 0,
@@ -75,6 +83,13 @@ async def usage_summary(
         "purchased_remaining": current.purchased_credits_remaining,
         "available": current.quota_remaining + current.purchased_credits_remaining,
         "spent": sum(row.credits for row in rows),
+        "interrupted": {
+            "count": len(interrupted),
+            "unknown": sum((row.detail or {}).get("usage_source") == "unknown" for row in interrupted),
+            "estimated": sum((row.detail or {}).get("usage_source") == "estimated" for row in interrupted),
+            "prompt_tokens": sum(row.prompt_tokens for row in interrupted),
+            "completion_tokens": sum(row.completion_tokens for row in interrupted),
+        },
         "period_start": period_start.isoformat(),
         "resets_at": current.quota_resets_at.isoformat() if current.quota_resets_at else None,
         "rates": await get_credit_rates(db),
@@ -97,9 +112,14 @@ async def usage_summary(
                 "cached_tokens": row.cached_tokens,
                 "completion_tokens": row.completion_tokens,
                 "billing_mode": (row.detail or {}).get("billing_mode", "platform"),
+                "usage_source": (row.detail or {}).get("usage_source", "estimated" if row.usage_estimated else "legacy"),
+                "attempts": row.provider_requests,
+                "interrupted": row.status != "completed",
+                "output_limit": (row.detail or {}).get("output_limit"),
+                "over_output_limit": bool((row.detail or {}).get("over_output_limit")),
                 "timestamp": row.timestamp.isoformat(),
             }
-            for row in rows[:20]
+            for row in visible[:20]
         ],
     }
 
