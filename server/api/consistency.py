@@ -17,6 +17,7 @@ from db.models_core import Chapter, ChapterBody, User
 from db.models_guard import Foreshadow, GuardIssue
 from db.session import get_db
 from services.chapter_order import ordered_chapter_index
+from services.claim_link_repair import LinkRepair, repair_missing_links
 from services.consistency import PIPELINE_VERSION, get_or_create_run
 from services.exporting import html_to_text
 from services.outbox import OutboxService
@@ -567,6 +568,19 @@ async def trigger_project_scan(
 
     await db.commit()
     return ProjectScanResponse(queued=len(run_ids), run_ids=run_ids)
+
+
+@router.post("/projects/{project_id}/codex/relink", response_model=LinkRepair)
+async def relink_project_claims(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> LinkRepair:
+    """Use confirmed names from this project only, without invoking a model."""
+    await verify_project_permission(project_id, ProjectPermission.RUN_GUARD, user, db)
+    result = await repair_missing_links(db, project_id)
+    await db.commit()
+    return result
 
 
 @router.post(

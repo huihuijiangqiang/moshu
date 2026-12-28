@@ -247,6 +247,7 @@ async def enqueue_temporal_rescans(
     chapter_ids: list[str],
     cause_id: str,
     exclude_chapter_id: str | None = None,
+    rules_only: bool = False,
 ) -> list[int]:
     """Queue rule-only rescans for changed chapters using their current runs.
 
@@ -293,6 +294,7 @@ async def enqueue_temporal_rescans(
                 "body_rev": body.rev,
                 "run_id": run.id,
                 "cause_id": cause_id,
+                **({"rules_only": True} if rules_only else {}),
             },
         )
         run_ids.append(run.id)

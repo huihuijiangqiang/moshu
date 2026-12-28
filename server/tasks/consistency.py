@@ -907,12 +907,12 @@ async def _scan_rules_async(task_id: str, run_id: int):
 
 
 @shared_task(bind=True, name="consistency.rescan_temporal_dependents")
-def rescan_temporal_dependents(self, run_id: int):
-    """Run deterministic rules after another chapter moved a time anchor."""
-    return run_async(_rescan_temporal_dependents_async(self.request.id, run_id))
+def rescan_temporal_dependents(self, run_id: int, *, rules_only: bool = False):
+    """Rerun rules after temporal reflow or a local codex reconciliation."""
+    return run_async(_rescan_temporal_dependents_async(self.request.id, run_id, rules_only=rules_only))
 
 
-async def _rescan_temporal_dependents_async(task_id: str, run_id: int):
+async def _rescan_temporal_dependents_async(task_id: str, run_id: int, *, rules_only: bool = False):
     async with AsyncSessionLocal() as db:
         run = await load_run(db, run_id)
         await ensure_run_is_current(db, run)
@@ -926,7 +926,8 @@ async def _rescan_temporal_dependents_async(task_id: str, run_id: int):
         )
         await ensure_run_is_current(db, run, lock=True)
         await db.commit()
-        arbitrate_issues.delay(run_id)
+        if not rules_only:
+            arbitrate_issues.delay(run_id)
         return {
             "status": "success",
             "task_id": task_id,
@@ -1128,7 +1129,8 @@ async def _dispatch_outbox_async(task_id: str, batch_size: int):
                     await OutboxService.mark_sent(db, event.id, event.lease_token)
                     dispatched += 1
                 elif event.topic == "consistency.timeline_rescan":
-                    rescan_temporal_dependents.delay(int(event.payload["run_id"]))
+                    options = {"rules_only": True} if event.payload.get("rules_only") is True else {}
+                    rescan_temporal_dependents.delay(int(event.payload["run_id"]), **options)
                     await OutboxService.mark_sent(db, event.id, event.lease_token)
                     dispatched += 1
                 elif event.topic in ACK_ONLY_OUTBOX_TOPICS:

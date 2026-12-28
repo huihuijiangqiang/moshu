@@ -2877,8 +2877,9 @@ async def test_dispatch_outbox_routes_forced_project_chunk_reindex(
     assert dispatched == [("project-1", "chapter-1", 10, True)]
 
 
+@pytest.mark.parametrize("rules_only", [True, False])
 async def test_temporal_dependent_rescan_runs_rules_without_resetting_pipeline(
-    use_test_session, pipeline_setup, monkeypatch
+    use_test_session, pipeline_setup, monkeypatch, rules_only
 ):
     arbitration: list[int] = []
 
@@ -2906,7 +2907,7 @@ async def test_temporal_dependent_rescan_runs_rules_without_resetting_pipeline(
     monkeypatch.setattr(tasks, "arbitrate_issues", FakeArbitrationTask())
 
     result = await tasks._rescan_temporal_dependents_async(
-        "timeline-rescan-1", pipeline_setup.id
+        "timeline-rescan-1", pipeline_setup.id, rules_only=rules_only
     )
 
     assert result["issues_found"] == 1
@@ -2914,7 +2915,7 @@ async def test_temporal_dependent_rescan_runs_rules_without_resetting_pipeline(
     assert result["claims_pruned"] == 3
     assert result["interval_filter_applied"] is True
     assert result["interval_filter_families"] == ["owns", "located_at"]
-    assert arbitration == [pipeline_setup.id]
+    assert arbitration == ([] if rules_only else [pipeline_setup.id])
     await use_test_session.refresh(pipeline_setup)
     assert pipeline_setup.status == original_status
 
