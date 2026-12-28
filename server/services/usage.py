@@ -140,6 +140,30 @@ def _restore_reservation(user: User, log: UsageLog, *, restore_monthly: bool) ->
     return monthly if restore_monthly else 0, purchased
 
 
+async def _lock_account(db: AsyncSession, user_id: str) -> User | None:
+    # A request can already have a User in its identity map from authentication.
+    # The lock must also refresh the snapshot after waiting for another writer.
+    return await db.scalar(
+        select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+    )
+
+
+async def _lock_reservation(
+    db: AsyncSession, reservation: UsageReservation,
+) -> tuple[User | None, UsageLog | None]:
+    # All debit, refund and expiry paths take the account lock before any
+    # ledger row. A stale attempt may already be finalized by another request.
+    account_id = await db.scalar(select(UsageLog.user_id).where(UsageLog.id == reservation.log_id))
+    if account_id is None:
+        return None, None
+    account = await _lock_account(db, account_id)
+    log = await db.scalar(
+        select(UsageLog).where(UsageLog.id == reservation.log_id, UsageLog.user_id == account_id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    return account, log
+
+
 async def _consume_purchased_grants(db: AsyncSession, user_id: str, amount: int) -> int:
     """Consume oldest purchased grants so order-level balances remain auditable."""
     remaining = max(0, amount)
@@ -154,7 +178,7 @@ async def _consume_purchased_grants(db: AsyncSession, user_id: str, amount: int)
                 CreditGrant.kind.in_(["purchase", "manual", "refund"]),
             )
             .order_by(CreditGrant.created_at, CreditGrant.id)
-            .with_for_update()
+            .with_for_update().execution_options(populate_existing=True)
         )
     ).scalars().all()
     consumed = 0
@@ -190,7 +214,7 @@ async def _release_expired_reservations(
     db: AsyncSession,
     user: User,
     now: datetime,
-) -> None:
+) -> bool:
     rows = (
         await db.execute(
             select(UsageLog)
@@ -199,7 +223,7 @@ async def _release_expired_reservations(
                 UsageLog.status == "reserved",
                 UsageLog.reservation_expires_at <= now,
             )
-            .with_for_update()
+            .with_for_update().execution_options(populate_existing=True)
         )
     ).scalars().all()
     for log in rows:
@@ -207,7 +231,9 @@ async def _release_expired_reservations(
         log.status = "released"
         log.credits = 0
         log.finalized_at = now
+        log.reservation_expires_at = None
         log.detail = {**(log.detail or {}), "release_reason": "reservation_expired"}
+    return bool(rows)
 
 
 def generation_price_class(model_tier: str) -> str:
@@ -242,7 +268,7 @@ async def reserve_generation(
     expected_quote: PlatformQuote | None = None,
     expected_rate_id: str | None = None,
 ) -> UsageReservation:
-    user = await db.scalar(select(User).where(User.id == user_id).with_for_update())
+    user = await _lock_account(db, user_id)
     if user is None:
         raise ValueError("user not found")
     now = datetime.now(UTC)
@@ -307,7 +333,7 @@ async def reserve_fixed_credits(
     """Reserve a configured per-operation price without token-based estimation."""
     if credits <= 0:
         raise ValueError("fixed credit price must be positive")
-    user = await db.scalar(select(User).where(User.id == user_id).with_for_update())
+    user = await _lock_account(db, user_id)
     if user is None:
         raise ValueError("user not found")
     now = datetime.now(UTC)
@@ -363,12 +389,11 @@ async def _settle_reserved_balance(db: AsyncSession, log: UsageLog, user: User, 
 
 
 async def settle_fixed_credits(db: AsyncSession, reservation: UsageReservation) -> int:
-    log = await db.scalar(select(UsageLog).where(UsageLog.id == reservation.log_id).with_for_update())
+    user, log = await _lock_reservation(db, reservation)
     if log is None or log.status != "reserved":
         return log.credits if log else 0
     if (log.detail or {}).get("billing_mode") != "fixed_image":
         raise ValueError("reservation is not fixed-price image usage")
-    user = await db.scalar(select(User).where(User.id == log.user_id).with_for_update())
     if user is None:
         raise ValueError("usage user not found")
     actual = log.reserved_credits
@@ -390,10 +415,9 @@ async def settle_generation(
     cached_tokens: int,
     completion_tokens: int,
 ) -> int:
-    log = await db.scalar(select(UsageLog).where(UsageLog.id == reservation.log_id).with_for_update())
+    user, log = await _lock_reservation(db, reservation)
     if log is None or log.status != "reserved":
         return log.credits if log else 0
-    user = await db.scalar(select(User).where(User.id == log.user_id).with_for_update())
     if user is None:
         raise ValueError("usage user not found")
     rates = _validated_rates((log.detail or {}).get("rates"))
@@ -421,10 +445,9 @@ async def settle_generation(
 
 
 async def release_reservation(db: AsyncSession, reservation: UsageReservation, *, reason: str) -> None:
-    log = await db.scalar(select(UsageLog).where(UsageLog.id == reservation.log_id).with_for_update())
+    user, log = await _lock_reservation(db, reservation)
     if log is None or log.status != "reserved":
         return
-    user = await db.scalar(select(User).where(User.id == log.user_id).with_for_update())
     now = datetime.now(UTC)
     if user is not None:
         _restore_reservation(user, log, restore_monthly=_same_billing_month(log, now))
@@ -474,13 +497,13 @@ async def record_user_key_generation(
 
 
 async def ensure_current_quota(db: AsyncSession, user_id: str) -> User:
-    user = await db.scalar(select(User).where(User.id == user_id).with_for_update())
+    user = await _lock_account(db, user_id)
     if user is None:
         raise ValueError("user not found")
     before = (user.quota_remaining, user.quota_resets_at)
     now = datetime.now(UTC)
     _reset_quota_if_due(user, now)
-    await _release_expired_reservations(db, user, now)
-    if before != (user.quota_remaining, user.quota_resets_at):
+    released = await _release_expired_reservations(db, user, now)
+    if released or before != (user.quota_remaining, user.quota_resets_at):
         await db.commit()
     return user
