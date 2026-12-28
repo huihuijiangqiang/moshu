@@ -33,6 +33,8 @@ def test_every_name_hint_has_two_distinct_sources_and_never_merges_cards():
     replay = json.loads(json.dumps(reference))
     check = _get(continuity_checks(replay, "帘子掀开。\n\n齐秋棠把车停在院前。"), "name")
     assert "秦秋棠" in check["message"] and "齐秋棠" in check["message"]
+    assert "第 4 章第 2 段" in check["message"] and "本次候选第 2 段" in check["message"]
+    assert "P1" not in check["message"]
     assert check["status"] == "author_review" and check["checkType"] == "quality"
     a, b = check["sourceRefs"]
     assert (a["chapterId"], a["bodyRev"], a["sourceAnchor"]) == ("c4", 3, "P1")

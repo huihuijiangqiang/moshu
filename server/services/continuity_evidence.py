@@ -308,7 +308,11 @@ def describe(ref: dict) -> str:
         position = f"第 {ref.get('chapterIndex')} 章"
     else:
         position = {"instruction": "本次补充要求", "candidate": "本次候选", "outline": "本章细纲"}.get(source, "参考")
-    return f"{position} {ref.get('sourceAnchor', '')}"
+    anchor = re.fullmatch(r"P([0-9]{1,9})", str(ref.get("sourceAnchor", "")))
+    if not anchor:
+        return position
+    unit = "条" if source == "outline" else "段"
+    return f"{position}第 {int(anchor[1]) + 1} {unit}"
 
 
 def _name_conflicts(p: Passage, known: dict, names: dict[str, str]):
@@ -422,7 +426,7 @@ def review_passage(reference: dict | None, passage: Passage) -> list[dict]:
             if key == "age":
                 if (field == "under" and int(old) < int(value)) or (field == "age" and int(old) <= int(value)):
                     continue
-                note = f"原记录为 {old} 岁，此处涉及 {value} 岁。请辨别实龄、证件、回忆和款项所属时间。"
+                note = f"原记录为 {old} 岁，此处涉及 {value} 岁。请核对实际年龄、证件信息和两处情节发生的时间。"
             elif old == value:
                 continue
             elif key == "pronoun":
