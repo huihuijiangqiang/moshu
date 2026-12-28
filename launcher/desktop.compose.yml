@@ -41,7 +41,8 @@ services:
         source: ${MOSHU_DATA:?}/postgres
         target: /var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "moshu", "-d", "moshu"]
+      # initdb briefly runs a socket-only server. Migration requires TCP.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "moshu", "-d", "moshu"]
       interval: 4s
       timeout: 4s
       retries: 30
