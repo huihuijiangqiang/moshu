@@ -129,6 +129,8 @@ export interface LongGenerationOptions {
   providerModel?: string
   expectedProvider?: ModelBinding
   expectedRateId?: string
+  expectedBilling?: GenerateOptions['expectedBilling']
+  expectedRevision?: number
   useStyleProfile?: boolean
   dialogueDensity?: GenerateOptions['dialogueDensity']
   contextMode?: ContextMode
@@ -141,6 +143,8 @@ export function longGenerationPayload(options: LongGenerationOptions = {}) {
     modelId: options.providerModel,
     expectedProvider: options.expectedProvider,
     expectedRateId: options.expectedRateId,
+    ...(options.expectedBilling && { expectedBilling: options.expectedBilling }),
+    ...(options.expectedRevision != null && { expectedRevision: options.expectedRevision }),
     useStyleProfile: options.useStyleProfile ?? true,
     dialogueDensity: options.dialogueDensity ?? 'mid',
     contextMode: options.contextMode ?? 'smart',
@@ -225,15 +229,41 @@ export interface GenerationEstimate {
   modelId: string
   provider: ModelBinding
   targetWords: number
+  segmentId?: string
+  revision?: number
+  validateOnly?: boolean
   promptTokens: number
   reservedOutput: number
   billing: NonNullable<GenerateOptions['expectedBilling']> | { mode: 'user_key'; estimatedReservedCredits: 0 }
 }
 
+/** A missing or mismatched quote must never be interpreted as free generation. */
+export function validGenerationQuote(
+  { provider, billing }: Pick<GenerationPreview, 'provider' | 'billing'>, expected?: ModelBinding
+): boolean {
+  if (!provider || !billing || !Number.isSafeInteger(billing.estimatedReservedCredits) ||
+      billing.estimatedReservedCredits < 0) return false
+  if (expected && (provider.source !== expected.source || provider.configId !== expected.configId ||
+      (provider.revision ?? null) !== (expected.revision ?? null) ||
+      (expected.modelId && provider.modelId !== expected.modelId))) return false
+  if (provider.source === 'user') {
+    return !!provider.configId && Number.isSafeInteger(provider.revision) && provider.revision > 0
+      && billing.mode === 'user_key' && billing.estimatedReservedCredits === 0
+  }
+  return provider.source === 'platform' && provider.configId === null && provider.revision == null
+    && billing.mode === 'platform' && typeof billing.rateId === 'string' && /^[a-f0-9]{64}$/.test(billing.rateId)
+}
+
 export const generationCostApi = {
-  async estimate(options: GenerateOptions | InlineGenerateOptions, draftId?: string, signal?: AbortSignal) {
+  async estimate(options: GenerateOptions | InlineGenerateOptions, draftId?: string, signal?: AbortSignal, segmentId?: string) {
     if (USE_MOCK) return null
     const { chapterId, ...continuation } = options
+    if (segmentId) {
+      return request<GenerationEstimate>(`/generate/long-segments/${encodeURIComponent(segmentId)}/estimate`, {
+        method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(longGenerationPayload({ ...options, providerModel: options.modelId }))
+      })
+    }
     return request<GenerationEstimate>(
       draftId ? `/generate/drafts/${encodeURIComponent(draftId)}/continue/estimate` : '/generate/estimate',
       { method: 'POST', signal, headers: { 'Content-Type': 'application/json' },

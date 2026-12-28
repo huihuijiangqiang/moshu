@@ -334,7 +334,8 @@ describe('writing reference side panel', () => {
     })
     const provider = { source: 'user' as const, configId: 'mine', revision: 3, modelId: 'writer' }
     const check = vi.spyOn(generationApi, 'previewGeneration').mockResolvedValue({
-      ...initial, provider, model: { id: 'writer', tier: 'custom' }
+      ...initial, provider, model: { id: 'writer', tier: 'custom' },
+      billing: { mode: 'user_key', estimatedReservedCredits: 0 }
     })
     await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
     await wrapper.get('button[data-primary="true"]').trigger('click')
@@ -525,7 +526,7 @@ describe('writing reference side panel', () => {
     })
     const previewSpy = vi.spyOn(generationApi, 'previewGeneration').mockResolvedValue({
       ...basePreview,
-      billing: { mode: 'platform', estimatedReservedCredits: 153 },
+      billing: { mode: 'platform', rateId: 'c'.repeat(64), estimatedReservedCredits: 153 },
       skills: ['genre.science-fiction', 'task.aftermath'].map(id => ({ id, category: 'task', priority: 20, version: '1' })),
       tokenBudget: {
         ...basePreview.tokenBudget,
@@ -574,7 +575,7 @@ describe('writing reference side panel', () => {
     await flushPromises()
 
     expect(previewSpy).toHaveBeenLastCalledWith(expect.objectContaining({ contextMode: 'deep' }), expect.any(AbortSignal))
-    expect(wrapper.get('.assistant-generation .model-billing').text()).toContain('预计预留 153 积分')
+    expect(wrapper.get('.assistant-generation .model-billing').text()).toContain('最多预留 153 积分')
     expect(wrapper.findAll('.prompt-skill').map(skill => skill.text())).toEqual(['科幻', '事件余波'])
     const region = wrapper.get('[role="region"]')
     expect(region.text()).toContain('上下文用量 · 深度')
@@ -769,6 +770,27 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    undefined,
+    { mode: 'platform', estimatedReservedCredits: 1 },
+    { mode: 'platform', rateId: 'invalid', estimatedReservedCredits: 1 },
+    { mode: 'platform', rateId: 'a'.repeat(64), estimatedReservedCredits: -2 },
+    { mode: 'platform', rateId: 'b'.repeat(64), estimatedReservedCredits: 2.5 },
+    { mode: 'user_key', estimatedReservedCredits: 0 },
+  ] as const)('正式作品的报价不完整或模型不匹配时禁止整章生成 %#', async billing => {
+    const { wrapper } = await mountPanel()
+    const initial = await generationApi.previewGeneration({
+      chapterId: 'ch87', model: 'basic', useStyleProfile: true, dialogueDensity: 'mid', targetWords: 3000
+    })
+    vi.spyOn(generationApi, 'previewGeneration').mockResolvedValue({ ...initial, projectId: 'p1', billing })
+    await wrapper.findAll('.wk-tab').find(button => button.text() === 'AI')!.trigger('click')
+    await wrapper.get('.assistant-generation button[data-primary="true"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('未能核对本章模型和费用')
+    expect(wrapper.emitted('generate')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('排队失败会暂停连续生成，切章前的失败不会污染当前面板', async () => {
     vi.spyOn(generationApi.longGenerationApi, 'getPlan').mockImplementation(async chapterId => ({
       chapterId, totalSegments: 1, acceptedSegments: 0, segments: [
@@ -784,6 +806,7 @@ describe('writing reference side panel', () => {
     await flushPromises()
     const start = () => wrapper.findAll('.long-generation-actions button').find(button => button.text() === '连续生成剩余')!
     await start().trigger('click')
+    await flushPromises()
     useProjectStore(pinia).activeId = 'ch88'
     await flushPromises()
     expect(start().attributes('disabled')).toBeUndefined()
@@ -868,6 +891,59 @@ describe('writing reference side panel', () => {
     await refresh()
     await flushPromises()
     expect(queue).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it.each(['按计划', '版本变化', '新增段落', '取消', '换章'] as const)('连续生成只复用本次同意的分段与积分上限，%s', async scenario => {
+    const segments = ['one', 'two'].map((id, index) => ({
+      id, index, targetWords: 1200, status: 'pending' as const, revision: index + 1, generatedWords: 0
+    }))
+    const plan = { chapterId: 'ch87', totalSegments: 2, segments }
+    const rateId = 'a'.repeat(64)
+    const quote = vi.spyOn(generationApi.generationCostApi, 'estimate').mockResolvedValue({
+      chapterId: 'ch87', segmentId: 'one', revision: 1, modelId: 'novel', targetWords: 1200,
+      promptTokens: 800, reservedOutput: 2400, provider: { source: 'platform', configId: null },
+      billing: { mode: 'platform', rateId, estimatedReservedCredits: 16 }
+    })
+    vi.spyOn(generationApi.longGenerationApi, 'getPlan').mockResolvedValueOnce(plan)
+      .mockResolvedValue({ ...plan, segments: [{ ...segments[0], status: 'ready' },
+        { ...segments[1], id: scenario === '新增段落' ? 'new' : 'two', revision: scenario === '版本变化' ? 3 : 2 }] })
+    const queue = vi.spyOn(generationApi.longGenerationApi, 'queueSegment')
+      .mockResolvedValueOnce({ ...segments[0], status: 'running', rateId })
+      .mockResolvedValueOnce({ ...segments[1], status: 'running', rateId })
+    const { wrapper, pinia } = await mountPanel()
+    await wrapper.findAll('.wk-tab').find(button => button.text() === '长篇')!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.long-generation-actions button').find(button => button.text() === '连续生成剩余')!.trigger('click')
+    await flushPromises()
+    expect(quote.mock.calls[0][3]).toBe('one')
+    expect(queue).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('连续生成已开启')
+    await wrapper.get('dialog input').setValue('24')
+    expect(wrapper.get('dialog').text()).toContain('本轮最多 48 积分')
+    if (scenario === '换章' || scenario === '取消') {
+      if (scenario === '换章') useProjectStore(pinia).activeId = 'ch88'
+      else await wrapper.get('dialog button').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('dialog').exists()).toBe(false)
+      expect(queue).not.toHaveBeenCalled()
+      wrapper.unmount()
+      return
+    }
+    await wrapper.get('dialog [data-primary]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="刷新长篇计划"]').trigger('click')
+    await flushPromises()
+    expect(quote).toHaveBeenCalledTimes(1)
+    expect(queue).toHaveBeenCalledTimes(scenario === '按计划' ? 2 : 1)
+    for (const [i, [id, options]] of queue.mock.calls.entries()) {
+      expect(id).toBe(segments[i].id)
+      expect(options).toMatchObject({
+        expectedRateId: rateId, expectedRevision: i + 1,
+        expectedBilling: { mode: 'platform', rateId, estimatedReservedCredits: 24 }
+      })
+    }
+    if (scenario !== '按计划') expect(wrapper.text()).toContain('已暂停连续生成')
     wrapper.unmount()
   })
 

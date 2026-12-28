@@ -3,14 +3,16 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { contentApi } from '@/api/content'
 import { modelConfigApi } from '@/api/model-config'
-import { ApiError } from '@/api/http'
+import { ApiError, USE_MOCK } from '@/api/http'
+import { getLoginId } from '@/api/session'
 import { useProjectStore } from '@/stores/project'
 import { codexEntrySearchText, useCodexStore } from '@/stores/codex'
 import { useGuardStore } from '@/stores/guard'
 import { useStylesStore } from '@/stores/styles'
 import { CODEX_KIND_LABEL, type CodexEntry, type CodexStateHistoryItem, type ContextMode, type GenerationControls, type GuardIssue, type ProjectNote } from '@/types'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
-import { bindingFromConfig, generationDraftApi, longGenerationApi, previewGeneration, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
+import { bindingFromConfig, generationDraftApi, longGenerationApi, previewGeneration, validGenerationQuote, type GenerationPreview, type LongGenerationPlan } from '@/api/generation'
+import GenerationCostDialog from '@/components/editor/GenerationCostDialog.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import ReviewPanel from '@/components/editor/ReviewPanel.vue'
 import EvidenceChecks from '@/components/editor/EvidenceChecks.vue'
@@ -145,9 +147,14 @@ const longPlanError = ref('')
 const longModel = ref<'basic' | 'advanced'>('basic')
 const longContextMode = ref<ContextMode>('smart')
 const longAutoRun = ref(false)
+const longCostDialog = ref<InstanceType<typeof GenerationCostDialog>>()
+const longAllowed = computed(() => props.online && availableTabs.value.includes('long'))
 let longPollTimer: number | null = null
 let longAutoProvider: ModelBinding | undefined
 let longAutoRateId: string | undefined
+let longAutoBilling: GenerationControls['expectedBilling']
+let longApprovedSegments: Map<string, number> | undefined
+let longAutoLogin: string | null = null
 let longScope = 0
 let referenceStateRequest = 0
 let previewRequest: AbortController | undefined
@@ -253,13 +260,12 @@ function clearLongPoll() {
 
 function resetLongScope() {
   ++longScope
-  longAutoProvider = undefined
+  stopLongAutoRun()
   clearLongPoll()
   longPlanLoading.value = false
   longPlanBusy.value = false
   longPlan.value = null
   longPlanError.value = ''
-  longAutoRun.value = false
 }
 
 function scheduleLongPoll() {
@@ -286,7 +292,7 @@ async function loadLongPlan() {
     if (typeof plan.segmentWords === 'number') longSegmentWords.value = plan.segmentWords
   } catch (error) {
     if (scope !== longScope) return
-    longAutoRun.value = false
+    stopLongAutoRun()
     const message = error instanceof Error ? error.message : '长篇计划加载失败'
     if ((error instanceof ApiError && error.status === 404) || message === '404') longPlan.value = null
     else longPlanError.value = message
@@ -315,9 +321,11 @@ async function updateLongPlan<T>(
     if (scope === longScope && chapterId === project.activeId) apply(result)
   } catch (error) {
     if (scope !== longScope) return
-    longAutoRun.value = false
+    stopLongAutoRun()
     longPlanError.value = conflictCode(error) === 'GENERATION_QUOTE_CHANGED'
       ? '平台费率已变化，已暂停连续生成。本段未扣积分，请核对用量与费用后继续。'
+      : conflictCode(error) === 'SEGMENT_CHECKPOINT_CONFLICT'
+        ? '分段进度已变化，已暂停生成。请刷新计划后重新确认。'
       : modelChanged(error) ? refreshModelNotice()
       : error instanceof ApiError ? fallback : error instanceof Error ? error.message : fallback
   } finally {
@@ -339,27 +347,72 @@ async function createLongPlan() {
 
 async function queueLongNext() {
   const segment = longNextSegment.value
-  if (!segment || longRunning.value) return
+  if (!segment || longRunning.value || !longAllowed.value) return
   if (longFailedNeedsReset.value) {
     longPlanError.value = '这段已超出计划字数，继续续写无法通过校验。请先清空失败候选并重写。'
     return
   }
-  const expectedProvider = longAutoRun.value ? longAutoProvider : writingProvider()
+  const scope = longScope
+  const automatic = longAutoRun.value
+  const expectedProvider = automatic ? longAutoProvider : writingProvider()
   if (!expectedProvider) {
-    longAutoRun.value = false
+    stopLongAutoRun()
     longPlanError.value = refreshModelNotice()
     return
   }
-  await updateLongPlan(() => longGenerationApi.queueSegment(segment.id, {
-    expectedProvider,
-    expectedRateId: longAutoRun.value ? longAutoRateId : undefined,
+  const options = {
     model: longModel.value,
     contextMode: longContextMode.value,
-    dialogueDensity: longDialogue.value,
+    dialogueDensity: longDialogue.value ?? 'mid',
     useStyleProfile: longUseStyle.value,
     instruction: longInstruction.value.trim()
-  }), queued => {
-    if (longAutoRun.value && queued.rateId) longAutoRateId = queued.rateId
+  }
+  await updateLongPlan(async chapterId => {
+    let provider = expectedProvider
+    let billing = automatic ? longAutoBilling : undefined
+    if (!automatic || !longApprovedSegments) {
+      // Only pending checkpoints before the first failure belong to this approval.
+      const eligible = new Map<string, number>()
+      if (automatic) {
+        for (const item of longPlan.value?.segments ?? []) {
+          if (item.status === 'failed') break
+          if (item.status === 'pending') eligible.set(item.id, item.revision)
+        }
+      }
+      const approved = await longCostDialog.value?.confirm(
+        { ...options, chapterId, targetWords: segment.targetWords, expectedProvider },
+        undefined, { id: segment.id, revision: segment.revision, count: automatic ? eligible.size : 1 }
+      )
+      if (scope !== longScope || chapterId !== project.activeId) return
+      if (!approved?.expectedProvider || !longAllowed.value || longNextSegment.value?.id !== segment.id ||
+          (automatic && !longAutoRun.value)) {
+        stopLongAutoRun()
+        return
+      }
+      provider = approved.expectedProvider
+      billing = approved.expectedBilling
+      if (automatic) {
+        longAutoProvider = provider
+        longAutoBilling = billing
+        longAutoRateId = billing?.rateId
+        longApprovedSegments = eligible
+      }
+    }
+    if (automatic) {
+      if (longAutoLogin !== getLoginId() || longApprovedSegments?.get(segment.id) !== segment.revision) {
+        stopLongAutoRun()
+        longPlanError.value = '账号或分段进度已变化，已暂停连续生成。请重新确认剩余段落。'
+        return
+      }
+      longApprovedSegments.delete(segment.id)
+    }
+    return longGenerationApi.queueSegment(segment.id, {
+      ...options, expectedProvider: provider, expectedRevision: segment.revision,
+      expectedBilling: billing, expectedRateId: automatic ? longAutoRateId : billing?.rateId
+    })
+  }, queued => {
+    if (!queued) return
+    if (longAutoRun.value && !longAutoRateId && queued.rateId) longAutoRateId = queued.rateId
     if (longPlan.value) {
       longPlan.value = {
         ...longPlan.value,
@@ -383,22 +436,28 @@ async function pumpLongAutoRun() {
   if (!longAutoRun.value || !longPlan.value || longPlanBusy.value || longRunning.value) return
   const next = longNextSegment.value
   if (!next || next.status === 'failed') {
-    longAutoRun.value = false
+    stopLongAutoRun()
     return
   }
   await queueLongNext()
 }
 
 function startLongAutoRun() {
-  if (!longPlan.value || longRunning.value || !longNextSegment.value || longPlanBusy.value) return
+  if (!longAllowed.value || !longPlan.value || longRunning.value || !longNextSegment.value || longPlanBusy.value || longPlanLoading.value) return
+  stopLongAutoRun()
+  longAutoLogin = getLoginId()
   longAutoProvider = writingProvider()
-  longAutoRateId = undefined
   longAutoRun.value = true
   void pumpLongAutoRun()
 }
 
 function stopLongAutoRun() {
   longAutoRun.value = false
+  longAutoLogin = null
+  longAutoProvider = undefined
+  longAutoRateId = undefined
+  longAutoBilling = undefined
+  longApprovedSegments = undefined
 }
 
 function toggleLongAutoRun() {
@@ -436,6 +495,11 @@ watch(() => project.activeId, () => {
 watch(() => tab.value, (value) => {
   if (value === 'long') void loadLongPlan()
 })
+
+watch(longAllowed, allowed => {
+  if (!allowed) resetLongScope()
+  else if (tab.value === 'long') void loadLongPlan()
+}, { flush: 'sync' })
 
 onBeforeUnmount(() => {
   resetLongScope()
@@ -594,6 +658,14 @@ async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview 
     const expectedProvider = writingProvider()
     const result = await previewGeneration({ chapterId, ...options, expectedProvider }, controller.signal)
     if (controller.signal.aborted || optionsKey !== generationOptionsKey()) return null
+    const demonstration = USE_MOCK && result.projectId === 'mock-project' && !result.billing
+    if (!demonstration && (result.chapterId !== chapterId || result.targetWords !== options.targetWords ||
+        !validGenerationQuote(result, expectedProvider))) {
+      preview.value = null
+      previewOpen.value = true
+      previewError.value = '未能核对本章模型和费用，请重新预览。未发起生成。'
+      return null
+    }
     preview.value = result
     previewOptionsKey.value = optionsKey
     previewTime = Date.now()
@@ -624,7 +696,7 @@ async function loadPromptPreview(showPanel: boolean): Promise<GenerationPreview 
 
 function platformQuote(result: GenerationPreview | null): GenerationControls['expectedBilling'] {
   const billing = result?.billing
-  if (result?.provider.source !== 'platform' || billing?.mode !== 'platform' || !billing.rateId) return
+  if (!result || !validGenerationQuote(result) || billing?.mode !== 'platform' || !billing.rateId) return
   return { mode: 'platform', rateId: billing.rateId, estimatedReservedCredits: billing.estimatedReservedCredits }
 }
 
@@ -808,7 +880,7 @@ function modelChanged(error: unknown) {
 function segmentProblem(segment: LongGenerationPlan['segments'][number]) {
   if (segment.validation?.checks.some(check => check.id === 'length' && !check.ok)) return '字数未通过校验'
   switch (segment.errorCode) {
-    case 'generation_quote_changed': return '排队期间费率已变化，本段未扣积分，请核对费用后再试'
+    case 'generation_quote_changed': return '费率变化或本段预留超出上限，本段未扣积分，请核对费用后再试'
     case 'model_config_changed': return '排队期间模型配置已变更，请确认后重试'
     case 'insufficient_credits': return '可用积分不足，本段未下发'
     case 'generation_access_revoked': return '已失去本章写作权限，生成已停止'
@@ -1231,6 +1303,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
 
 <template>
   <div class="assistant-pane">
+    <GenerationCostDialog ref="longCostDialog" :chapter-id="project.activeId" :online="longAllowed" />
     <div ref="tabsEl" class="wk-tabs assistant-tabs" role="tablist" aria-label="写作助手" @keydown="moveTab">
       <button
         v-for="t in availableTabs"
@@ -1569,7 +1642,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
           <label><span>上下文</span><select v-model="longContextMode" :disabled="longPlanBusy || longRunning || longAutoRun"><option value="smart">智能</option><option value="standard">标准</option><option value="deep">深度</option><option value="fast">快速</option></select></label>
         </div>
         <p v-if="personalModel" class="model-billing">由服务商按段计费，站内不扣积分</p>
-        <p v-else-if="configuredModel.source === 'platform'" class="model-billing">平台按段结算积分，连写期间费率变化会暂停。<RouterLink to="/usage">查看费用</RouterLink></p>
+        <p v-else-if="configuredModel.source === 'platform'" class="model-billing">平台按段结算积分，费率变化或单段超过上限时暂停。<RouterLink to="/usage">查看费用</RouterLink></p>
         <ProseControls
           v-model:dialogue="longDialogue" v-model:use-style="longUseStyle"
           v-model:instruction="longInstruction" scope="segment"
@@ -1590,7 +1663,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
             </div>
           </div>
           <div class="long-generation-actions"><button v-if="!longPlanLocked" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="createLongPlan">更新计划</button><button class="wk-btn" type="button" :disabled="longPlanBusy || longRunning || !longNextSegment || longFailedNeedsReset" @click="queueLongNext">{{ longPlanBusy ? '排队中…' : longRunning ? '当前段生成中…' : longNextSegment?.status === 'failed' ? '重试当前段' : '生成下一段' }}</button><button v-if="longNextSegment?.status === 'failed' && longNextSegment.generatedWords > 0" class="wk-btn" type="button" :disabled="longPlanBusy || longRunning" @click="resetLongFailedSegment">清空并重写</button><button class="wk-btn" type="button" :disabled="longPlanBusy || (!longAutoRun && (longRunning || !longNextSegment))" @click="toggleLongAutoRun">{{ longAutoRun ? '暂停连续生成' : '连续生成剩余' }}</button><button class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || !longReadyCount" @click="mergeLongPlan">{{ longComplete ? '合并全部候选' : '合并已完成段落' }}</button></div>
-          <p v-if="longAutoRun" class="long-generation-state" role="status">连续生成已开启：每段完成后自动排队下一段，遇到失败会暂停。</p>
+          <p v-if="longAutoRun && (!longPlanBusy || longRunning)" class="long-generation-state" role="status">连续生成已开启，每段完成后自动排队下一段，遇到失败会暂停。</p>
         </template>
         <button v-else class="wk-btn" data-primary="true" type="button" :disabled="longPlanBusy || longPlanLoading || !project.activeId" @click="createLongPlan">{{ longPlanBusy ? '创建中…' : '创建长篇计划' }}</button>
       </section>
