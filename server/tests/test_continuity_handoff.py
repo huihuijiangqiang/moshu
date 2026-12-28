@@ -8,7 +8,7 @@ from sqlalchemy import event
 from db.models_codex import CodexAlias, CodexEntry
 from db.models_core import ChapterBody, ChapterVersion
 from services.continuity_evidence import Passage
-from services.continuity_handoff import build_continuity_handoff, continuity_checks
+from services.continuity_handoff import SavedPassageMismatchError, build_continuity_handoff, continuity_checks
 
 pytestmark = pytest.mark.asyncio
 
@@ -208,11 +208,19 @@ async def test_input_conflicts_remain_separate_from_accepted_candidate_checks(as
     accepted = "林江今年二十八岁。"
     assert continuity_checks(result.reference, rejected + "\n" + accepted)
     assert not continuity_checks(result.reference, accepted)
-    with pytest.raises(ValueError):
+    with pytest.raises(SavedPassageMismatchError):
         await build_continuity_handoff(
             db,
             "proj_a",
             "current",
             include_current=True,
             saved_body=Passage(("不匹配。",), "body", "last", 2048, 3),
+        )
+    with pytest.raises(SavedPassageMismatchError):
+        await build_continuity_handoff(
+            db,
+            "proj_a",
+            "deleted",
+            include_current=True,
+            saved_body=Passage(("已删除。",), "body", "deleted", 2048, 3),
         )

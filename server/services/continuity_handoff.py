@@ -28,7 +28,7 @@ from services.continuity_evidence import (
     review_passage,
 )
 
-__all__ = ["ContinuityHandoff", "build_continuity_handoff", "continuity_checks"]
+__all__ = ["ContinuityHandoff", "SavedPassageMismatchError", "build_continuity_handoff", "continuity_checks"]
 
 _MAX_CONTENT = 1_600
 _RECENT = 24
@@ -47,6 +47,10 @@ class ContinuityHandoff:
     items: list[dict] = field(default_factory=list)
     checks: list[dict] = field(default_factory=list)
     reference: dict = field(default_factory=dict)
+
+
+class SavedPassageMismatchError(ValueError):
+    """The active chapter or its ordering changed after reading the body."""
 
 
 async def _characters(db: AsyncSession, project_id: str) -> list[dict]:
@@ -245,6 +249,12 @@ async def build_continuity_handoff(
             Chapter.deleted_at.is_(None),
         )
     )
+    if (
+        include_current
+        and saved_body is not None
+        and (index is None or (saved_body.source, saved_body.chapter_id, saved_body.idx) != ("body", chapter_id, index))
+    ):
+        raise SavedPassageMismatchError("Saved passage does not match the requested chapter")
     if not isinstance(index, int):
         return ContinuityHandoff()
 
@@ -253,8 +263,6 @@ async def build_continuity_handoff(
     current = None
     if include_current:
         if saved_body is not None:
-            if (saved_body.source, saved_body.chapter_id, saved_body.idx) != ("body", chapter_id, index):
-                raise ValueError("Saved passage does not match the requested chapter")
             current = saved_body
         else:
             row = (
