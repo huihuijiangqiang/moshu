@@ -390,14 +390,20 @@ async def prepare_manual_run(
     if existing.status in ACTIVE_RUN_STATES and updated_at >= datetime.now(timezone.utc) - STALE_RUN_AFTER:
         return existing.id, False
 
+    # A failed-only request is bound to this exact revision and pipeline.
+    # Successful phases committed their outputs atomically. A full rescan
+    # still rebuilds the entire graph, as does a failed extraction.
+    resume = retry_failed_only and existing.extract_state == "succeeded" and (
+        existing.summary_state != "succeeded" or existing.scan_state != "succeeded"
+    )
     await db.execute(
         update(ConsistencyRun)
         .where(ConsistencyRun.id == existing.id)
         .values(
             status="pending",
-            extract_state="pending",
-            summary_state="pending",
-            scan_state="pending",
+            extract_state="succeeded" if resume else "pending",
+            summary_state="succeeded" if resume and existing.summary_state == "succeeded" else "pending",
+            scan_state="succeeded" if resume and existing.scan_state == "succeeded" else "pending",
             trigger="manual_scan",
             started_at=None,
             finished_at=None,
@@ -503,6 +509,7 @@ async def trigger_consistency_scan(
                 "chapter_id": request.chapter_id,
                 "body_rev": request.body_rev,
                 "trigger": "manual_scan",
+                **({"retry_failed_only": True} if request.retry_failed_only else {}),
             },
         )
     await db.commit()
@@ -563,6 +570,7 @@ async def trigger_project_scan(
                 "chapter_id": chapter_id,
                 "body_rev": rev,
                 "trigger": "manual_scan",
+                **({"retry_failed_only": True} if request is not None else {}),
             },
         )
         run_ids.append(run_id)

@@ -2704,6 +2704,48 @@ async def test_new_scan_run_prevents_old_arbitration_from_overwriting_new_eviden
     assert issue.arbitration_rationale is None
 
 
+@pytest.mark.parametrize(("summary", "scan", "expected"), [
+    ("pending", "succeeded", ["summary"]),
+    ("succeeded", "pending", ["scan", "arbitrate"]),
+    ("pending", "pending", ["summary", "scan", "arbitrate"]),
+])
+async def test_dispatch_failed_only_skips_committed_branches(
+    use_test_session, async_db_session, pipeline_setup, monkeypatch, summary, scan, expected,
+):
+    db = async_db_session
+    run = pipeline_setup
+    run.status, run.trigger = "pending", "manual_scan"
+    run.extract_state, run.summary_state, run.scan_state = "succeeded", summary, scan
+    await db.commit()
+    event = SimpleNamespace(
+        id=3, topic="consistency.manual_scan", lease_token="test-lease",
+        payload={"retry_failed_only": True, "run_id": run.id, "chapter_id": run.chapter_id,
+                 "project_id": run.project_id, "body_rev": run.body_rev},
+    )
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(tasks.OutboxService, "lease_batch", AsyncMock(return_value=[event]))
+    monkeypatch.setattr(tasks.OutboxService, "mark_sent", AsyncMock(return_value=True))
+    sent = []
+
+    def bundle(*names):
+        return SimpleNamespace(apply_async=lambda: [item.apply_async() for item in names])
+
+    def task(name):
+        return SimpleNamespace(si=lambda rid: SimpleNamespace(apply_async=lambda: sent.append((name, rid))))
+
+    monkeypatch.setattr(tasks, "chain", bundle)
+    monkeypatch.setattr(tasks, "group", bundle)
+    for name, label in [("extract_claims", "extract"), ("generate_summary", "summary"),
+                        ("scan_rules", "scan"), ("arbitrate_issues", "arbitrate")]:
+        monkeypatch.setattr(tasks, name, task(label))
+    result = await tasks._dispatch_outbox_async("outbox", 20)
+    assert result["dispatched"] == 1 and sent == [(name, run.id) for name in expected]
+    run.status = "failed"
+    await db.commit()
+    result = await tasks._dispatch_outbox_async("outbox", 20)
+    assert result["dispatched"] == 0 and len(sent) == len(expected)
+
+
 async def test_dispatch_outbox_routes_manual_scan_to_existing_run(
     use_test_session, monkeypatch
 ):

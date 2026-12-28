@@ -501,18 +501,22 @@ async def _process_body_saved_async(task_id: str, payload: dict):
         }
 
 
-def dispatch_run_pipeline(run_id: int) -> None:
+def dispatch_run_pipeline(run_id: int, *, resume: ConsistencyRun | None = None) -> None:
     """投递指定 run 的抽取、摘要和扫描链路。
 
     正文保存和手工重扫共用这一入口，避免两个 topic 的编排方式逐渐分叉。
     """
-    pipeline = chain(
-        extract_claims.si(run_id),
-        group(
-            generate_summary.si(run_id),
-            chain(scan_rules.si(run_id), arbitrate_issues.si(run_id)),
-        ),
-    )
+    reuse_extract = resume is not None and resume.extract_state == "succeeded"
+    branches = []
+    if not reuse_extract or resume.summary_state != "succeeded":
+        branches.append(generate_summary.si(run_id))
+    if not reuse_extract or resume.scan_state != "succeeded":
+        branches.append(chain(scan_rules.si(run_id), arbitrate_issues.si(run_id)))
+    if not branches:
+        return
+    pipeline = group(*branches) if len(branches) > 1 else branches[0]
+    if not reuse_extract:
+        pipeline = chain(extract_claims.si(run_id), pipeline)
     pipeline.apply_async()
 
 
@@ -1125,7 +1129,21 @@ async def _dispatch_outbox_async(task_id: str, batch_size: int):
                     await OutboxService.mark_sent(db, event.id, event.lease_token)
                     dispatched += 1
                 elif event.topic == "consistency.manual_scan":
-                    dispatch_run_pipeline(int(event.payload["run_id"]))
+                    run_id = int(event.payload["run_id"])
+                    if event.payload.get("retry_failed_only") is True:
+                        run = await db.get(ConsistencyRun, run_id, populate_existing=True)
+                        if (
+                            run is None or run.status != "pending" or run.trigger != "manual_scan"
+                            or run.project_id != event.payload["project_id"]
+                            or run.chapter_id != event.payload["chapter_id"]
+                            or run.body_rev != event.payload["body_rev"]
+                        ):
+                            await OutboxService.mark_sent(db, event.id, event.lease_token)
+                            skipped += 1
+                            continue
+                        dispatch_run_pipeline(run_id, resume=run)
+                    else:
+                        dispatch_run_pipeline(run_id)
                     await OutboxService.mark_sent(db, event.id, event.lease_token)
                     dispatched += 1
                 elif event.topic == "consistency.timeline_rescan":

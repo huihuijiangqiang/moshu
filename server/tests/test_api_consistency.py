@@ -3,6 +3,7 @@
 """
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import select
 
 from db.models_codex import CodexEntry
@@ -879,6 +880,42 @@ async def test_retry_only_current_failed_revisions_never_requeues_success(
     event = (await db.scalars(select(OutboxEvent))).one()
     assert event.payload["chapter_id"] == "ch_a"
     assert event.payload["body_rev"] == 2
+
+
+@pytest.mark.parametrize(("mode", "previous", "after"), [
+    ("chapter", ("succeeded", "failed", "succeeded"), ("succeeded", "pending", "succeeded")),
+    ("batch", ("succeeded", "succeeded", "failed"), ("succeeded", "succeeded", "pending")),
+    ("batch", ("succeeded", "failed", "running"), ("succeeded", "pending", "pending")),
+    ("batch", ("failed", "pending", "pending"), ("pending",) * 3),
+    ("full", ("succeeded", "failed", "succeeded"), ("pending",) * 3),
+])
+async def test_retry_preserves_successful_phases_of_exact_revision(
+    app_client, async_db_session, seed_project, make_run, auth_headers, mode, previous, after,
+):
+    await seed_project()
+    headers = auth_headers("user_a")
+    db = async_db_session
+    db.add(ChapterBody(chapter_id="ch_a", content_html="<p>原文</p>", content_json={}, rev=2))
+    run = make_run(
+        project_id="proj_a", chapter_id="ch_a", body_rev=2, status="failed", error_code="failed",
+        extract_state=previous[0], summary_state=previous[1], scan_state=previous[2],
+    )
+    db.add(run)
+    await db.commit()
+    if mode == "batch":
+        response = await app_client.post("/consistency/projects/proj_a/scan", headers=headers,
+                                         json={"failed_revisions": {"ch_a": 2}})
+        assert response.json()["queued"] == 1
+    else:
+        response = await app_client.post("/consistency/scan", headers=headers, json={
+            "chapter_id": "ch_a", "body_rev": 2, "retry_failed_only": mode == "chapter",
+        })
+    assert response.status_code == 200
+    await db.refresh(run)
+    assert run.status == "pending" and run.error_code is None
+    assert (run.extract_state, run.summary_state, run.scan_state) == after
+    event = (await db.scalars(select(OutboxEvent))).one()
+    assert event.payload.get("retry_failed_only", False) == (mode != "full")
 
 
 async def test_manual_scan_rejects_empty_body_and_deduplicates_retries(
