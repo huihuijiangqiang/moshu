@@ -1325,7 +1325,7 @@ function openActiveSceneGuard() {
         <span class="paper-stats" :style="{ marginLeft: 'auto', fontFamily: 'var(--font-mono)' }"
           title="与生成目标一致。汉字逐字计，英数按词计，不计标点和未采纳候选">
           {{ proseWords.toLocaleString() }} 字
-          <span class="paper-characters"> · {{ (store.active?.words ?? 0).toLocaleString() }} 字符</span>
+          <span v-if="store.active && store.active.words !== proseWords" class="paper-characters"> · {{ store.active.words.toLocaleString() }} 字符</span>
         </span>
         <span class="paper-read-time">约 {{ readMinutes }} 分钟</span>
         <span class="paper-divider" :style="{ width: 'var(--hair)', height: '12px', background: 'var(--line-strong)' }" />
