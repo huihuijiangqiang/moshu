@@ -28,6 +28,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from config import settings
+from providers.text_stream import StreamFailure, read_text_stream, retry_after_seconds, uses_responses, wire_request
 from services.chunking import TextChunk, chunk_html
 from services.claim_identity import claim_fingerprint
 from services.prompt_security import security_policy, untrusted_json_block, untrusted_text_block
@@ -451,7 +452,7 @@ class ConsistencyProvider:
                         prompt_text=chat_prompt_text(payload),
                         completion_text=content,
                         request_count=attempt + 1,
-                        detail={"provider": "chat_completions", "context": context},
+                        detail={"provider": "responses" if uses_responses(self.gateway_url) else "chat_completions", "context": context},
                     )
                 )
                 return content, usage
@@ -459,7 +460,7 @@ class ConsistencyProvider:
                 last_error = exc
                 if attempt >= max_retries:
                     raise ProviderResponseError(
-                        f"{context}: network error after {max_retries} retries: {exc}"
+                        f"{context}: network error after {max_retries} retries"
                     ) from exc
             except StreamingError as exc:
                 last_error = exc
@@ -495,13 +496,7 @@ class ConsistencyProvider:
     @staticmethod
     def _parse_retry_after(response: httpx.Response) -> Optional[float]:
         """解析 Retry-After header（秒数）。"""
-        header = response.headers.get("Retry-After")
-        if not header:
-            return None
-        try:
-            return float(header)
-        except ValueError:
-            return None
+        return retry_after_seconds(response)
 
     @staticmethod
     async def _async_sleep(seconds: float) -> None:
@@ -515,130 +510,40 @@ class ConsistencyProvider:
         *,
         context: str,
     ) -> tuple[str, Optional[dict]]:
-        """发起 SSE 流式请求并聚合完整响应。
-
-        stream=true, stream_options.include_usage=true。正确处理分片、多 data 帧、
-        keepalive/注释行、delta.content、usage、error 帧和严格 [DONE]。
-
-        流在 [DONE] 前结束抛 StreamingError，不能接受半截 JSON。
-
-        Args:
-            client: httpx 客户端
-            payload: 请求 JSON body（不会被修改，调用方负责设置 stream）
-            context: 错误消息上下文
-
-        Returns:
-            (聚合后的完整响应文本, usage 字典或 None)
-
-        Raises:
-            httpx.HTTPError: 网关请求失败
-            StreamingError: 流不完整
-            ProviderResponseError: 响应结构错误
-        """
-        # 检测非流式 MockTransport：如果 client 的 transport 是 MockTransport，
-        # 它会返回完整 JSON 响应而不是 SSE 流，需要走旧的非流式解析路径
-        is_mock = isinstance(
-            getattr(client, "_transport", None), httpx.MockTransport
-        )
-
-        async with client.stream("POST", self.gateway_url, json=payload, headers=self.gateway_headers) as response:
-            response.raise_for_status()
-
-            # 非流式 MockTransport 兼容
-            if is_mock:
-                body = await response.aread()
-                try:
-                    data = json.loads(body)
-                    content = data["choices"][0]["message"]["content"]
-                    usage = data.get("usage")
-                    return content, usage
-                except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
-                    raise ProviderResponseError(
-                        f"{context}: mock response missing choices[0].message.content"
-                    ) from exc
-
-            # 真实 SSE 流聚合
-            chunks: list[str] = []
-            usage: Optional[dict] = None
-            seen_done = False
-
-            async for line in response.aiter_lines():
-                line = line.strip()
-                # 跳过空行和注释（keepalive）
-                if not line or line.startswith(":"):
-                    continue
-
-                # SSE allows both "data:<value>" and "data: <value>".
-                if not line.startswith("data:"):
-                    continue
-
-                data_part = line[5:].lstrip()
-
-                # [DONE] 标记
-                if data_part == "[DONE]":
-                    seen_done = True
-                    break
-
-                # 解析 JSON 帧
-                try:
-                    frame = json.loads(data_part)
-                except json.JSONDecodeError as exc:
-                    raise ProviderResponseError(
-                        f"{context}: invalid JSON in SSE data frame"
-                    ) from exc
-
-                # 检查 error 帧
-                error = frame.get("error")
-                if error:
-                    if isinstance(error, dict):
-                        error_msg = str(error.get("message") or "unknown error")
-                        error_kind = " ".join(
-                            str(error.get(key) or "") for key in ("code", "type")
-                        )
-                    else:
-                        error_msg = str(error)
-                        error_kind = ""
-                    error_detail = f"{error_kind} {error_msg}".lower()
-                    retryable_markers = (
-                        "stream_read_error",
-                        "timeout",
-                        "timed out",
-                        "server_error",
-                        "upstream",
-                        "overload",
-                        "rate limit",
-                        "concurrency limit",
-                        "too many requests",
+        """Accept only complete text from the configured platform protocol."""
+        endpoint = self.gateway_url
+        try:
+            async with client.stream(
+                "POST", endpoint, json=wire_request(endpoint, payload),
+                headers=self.gateway_headers, follow_redirects=False,
+            ) as response:
+                if not response.is_success:
+                    raise httpx.HTTPStatusError(
+                        f"{context}: HTTP {response.status_code}",
+                        request=response.request, response=response,
                     )
-                    error_type = (
-                        StreamingError
-                        if any(marker in error_detail for marker in retryable_markers)
-                        else ProviderResponseError
-                    )
-                    raise error_type(f"{context}: stream error frame: {error_msg}")
-
-                # 提取 usage（最后一帧）
-                if isinstance(frame.get("usage"), dict):
-                    usage = frame["usage"]
-
-                # 提取 delta.content
-                try:
-                    delta = frame["choices"][0]["delta"]
-                    content = delta.get("content")
-                    if content:
-                        chunks.append(content)
-                except (KeyError, IndexError, TypeError):
-                    # delta 可能没有 content（如 role 帧），跳过
-                    pass
-
-            # 流必须以 [DONE] 结束
-            if not seen_done:
-                raise StreamingError(f"{context}: stream ended without [DONE]")
-
-            content = "".join(chunks)
-            if not content:
-                raise ProviderResponseError(f"{context}: stream returned no content")
-            return content, usage
+                chunks: list[str] = []
+                usage = None
+                async for event in read_text_stream(
+                    response, responses=uses_responses(endpoint), allow_json=True,
+                ):
+                    if event.type == "chunk":
+                        chunks.append(event.text)
+                    elif event.usage:
+                        usage = event.usage
+                return "".join(chunks), usage
+        except StreamFailure as exc:
+            error = StreamingError if exc.temporary else ProviderResponseError
+            message = {
+                "invalid_json": "invalid JSON in provider response",
+                "interrupted": "stream ended without response.completed" if uses_responses(endpoint)
+                else "stream ended without [DONE]",
+                "empty": "stream returned no content",
+                "upstream": "upstream service unavailable",
+                "context_limit": "context length exceeded",
+                "length": "model output limit reached",
+            }.get(exc.code, "provider response incomplete or rejected")
+            raise error(f"{context}: {message}") from exc
 
     async def extract_claims(
         self,

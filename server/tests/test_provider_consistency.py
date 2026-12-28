@@ -271,7 +271,7 @@ async def test_missing_choices_raises():
     gateway = RecordingGateway([httpx.Response(200, json={"unexpected": True})])
     provider = ConsistencyProvider(client=gateway.client())
 
-    with pytest.raises(ProviderResponseError, match="missing choices"):
+    with pytest.raises(ProviderResponseError, match="invalid JSON in provider response"):
         await provider.extract_claims("<p>短文</p>", "proj_a", "ch_a")
 
 

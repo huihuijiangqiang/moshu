@@ -299,7 +299,7 @@ async def test_sse_error_frame_raises():
     client = httpx.AsyncClient(transport=transport)
     provider = ConsistencyProvider(client=client)
 
-    with pytest.raises(ProviderResponseError, match="stream error frame: model overloaded"):
+    with pytest.raises(ProviderResponseError, match="upstream service unavailable"):
         await provider.extract_claims("<p>短文</p>", "proj_a", "ch_a")
 
 
@@ -330,7 +330,7 @@ async def test_concurrency_limit_error_frame_is_retried(monkeypatch):
     )
     provider = ConsistencyProvider(client=httpx.AsyncClient(transport=transport))
 
-    with pytest.raises(StreamingError, match="Concurrency limit exceeded"):
+    with pytest.raises(StreamingError, match="upstream service unavailable"):
         await provider.extract_claims("<p>短文</p>", "proj_a", "ch_a")
 
     assert len(transport.requests) == 2
