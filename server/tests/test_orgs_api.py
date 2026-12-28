@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from db.models_core import Chapter, Project
 from db.models_org import Org, OrgMember
+from db.models_usage import GenerationDraft, GenerationRun
 
 
 async def _seed_org(db, make_user, *, member_role: str = "writer"):
@@ -137,6 +138,62 @@ async def _seed_production_project(db, make_project, make_chapter) -> None:
     second.title = "开仓放粮"
     db.add_all([first, second])
     await db.commit()
+
+
+async def test_shared_draft_review_keeps_personal_instructions_and_route_private(
+    app_client, async_db_session, make_user, make_project, make_chapter, auth_headers
+):
+    db = async_db_session
+    await _seed_org(db, make_user, member_role="editor")
+    await _seed_production_project(db, make_project, make_chapter)
+    scope = dict(user_id="org_owner", project_id="studio_project", chapter_id="studio_ch_1")
+    db.add(GenerationRun(
+        **scope, id="shared_run", task_type="chapter", model_tier="main",
+        prompt_tokens=150, completion_tokens=12, generated_words=8,
+        layer_report={"coverage": {"checks": [{
+            "id": "continuity.name.instruction.0", "sourceType": "continuity", "checkType": "input",
+            "severity": "warning", "status": "attention", "message": "private-input-check",
+            "sourceRefs": [{"source": "instruction"}],
+        }]}},
+    ))
+    await db.flush()
+    shared = {"targetWords": 3000, "sourceBodyRev": 0, "chapterMode": "aftermath", "stopAtParagraph": True}
+    db.add(GenerationDraft(
+        **scope, id="shared_draft", run_id="shared_run", kind="chapter", status="ready",
+        content_text="推门见雨。\n一人撑伞。", generated_words=8,
+        request_summary={**shared, "modelId": "private-route", "instruction": "private-note",
+                         "futureField": {"values": ["private-metadata"]}},
+    ))
+    await db.commit()
+    owner, editor, outsider = map(auth_headers, ("org_owner", "org_member", "org_outsider"))
+    path = "/generate/drafts/shared_draft"
+    listing = "/generate/drafts?chapterId=studio_ch_1"
+    original = await app_client.get(path, headers=owner)
+    assert original.json()["requestSummary"]["instruction"] == "private-note"
+    assert "private-input-check" in original.text
+    for address in (listing, path):
+        response = await app_client.get(address, headers=outsider)
+        assert response.status_code == 403 and "private-" not in response.text
+
+    def check_visible(response, *, listed=False):
+        assert response.status_code == 200 and "private-" not in response.text
+        assert response.headers["cache-control"] == "private, no-store"
+        data = response.json()["items"][0] if listed else response.json()
+        assert data["requestSummary"] == shared
+        assert "推门见雨" in data["excerpt"]
+        return data
+
+    check_visible(await app_client.get(listing, headers=editor), listed=True)
+    check_visible(await app_client.get(path, headers=editor))
+    reviewed = await app_client.patch(path + "/review", headers=editor, json={
+        "segmentIds": ["p1", "p2"], "baseVersion": 0, "decision": "accepted",
+    })
+    assert check_visible(reviewed)["reviewVersion"] == 1
+    for _ in range(2):
+        assert check_visible(await app_client.post(path + "/accept", headers=editor))["status"] == "accepted"
+    own = (await app_client.get(path, headers=owner)).json()
+    assert own["requestSummary"]["instruction"] == "private-note"
+    assert "review" not in own["requestSummary"]
 
 
 async def test_studio_assignment_claim_completion_and_output_board(

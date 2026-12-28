@@ -97,7 +97,12 @@ from services.usage import (
 )
 from services.writing_skills import select_writing_skills
 
-router = APIRouter()
+
+async def _private_generation_response(response: Response) -> None:
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+router = APIRouter(dependencies=[Depends(_private_generation_response)])
 
 
 class ChapterGenerationRequest(BaseModel):
@@ -489,7 +494,7 @@ class _GenerationResponse(StreamingResponse):
         super().__init__(
             stream,
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no"},
         )
         self._stream = stream
         self._cleanup = cleanup
@@ -1479,7 +1484,7 @@ async def merge_long_generation_segments(
     except Exception as exc:
         await db.rollback()
         raise _segment_error(exc) from exc
-    return _draft_payload(existing_draft, include_content=True)
+    return _draft_payload(existing_draft, viewer_id=user.id, include_content=True)
 
 
 @router.get("/context/{chapter_id}")
@@ -1689,16 +1694,27 @@ def _accepted_draft_content(draft: GenerationDraft) -> tuple[str, bool]:
     return "\n".join(segment["text"] for segment in segments if segment["decision"] == "accepted"), True
 
 
+_SHARED_DRAFT_FIELDS = frozenset({
+    "action", "chapterMode", "continuationOfDraftId", "paragraphStop", "prefixWords",
+    "source", "sourceBodyRev", "stopAtParagraph", "targetWords",
+})
+
+
 def _draft_payload(
     draft: GenerationDraft,
     *,
+    viewer_id: str,
     include_content: bool = False,
     coverage: dict | None = None,
 ) -> dict:
     content = draft.content_text or ""
     segments, review_version, _ = _draft_segments(draft)
     public_summary = dict(draft.request_summary or {})
-    public_summary.pop("review", None)
+    if draft.user_id == viewer_id:
+        public_summary.pop("review", None)
+    else:
+        # Editors need the prose, not another writer's instructions or model choices.
+        public_summary = {key: value for key, value in public_summary.items() if key in _SHARED_DRAFT_FIELDS}
     payload = {
         "id": draft.id,
         "runId": draft.run_id,
@@ -1734,11 +1750,12 @@ def _draft_payload(
     return payload
 
 
-async def _draft_coverage(db: AsyncSession, draft: GenerationDraft) -> dict | None:
+async def _draft_coverage(db: AsyncSession, draft: GenerationDraft, viewer_id: str) -> dict | None:
     if not draft.run_id:
         return None
     run = await db.get(GenerationRun, draft.run_id)
-    if run is None or not isinstance(run.layer_report, dict):
+    if (run is None or not isinstance(run.layer_report, dict) or run.user_id != draft.user_id
+            or run.project_id != draft.project_id or run.chapter_id != draft.chapter_id):
         return None
     raw = run.layer_report.get("coverage")
     segments, _, has_review = _draft_segments(draft)
@@ -1752,6 +1769,13 @@ async def _draft_coverage(db: AsyncSession, draft: GenerationDraft) -> dict | No
         )
     if not isinstance(raw, dict):
         return None
+    if viewer_id != draft.user_id:
+        raw = {**raw, "checks": [
+            check for check in raw.get("checks", []) if isinstance(check, dict)
+            and check.get("sourceType") != "instruction"
+            and not any(isinstance(ref, dict) and ref.get("source") == "instruction"
+                        for ref in (check.get("sourceRefs") or []))
+        ]}
     return _assess_candidate(
         {**raw, "continuityReference": run.layer_report.get("continuityReference")},
         review_content, draft.request_summary or {},
@@ -1804,7 +1828,7 @@ async def _load_draft(draft_id: str, user: User, db: AsyncSession, *, lock: bool
         raise HTTPException(status_code=404, detail="Draft not found")
     await verify_project_permission(draft.project_id, ProjectPermission.EDIT_BODY, user, db)
     chapter = await db.get(Chapter, draft.chapter_id)
-    if chapter is None or chapter.deleted_at is not None:
+    if chapter is None or chapter.deleted_at is not None or chapter.project_id != draft.project_id:
         raise HTTPException(status_code=404, detail="Chapter not found")
     await verify_chapter_assignment(chapter, user, db)
     return draft
@@ -1948,13 +1972,14 @@ async def list_drafts(
             select(GenerationDraft)
             .where(
                 GenerationDraft.chapter_id == chapter.id,
+                GenerationDraft.project_id == chapter.project_id,
                 GenerationDraft.status.in_(["streaming", "ready", "failed"]),
             )
             .order_by(GenerationDraft.created_at.desc())
             .limit(50)
         )
     ).scalars().all()
-    return {"items": [_draft_payload(draft) for draft in drafts]}
+    return {"items": [_draft_payload(draft, viewer_id=user.id) for draft in drafts]}
 
 
 @router.get("/drafts/{draft_id}")
@@ -1966,8 +1991,9 @@ async def get_draft(
     draft = await _load_draft(draft_id, user, db)
     return _draft_payload(
         draft,
+        viewer_id=user.id,
         include_content=True,
-        coverage=await _draft_coverage(db, draft),
+        coverage=await _draft_coverage(db, draft, user.id),
     )
 
 
@@ -2018,8 +2044,9 @@ async def update_draft_review(
     await db.refresh(draft)
     return _draft_payload(
         draft,
+        viewer_id=user.id,
         include_content=True,
-        coverage=await _draft_coverage(db, draft),
+        coverage=await _draft_coverage(db, draft, user.id),
     )
 
 
@@ -2033,13 +2060,14 @@ async def accept_draft(
     if draft.status == "accepted":
         return _draft_payload(
             draft,
+            viewer_id=user.id,
             include_content=True,
-            coverage=await _draft_coverage(db, draft),
+            coverage=await _draft_coverage(db, draft, user.id),
         )
     if draft.status not in {"ready", "failed"} or not draft.content_text:
         raise HTTPException(status_code=409, detail={"code": "DRAFT_NOT_ACCEPTABLE"})
     segments, _, has_review = _draft_segments(draft)
-    quality_coverage = await _draft_coverage(db, draft)
+    quality_coverage = await _draft_coverage(db, draft, user.id)
     quality_checks = _quality_review_checks(quality_coverage)
     if draft.kind == "chapter" and quality_checks and not has_review:
         raise HTTPException(
@@ -2112,8 +2140,9 @@ async def accept_draft(
     await db.refresh(draft)
     return _draft_payload(
         draft,
+        viewer_id=user.id,
         include_content=True,
-        coverage=await _draft_coverage(db, draft),
+        coverage=await _draft_coverage(db, draft, user.id),
     )
 
 

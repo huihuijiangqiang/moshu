@@ -47,6 +47,7 @@ async def test_lightweight_quote_and_charge_match_the_actual_task(
     try:
         raw = await app_client.post(estimate, json=data, headers=headers)
         assert raw.status_code == 200 and content not in raw.text and "保留首句" not in raw.text
+        assert raw.headers["cache-control"] == "private, no-store"
         quote = raw.json()
         assert quote["chapterId"] == "ch_a" and quote["reservedOutput"] == 1440
         assert quote["billing"]["mode"] == "platform"
@@ -60,6 +61,7 @@ async def test_lightweight_quote_and_charge_match_the_actual_task(
         new = (await app_client.post(estimate, json=data, headers=headers)).json()
         result = await app_client.post(destination, headers=headers, json={**confirmed, "expectedBilling": new["billing"]})
         assert result.status_code == 200 and "[DONE]" in result.text
+        assert result.headers["cache-control"] == "private, no-store"
         package, = gateway.packages
         assert package.prompt_tokens == new["promptTokens"]
         if kind.startswith("continue"):
