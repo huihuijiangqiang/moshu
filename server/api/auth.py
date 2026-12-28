@@ -10,7 +10,6 @@ import smtplib
 import ssl
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
-from enum import StrEnum
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -25,8 +24,9 @@ from config import settings
 from db.models_admin import AdminAuditLog, AuthSession, SystemSetting
 from db.models_auth_security import PasswordResetToken
 from db.models_core import Chapter, Project, User
-from db.models_org import ChapterAssignment, OrgMember
+from db.models_org import OrgMember
 from db.session import get_db
+from services.project_permissions import ProjectPermission, current_assignee_id, permissions_for_org_role
 from services.usage import next_month_start
 
 try:
@@ -984,59 +984,6 @@ async def require_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 
-class ProjectPermission(StrEnum):
-    VIEW = "view"
-    EDIT_BODY = "edit_body"
-    MANAGE_OUTLINE = "manage_outline"
-    MANAGE_CODEX = "manage_codex"
-    MANAGE_TIMELINE = "manage_timeline"
-    RUN_GUARD = "run_guard"
-    RESOLVE_GUARD = "resolve_guard"
-    GENERATE = "generate"
-    EXPORT = "export"
-    MANAGE_PROJECT = "manage_project"
-    MANAGE_MEMBERS = "manage_members"
-    REVIEW_CHAPTER = "review_chapter"
-
-
-_ORG_ROLE_PERMISSIONS: dict[str, frozenset[ProjectPermission]] = {
-    "owner": frozenset(ProjectPermission),
-    "lead": frozenset({
-        ProjectPermission.VIEW,
-        ProjectPermission.EDIT_BODY,
-        ProjectPermission.MANAGE_OUTLINE,
-        ProjectPermission.MANAGE_CODEX,
-        ProjectPermission.MANAGE_TIMELINE,
-        ProjectPermission.RUN_GUARD,
-        ProjectPermission.RESOLVE_GUARD,
-        ProjectPermission.GENERATE,
-        ProjectPermission.EXPORT,
-        ProjectPermission.REVIEW_CHAPTER,
-    }),
-    "writer": frozenset({
-        ProjectPermission.VIEW,
-        ProjectPermission.EDIT_BODY,
-        ProjectPermission.MANAGE_OUTLINE,
-        ProjectPermission.MANAGE_TIMELINE,
-        ProjectPermission.GENERATE,
-    }),
-    "editor": frozenset({
-        ProjectPermission.VIEW,
-        ProjectPermission.EDIT_BODY,
-        ProjectPermission.MANAGE_CODEX,
-        ProjectPermission.MANAGE_TIMELINE,
-        ProjectPermission.RESOLVE_GUARD,
-        ProjectPermission.EXPORT,
-        ProjectPermission.REVIEW_CHAPTER,
-    }),
-    "viewer": frozenset({ProjectPermission.VIEW}),
-}
-
-
-def permissions_for_org_role(role: str | None) -> frozenset[ProjectPermission]:
-    return _ORG_ROLE_PERMISSIONS.get(role or "", frozenset())
-
-
 async def verify_project_access(
     project_id: str,
     user: User = Depends(get_current_user),
@@ -1078,21 +1025,6 @@ async def get_project_permissions(
         if membership:
             return project, permissions_for_org_role(membership.role)
     return project, frozenset()
-
-
-def current_assignee_id(chapter_id):
-    """同一授权口径供单章校验和目录、任务列表批量查询使用。"""
-    return (
-        select(ChapterAssignment.assigned_to)
-        .where(
-            ChapterAssignment.chapter_id == chapter_id,
-            ChapterAssignment.status.in_(("assigned", "claimed")),
-        )
-        .order_by(ChapterAssignment.id.desc())
-        .limit(1)
-        .correlate_except(ChapterAssignment)
-        .scalar_subquery()
-    )
 
 
 async def verify_chapter_assignment(
