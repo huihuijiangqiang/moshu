@@ -6,6 +6,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from services.task_errors import task_failure
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -123,7 +125,7 @@ def apply_arbitration_results(
         decision = decisions.get(issue.fingerprint)
         if decision is None:
             issue.arbitration_status = "failed"
-            issue.arbitration_error = "model response omitted this issue"
+            issue.arbitration_error = task_failure("model response omitted this issue")
             issue.arbitrated_at = now
             continue
         issue.arbitration_status = decision.verdict
@@ -137,7 +139,7 @@ def apply_arbitration_results(
 
 def apply_arbitration_failure(issues: list[GuardIssue], error: Exception) -> None:
     now = datetime.now(timezone.utc)
-    detail = f"{type(error).__name__}: {error}"[:2000]
+    detail = task_failure(error)
     for issue in issues:
         if issue.arbitration_status != "pending":
             continue

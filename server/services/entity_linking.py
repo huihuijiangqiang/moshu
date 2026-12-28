@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from services.retrieval import ConsistencyRetrieval
+from services.task_errors import task_failure
 
 #: object_type='entity' 时才把 object_value 当作实体去解析；
 #: scalar/timestamp 之类的值不是实体，解析只会错连。
@@ -133,7 +134,7 @@ class EntityLinker:
                 # 但记账，避免长期静默退化。
                 self.stats.vector_failures += 1
                 if len(self.stats.vector_error_samples) < 3:
-                    self.stats.vector_error_samples.append(f"{type(exc).__name__}: {exc}")
+                    self.stats.vector_error_samples.append(task_failure(exc))
                 entry_id = None
 
         self._cache[key] = entry_id
@@ -241,7 +242,7 @@ class EntityLinker:
     def _record_vector_failure(self, error: Exception, *, count: int = 1) -> None:
         self.stats.vector_failures += count
         if len(self.stats.vector_error_samples) < 3:
-            self.stats.vector_error_samples.append(f"{type(error).__name__}: {error}")
+            self.stats.vector_error_samples.append(task_failure(error))
 
     async def link_claims(
         self,

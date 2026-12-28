@@ -466,7 +466,7 @@ async def test_provider_failure_raises_and_marks_run_failed(
     run = await tasks.load_run(async_db_session, pipeline_setup.id)
     assert run.status == "failed"
     assert run.error_code == "extraction_error"
-    assert "gateway down" in run.error_detail
+    assert run.error_detail == "上游服务暂时不可用，请稍后重试。"
 
 
 async def test_failed_extraction_persists_no_claims(
@@ -566,7 +566,7 @@ async def test_failed_run_keeps_its_original_error_code(
     async_db_session.expunge_all()
     run = await tasks.load_run(async_db_session, pipeline_setup.id)
     assert run.error_code == "extraction_error"
-    assert run.error_detail == "gateway down"
+    assert run.error_detail == "上游服务暂时不可用，请稍后重试。"
 
 
 async def test_summary_failure_raises_and_marks_run_failed(
@@ -2074,7 +2074,8 @@ async def test_a_double_failure_keeps_the_first_error_as_the_root_cause(
     async_db_session.expunge_all()
     run = await tasks.load_run(async_db_session, pipeline_setup.id)
     assert run.error_code == "scan_error", "根因被后发生的错误覆盖了"
-    assert "scanner bug" in run.error_detail
+    assert run.error_detail.startswith("任务未能完成")
+    assert "scanner bug" not in run.error_detail
     assert run.status == "failed"
     assert run.scan_state == "failed"
     assert run.summary_state == "failed", "两条支线的失败都要看得见"

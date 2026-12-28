@@ -732,7 +732,7 @@ async def test_issue_detail_exposes_arbitration_diagnostics(
     issue = await seed_issue(async_db_session, seed_project, make_run)
     issue.arbitration_status = "failed"
     issue.arbitration_version = "1.0.0"
-    issue.arbitration_error = "ProviderResponseError: invalid payload"
+    issue.arbitration_error = "ProviderResponseError: invalid payload 私有原文片段"
     issue.arbitrated_at = datetime(2026, 9, 3, 8, 0, tzinfo=timezone.utc)
     await async_db_session.commit()
 
@@ -744,7 +744,8 @@ async def test_issue_detail_exposes_arbitration_diagnostics(
     detail = response.json()
     assert detail["arbitration_status"] == "failed"
     assert detail["arbitration_version"] == "1.0.0"
-    assert detail["arbitration_error"] == "ProviderResponseError: invalid payload"
+    assert detail["arbitration_error"].startswith("模型返回格式错误")
+    assert "私有原文片段" not in detail["arbitration_error"]
     assert detail["arbitrated_at"] == "2026-09-03T08:00:00+00:00"
 
 

@@ -13,10 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.auth import ProjectPermission, get_current_user, verify_project_permission
 from config import settings
 from db.models_core import Project, User
+from services.task_errors import public_task_error, task_failure
 from db.models_usage import StyleProfile
 from db.session import get_db
 from services.style_profiles import (
-    StyleExtractionError,
     StyleExtractionGateway,
     count_sample_words,
 )
@@ -109,7 +109,7 @@ async def _profile_out(db: AsyncSession, profile: StyleProfile) -> StyleProfileO
         dimensions=profile.dimensions or {},
         status=profile.status,
         confidence=_confidence(profile.sample_words),
-        error_detail=profile.error_detail,
+        error_detail=public_task_error(profile.error_detail),
         extracted_at=profile.extracted_at.isoformat() if profile.extracted_at else None,
         created_at=profile.created_at.isoformat(),
         updated_at=profile.updated_at.isoformat(),
@@ -291,11 +291,9 @@ async def extract_style_profile(
     except Exception as exc:
         await release_reservation(db, reservation, reason="style_extract_failed")
         profile.status = "failed"
-        profile.error_detail = str(exc)[:500]
+        detail = task_failure(exc)
+        profile.error_detail = detail
         await db.commit()
-        detail = "风格抽取失败，请检查模型网关后重试"
-        if isinstance(exc, StyleExtractionError):
-            detail = str(exc)
         raise HTTPException(status_code=502, detail={"code": "STYLE_EXTRACTION_FAILED", "message": detail}) from exc
     return await _profile_out(db, profile)
 

@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models_embedding import CodexEmbeddingJob
+from services.task_errors import task_failure
 
 
 async def lock_job(db: AsyncSession, project_id: str) -> CodexEmbeddingJob | None:
@@ -125,7 +126,7 @@ async def fail_job(
     job.attempts = max(job.attempts, attempt)
     job.remaining_count = remaining_count
     job.error_code = type(error).__name__[:100]
-    job.last_error = str(error).replace("\r", " ").replace("\n", " ")[:2000] or "Embedding failed"
+    job.last_error = task_failure(error)
     job.last_attempt_at = now
     job.exhausted_at = now if exhausted else None
     await db.flush()
@@ -146,10 +147,7 @@ async def record_dispatch_failure(
 
     now = datetime.now(UTC)
     job.error_code = type(error).__name__[:100]
-    job.last_error = (
-        str(error).replace("\r", " ").replace("\n", " ")[:2000]
-        or "Dispatch failed"
-    )
+    job.last_error = task_failure(error)
     job.last_attempt_at = now
     job.updated_at = now
     if job.dispatch_attempts >= max_attempts:

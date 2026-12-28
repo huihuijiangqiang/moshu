@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models_consistency import OutboxEvent
+from services.task_errors import task_failure
 
 
 class OutboxPayloadConflictError(Exception):
@@ -278,7 +279,7 @@ class OutboxService:
             .values(
                 status=new_status,
                 available_at=available_at,
-                last_error=error_message[:1000],
+                last_error=task_failure(error_message),
                 lease_owner=None,
                 lease_token=None,
                 lease_until=None,

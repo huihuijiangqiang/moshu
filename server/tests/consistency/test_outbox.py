@@ -97,7 +97,7 @@ async def test_mark_failed_locks_row_and_applies_backoff() -> None:
     assert "for update" in select_sql
     assert update_values["status"] == "pending"
     assert update_values["lease_token"] is None
-    assert update_values["last_error"] == "temporary"
+    assert update_values["last_error"].startswith("任务未能完成")
 
 
 @pytest.mark.asyncio

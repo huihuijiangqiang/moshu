@@ -174,7 +174,7 @@ async def test_vector_failure_degrades_and_is_counted(codex_fixture, async_db_se
     assert await linker.resolve(async_db_session, "proj_a", "陌生名字") is None
     stats = linker.stats.as_dict()
     assert stats["vector_failures"] == 1
-    assert "embedding gateway down" in stats["vector_error_samples"][0]
+    assert stats["vector_error_samples"][0] == "上游服务暂时不可用，请稍后重试。"
 
 
 async def test_strict_mode_propagates_vector_failure(codex_fixture, async_db_session):

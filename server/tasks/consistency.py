@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from config import settings
 from db import ChapterBody, ChapterVersion, ConsistencyClaim, ConsistencyRun, DocumentSummary
+from services.task_errors import task_failure
 from db.models_consistency_extended import RUN_PHASE_COLUMNS, RUN_PHASES
 from db.models_guard import GuardIssue
 from providers.consistency import ConsistencyProvider
@@ -397,7 +398,7 @@ async def fail_run(db, run_id: int, *, phase: str, error_code: str, error_detail
                 RUN_PHASE_COLUMNS[phase]: "failed",
                 "error_code": case((first_failure, error_code), else_=ConsistencyRun.error_code),
                 "error_detail": case(
-                    (first_failure, error_detail[:2000]), else_=ConsistencyRun.error_detail
+                    (first_failure, task_failure(error_detail)), else_=ConsistencyRun.error_detail
                 ),
                 "finished_at": func.coalesce(ConsistencyRun.finished_at, now),
                 "updated_at": now,
@@ -968,7 +969,7 @@ async def _arbitrate_issues_async(task_id: str, run_id: int):
         try:
             decisions = await provider.arbitrate_conflicts(cases)
         except Exception as exc:
-            logger.exception("conflict arbitration failed for run %s", run_id)
+            logger.warning("conflict arbitration failed for run %s: %s", run_id, task_failure(exc))
             current = list(
                 (
                     await db.execute(

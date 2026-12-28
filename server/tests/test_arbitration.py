@@ -118,7 +118,7 @@ def test_results_are_advisory_and_missing_decision_fails_explicitly():
     assert supported.resolved is False
     assert omitted.arbitration_status == "failed"
     assert omitted.status == "open"
-    assert omitted.arbitration_error == "model response omitted this issue"
+    assert omitted.arbitration_error.startswith("模型返回格式错误")
 
 
 def test_provider_failure_does_not_close_rule_issue():
@@ -129,7 +129,7 @@ def test_provider_failure_does_not_close_rule_issue():
     assert issue.arbitration_status == "failed"
     assert issue.status == "open"
     assert issue.resolved is False
-    assert "gateway unavailable" in issue.arbitration_error
+    assert issue.arbitration_error == "上游服务暂时不可用，请稍后重试。"
 
 
 @pytest.mark.parametrize("verdict", ["supported", "unsupported", "uncertain"])

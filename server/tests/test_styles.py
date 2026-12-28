@@ -155,7 +155,7 @@ async def test_extract_failure_is_visible_and_refunds_reservation(
     ).json()
 
     async def fail(self, sample_text):
-        raise StyleExtractionError("返回格式错误")
+        raise StyleExtractionError("返回格式错误 https://example.invalid/ 私有样文片段")
 
     monkeypatch.setattr(StyleExtractionGateway, "analyze", fail)
     response = await app_client.post(
@@ -166,6 +166,9 @@ async def test_extract_failure_is_visible_and_refunds_reservation(
     await async_db_session.refresh(stored)
     assert stored.status == "failed"
     assert "返回格式错误" in stored.error_detail
+    assert "私有样文片段" not in stored.error_detail
+    assert "私有样文片段" not in response.text
+    assert "example.invalid" not in response.text
     log = await async_db_session.scalar(
         select(UsageLog).where(UsageLog.user_id == "owner", UsageLog.feature == "style_extract")
     )

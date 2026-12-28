@@ -970,7 +970,7 @@ async def get_issue_detail(
         arbitration_rationale=issue.arbitration_rationale,
         arbitration_model=issue.arbitration_model,
         arbitration_version=issue.arbitration_version,
-        arbitration_error=issue.arbitration_error,
+        arbitration_error=public_task_error(issue.arbitration_error),
         arbitrated_at=issue.arbitrated_at.isoformat() if issue.arbitrated_at else None,
     )
 

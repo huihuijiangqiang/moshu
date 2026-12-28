@@ -164,7 +164,7 @@ async def test_task_failure_persists_attempt_and_exhaustion(
     assert job.attempts == (6 if exhausted else 2)
     assert job.remaining_count == 1
     assert job.error_code == "EmbeddingProviderError"
-    assert job.last_error == "gateway unavailable"
+    assert job.last_error == "上游服务暂时不可用，请稍后重试。"
     assert (job.exhausted_at is not None) is exhausted
 
 
@@ -207,7 +207,7 @@ async def test_terminal_chapter_chunk_embedding_failure_is_visible(
 
     row = await async_db_session.get(ChapterChunk, "chunk")
     assert row.status == "failed"
-    assert row.error_detail == "gateway unavailable"
+    assert row.error_detail == "上游服务暂时不可用，请稍后重试。"
 
 
 async def test_chapter_chunk_worker_builds_missing_current_revision(

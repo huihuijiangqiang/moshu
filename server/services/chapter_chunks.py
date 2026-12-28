@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from db.models_chapter_chunks import ChapterChunk
+from services.task_errors import task_failure
 from db.models_core import Chapter, ChapterBody
 from services.chunking import TextChunk, chunk_html
 from services.providers import EmbeddingProvider
@@ -427,7 +428,7 @@ async def mark_chapter_chunks_failed(
             ChapterChunk.body_rev == body_rev,
             ChapterChunk.status.in_(("pending", "failed")),
         )
-        .values(status="failed", error_detail=str(error)[:1000])
+        .values(status="failed", error_detail=task_failure(error))
     )
     return int(result.rowcount or 0)
 
