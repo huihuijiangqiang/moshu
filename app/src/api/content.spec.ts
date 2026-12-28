@@ -149,6 +149,17 @@ describe('codexFromDto', () => {
     expect(entry.rawAttrs?.relations).toBeTruthy()
   })
 
+  it('uses manuscript order and never guesses chapter numbers from random ID suffixes', () => {
+    const row = {
+      id: 'e1', project_id: 'p1', kind: 'character' as const, name: '许知微', description: '',
+      aliases: [], attrs: {}, resident: true, status: 'confirmed' as const, conflicts: [],
+      ref_chapters: ['ch_bc93090'], planted_at: 'ch_4fc02', expected_by: 'ch_0aa83'
+    }
+    expect(codexFromDto(row).refChapters).toEqual([])
+    expect(codexFromDto({ ...row, ref_chapter_numbers: [3, 5, 17], planted_number: 3, expected_number: 17 }))
+      .toMatchObject({ refChapters: [3, 5, 17], plantedAt: 3 })
+  })
+
   it('maps backend rules to system facts', () => {
     const entry = codexFromDto({
       id: 'p1-cx-rule-01',

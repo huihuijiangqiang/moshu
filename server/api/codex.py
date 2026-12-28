@@ -26,7 +26,7 @@ from db.models_core import Chapter, Project, User
 from db.models_embedding import CodexEmbeddingJob
 from db.models_guard import Foreshadow
 from db.session import get_db
-from services.character_tracking import CharacterStatisticsNotFoundError, character_statistics
+from services.character_tracking import CharacterStatisticsNotFoundError, character_statistics, codex_chapter_numbers
 from services.codex import (
     add_alias,
     count_stale_entries,
@@ -217,6 +217,9 @@ class EntryResponse(BaseModel):
     resident: bool
     status: str
     ref_chapters: list[str]
+    ref_chapter_numbers: list[int]
+    planted_number: int | None
+    expected_number: int | None
     conflicts: list[str]
     planted_at: str | None
     expected_by: str | None
@@ -552,6 +555,7 @@ async def _entry_response(
     )
     lifecycle = await _load_foreshadow(db, entry.id)
     relations = await _relations_by_entry(db, entry.project_id, [entry.id])
+    references, numbers = await codex_chapter_numbers(db, entry.project_id, [entry])
     return EntryResponse(
         id=entry.id,
         project_id=entry.project_id,
@@ -563,6 +567,9 @@ async def _entry_response(
         resident=entry.resident,
         status=entry.status,
         ref_chapters=entry.ref_chapters,
+        ref_chapter_numbers=references[entry.id],
+        planted_number=numbers.get(entry.planted_at),
+        expected_number=numbers.get(entry.expected_by),
         conflicts=entry.conflicts,
         planted_at=entry.planted_at,
         expected_by=entry.expected_by,
@@ -619,6 +626,8 @@ async def list_codex_entries(
         db, project_id, [entry.id for entry in entries]
     )
 
+    references, numbers = await codex_chapter_numbers(db, project_id, entries)
+
     def display_attrs(entry: CodexEntry) -> dict:
         # 兼容旧版自动建卡。只读展示，不覆盖任何作者填写过的档案。
         key = {"character": "protagonist", "rule": "core_hook"}.get(entry.kind)
@@ -639,6 +648,9 @@ async def list_codex_entries(
             resident=entry.resident,
             status=entry.status,
             ref_chapters=entry.ref_chapters,
+            ref_chapter_numbers=references[entry.id],
+            planted_number=numbers.get(entry.planted_at),
+            expected_number=numbers.get(entry.expected_by),
             conflicts=entry.conflicts,
             planted_at=entry.planted_at,
             expected_by=entry.expected_by,

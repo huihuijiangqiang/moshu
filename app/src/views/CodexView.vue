@@ -370,7 +370,8 @@ async function deleteRelation() {
   }
 }
 
-const residentTokens = computed(() => codex.resident.length * 1900)
+const residentChars = computed(() => codex.resident.reduce((sum, entry) =>
+  sum + Array.from(entry.summary.trim()).length, 0))
 const latestRef = (entry: CodexEntry) => entry.refChapters.length ? Math.max(...entry.refChapters) : null
 const gapChapters = (entry: CodexEntry) => {
   const last = latestRef(entry)
@@ -793,8 +794,9 @@ async function deleteSelected() {
       </div>
 
       <footer class="codex-budget">
-        <span><strong>常驻上下文</strong><small>{{ codex.resident.length }} 条 · {{ (residentTokens / 1000).toFixed(1) }}k / 6k</small></span>
-        <span class="bar" data-layer="resident" :data-over="residentTokens > 6000"><i :style="{ width: Math.min(100, (residentTokens / 6000) * 100) + '%' }" /></span>
+        <span title="本章实际用量可在写作页预览提示词时查看">
+          <strong>常驻上下文</strong><small>{{ codex.resident.length }} 条 · 简介 {{ residentChars.toLocaleString() }} 字</small>
+        </span>
       </footer>
     </aside>
 

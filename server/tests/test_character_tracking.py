@@ -1,7 +1,7 @@
 """Character presence statistics and author-managed chapter POV."""
 
 from db.models_codex import CodexEntry, CodexRef
-from db.models_core import Chapter
+from db.models_core import Chapter, ChapterBody
 
 
 def character(entry_id: str, project_id: str, *, status: str = "confirmed") -> CodexEntry:
@@ -33,6 +33,12 @@ async def test_character_statistics_merge_auditable_sources_without_double_count
     entry.ref_chapters = ["ch_1"]  # imported legacy reference, same chapter as explicit ref
     async_db_session.add(entry)
     await async_db_session.flush()
+    async_db_session.add(ChapterBody(chapter_id="ch_2", rev=1, content_html="<p>她走进村子。</p>", content_json={}))
+    async_db_session.add(ChapterBody(chapter_id="ch_3", rev=2, content_html="<p>清晨。</p>", content_json={}))
+    async_db_session.add(make_claim(
+        project_id="proj_a", chapter_id="ch_3", body_rev=1,
+        subject_entry_id=entry.id, fingerprint="old-revision",
+    ))
     async_db_session.add(CodexRef(chapter_id="ch_1", entry_id=entry.id, count=3))
     async_db_session.add_all(
         [
@@ -46,7 +52,7 @@ async def test_character_statistics_merge_auditable_sources_without_double_count
             make_claim(
                 project_id="proj_a",
                 chapter_id="ch_3",
-                body_rev=1,
+                body_rev=2,
                 object_entry_id=entry.id,
                 fingerprint="cx-main-object",
             ),
@@ -64,6 +70,9 @@ async def test_character_statistics_merge_auditable_sources_without_double_count
     chapters[2].pov_revision = 1
     await async_db_session.commit()
 
+    listing = await app_client.get("/codex/proj_a/entries", headers=auth_headers("user_a"))
+    assert listing.status_code == 200
+    assert listing.json()[0]["ref_chapter_numbers"] == [1, 2, 3]
     response = await app_client.get(
         "/codex/proj_a/entries/cx_main/statistics",
         headers=auth_headers("user_a"),
@@ -79,13 +88,13 @@ async def test_character_statistics_merge_auditable_sources_without_double_count
         "extracted_claims": 2,
         "pov_chapters": 1,
         "pov_words": 300,
-        "first_appearance": 1024,
-        "last_appearance": 3072,
+        "first_appearance": 1,
+        "last_appearance": 3,
         "hiatus_chapters": 0,
         "chapters": [
             {
                 "chapter_id": "ch_1",
-                "chapter_index": 1024,
+                "chapter_index": 1,
                 "chapter_title": "Chapter ch_1",
                 "words": 100,
                 "explicit_references": 3,
@@ -94,7 +103,7 @@ async def test_character_statistics_merge_auditable_sources_without_double_count
             },
             {
                 "chapter_id": "ch_2",
-                "chapter_index": 2048,
+                "chapter_index": 2,
                 "chapter_title": "Chapter ch_2",
                 "words": 200,
                 "explicit_references": 0,
@@ -103,7 +112,7 @@ async def test_character_statistics_merge_auditable_sources_without_double_count
             },
             {
                 "chapter_id": "ch_3",
-                "chapter_index": 3072,
+                "chapter_index": 3,
                 "chapter_title": "Chapter ch_3",
                 "words": 300,
                 "explicit_references": 0,

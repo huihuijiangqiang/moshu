@@ -308,6 +308,9 @@ export interface CodexDto {
   resident: boolean
   status: 'confirmed' | 'pending'
   ref_chapters: string[]
+  ref_chapter_numbers?: number[]
+  planted_number?: number | null
+  expected_number?: number | null
   conflicts: string[]
   planted_at: string | null
   expected_by: string | null
@@ -561,8 +564,10 @@ export function temporalReviewFromDto(dto: TemporalReviewItemDto): TemporalRevie
 
 function chapterNumber(value: string | null): number | undefined {
   if (!value) return undefined
-  const match = value.match(/(\d+)$/)
-  return match ? Number(match[1]) : undefined
+  // Only legacy chapter labels encode position. Opaque IDs often end in random digits.
+  const match = value.match(/(?:^|[-_])ch(?:apter)?[-_]?(\d+)$/i) ?? value.match(/^(\d+)$/)
+  const number = match ? Number(match[1]) : 0
+  return number > 0 && Number.isSafeInteger(number) ? number : undefined
 }
 
 function stringValue(value: unknown): string | undefined {
@@ -611,8 +616,8 @@ export function codexFromDto(dto: CodexDto): CodexEntry {
       note: relation.description ?? undefined
     }))
     : legacyRelations
-  const plantedAt = chapterNumber(dto.planted_at)
-  const expectedChapter = chapterNumber(dto.expected_by)
+  const plantedAt = dto.planted_number === undefined ? chapterNumber(dto.planted_at) : dto.planted_number ?? undefined
+  const expectedChapter = dto.expected_number === undefined ? chapterNumber(dto.expected_by) : dto.expected_number ?? undefined
   const arc = characterAttrs.arc && typeof characterAttrs.arc === 'object'
     ? characterAttrs.arc as Record<string, unknown>
     : undefined
@@ -624,7 +629,7 @@ export function codexFromDto(dto: CodexDto): CodexEntry {
     aliases: dto.aliases,
     summary: dto.description,
     resident: dto.resident,
-    refChapters: dto.ref_chapters.flatMap((chapterId) => chapterNumber(chapterId) ?? []),
+    refChapters: dto.ref_chapter_numbers ?? dto.ref_chapters.flatMap((chapterId) => chapterNumber(chapterId) ?? []),
     status: dto.status,
     conflicts: dto.conflicts.length,
     character: dto.kind === 'character' ? {
