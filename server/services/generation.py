@@ -51,6 +51,7 @@ from services.prompt_security import (
 )
 from services.prose_length import count_generated_words as count_generated_words
 from services.retrieval import ConsistencyRetrieval
+from services.story_focus import focus_checks
 from services.temporal_anchor import format_temporal_anchor
 from services.writing_skills import (
     CHAPTER_VARIATION_CATALOG,
@@ -348,6 +349,26 @@ class GenerationService:
                 *context.guidance.get("inputChecks", []), *handoff.checks,
             ]
         whole_chapter = task == "chapter" and not continuation_tail
+        chapter_number = await self._chapter_number(project.id, chapter)
+        # Reuse the saved prose already read for the structural checks.
+        recent_bodies: list[tuple[int, str]] = []
+        recent_dramatic_patterns = (
+            await self._recent_dramatic_patterns(
+                project, chapter, chapter_number=chapter_number, recent_bodies=recent_bodies,
+            )
+            if whole_chapter else []
+        )
+        focus = []
+        if whole_chapter and chapter_mode == "serial":
+            focus = focus_checks(
+                genre=project.genre, guidance=context.guidance, resident=context.layer1_resident.items,
+                history=recent_bodies, planned="\n".join(map(str, [
+                    chapter.title, *(chapter.outline or []), *context.guidance.get("skillNodes", []), instruction,
+                ])),
+            )
+            if focus:
+                context.guidance["inputChecks"] = [*context.guidance.get("inputChecks", []), *focus]
+        del recent_bodies
         skills = select_writing_skills(
             genre=project.genre,
             task="resume_chapter" if task == "chapter" and continuation_tail else task,
@@ -425,12 +446,6 @@ class GenerationService:
                 + untrusted_json_block("temporal_anchors", temporal_data)
                 + "\n不得让本章时间早于上一章已确认的结束时间；无法确定时不要擅自编造日期。"
             )
-        chapter_number = await self._chapter_number(project.id, chapter)
-        # Local edits must not turn into a second chapter or resolve an unrelated hook.
-        recent_dramatic_patterns = (
-            await self._recent_dramatic_patterns(project, chapter, chapter_number=chapter_number)
-            if whole_chapter else []
-        )
         coverage["recentDramaticPatterns"] = recent_dramatic_patterns
         active_hook_debts = (
             await self._active_hook_debts(project.id, chapter_number=chapter_number)
@@ -485,6 +500,15 @@ class GenerationService:
                 + untrusted_json_block("active_story_hooks", active_hook_debts)
                 + "\nurgency=due 或 overdue 的项目必须进入本章因果链；若本章不能完整兑现，至少让相关人物"
                 "采取动作并留下可观察进展。不要只复述问题，也不要未经作者确认把悬念标成已解决。"
+            )
+        if focus:
+            system_parts.append(
+                "如章纲允许，让作品的核心机制、资源或限制影响人物能做的选择和代价。"
+                "近期用词记录仅供回看，不能据此判定情节缺失。尊重人物的有意退让和作者的留白，"
+                "不要为出现次数补术语、强加战斗或重复介绍设定。"
+            )
+            context_text += "\n\n# 近期用词回看\n" + untrusted_json_block(
+                "recent_story_focus", [row["message"] for row in focus],
             )
         if recent_dramatic_patterns and chapter_mode == "serial":
             context_text += (
@@ -641,6 +665,7 @@ class GenerationService:
         *,
         chapter_number: int | None = None,
         limit: int = 8,
+        recent_bodies: list[tuple[int, str]] | None = None,
     ) -> list[dict[str, Any]]:
         """Expose recent dramatic choices so the prose model can avoid repetition."""
         recent = list(
@@ -707,6 +732,8 @@ class GenerationService:
             chapter_scenes = scenes_by_chapter.get(item.id, [])
             body = bodies_by_chapter.get(item.id)
             body_text = "\n".join(html_to_paragraphs(body.content_html)) if body is not None else ""
+            if recent_bodies is not None:
+                recent_bodies.append((item_number, body_text))
             body_fingerprint = extract_dramatic_fingerprint(body_text) if body_text else None
             outline_signals = [
                 str(node)[:500]
