@@ -2,7 +2,7 @@ import { fetchWithSession, request, requestResponse, USE_MOCK } from './http'
 import { mockApi } from './mock'
 import { assertCurrentLogin, getLoginId } from './session'
 import { modelConfigApi, type UserModelConfig } from './model-config'
-import type { HandoffStatus, ManuscriptReview, ManuscriptSource, ModelBinding } from '@/types'
+import type { HandoffStatus, ManuscriptReview, ManuscriptSource, ModelBinding, OutlineDecision, OutlineDecisions } from '@/types'
 import type { ContextMode, GenerateOptions, GenerationCoverageReport, GenerationDraftDecision, GenerationDraftDetail, GenerationDraftSummary, GenerationMeta, InlineGenerateOptions } from '@/types'
 
 export interface GenerationContextStats {
@@ -221,6 +221,12 @@ export async function previewGeneration(opts: GenerateOptions | InlineGenerateOp
 export const manuscriptApi = {
   review(chapterId: string, signal?: AbortSignal): Promise<ManuscriptReview> {
     return request<ManuscriptReview>(`/generate/chapters/${encodeURIComponent(chapterId)}/manuscript-review`, { signal })
+  },
+  decide(chapterId: string, prior: OutlineDecisions, order: number, decision: OutlineDecision, signal?: AbortSignal) {
+    return request<OutlineDecisions>(`/generate/chapters/${encodeURIComponent(chapterId)}/manuscript-review/outline`, {
+      method: 'PATCH', signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order, decision, basis: prior.basis, baseVersion: prior.version })
+    })
   }
 }
 

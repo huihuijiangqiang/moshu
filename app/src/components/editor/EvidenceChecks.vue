@@ -1,19 +1,33 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useProjectNavigation } from '@/composables/use-project-navigation'
-import type { GenerationCoverageCheck, ManuscriptSource } from '@/types'
+import type { GenerationCoverageCheck, ManuscriptSource, OutlineDecision, OutlineDecisions } from '@/types'
 
 const props = defineProps<{
   checks: GenerationCoverageCheck[]
   mode: 'saved' | 'candidate' | 'prompt'
+  decisions?: OutlineDecisions
+  saving?: number | null
+  saved?: number | null
+  disabled?: boolean
 }>()
-const emit = defineEmits<{ locate: [paragraph: number] }>()
+const emit = defineEmits<{ locate: [paragraph: number]; decide: [order: number, choice: OutlineDecision] }>()
 const { toProject } = useProjectNavigation()
 const continuity = computed(() => props.checks.filter(item => item.id.startsWith('continuity.')))
 const outline = computed(() => props.mode === 'prompt' ? [] : props.checks.filter(
   item => item.sourceType === 'outline' && item.checkType === 'requirement'
 ))
 const supported = computed(() => outline.value.filter(item => item.matchLevel === 'supported').length)
+const labels = { pending: '待确认', fulfilled: '已兑现', missing: '漏写', replanned: '主动改纲' }
+const marked = computed(() => outline.value.filter(item => item.outlineOrder && props.decisions?.items[item.outlineOrder]).length)
+
+function mark(order: number, event: Event) {
+  const input = event.target as HTMLSelectElement
+  const choice = input.value as OutlineDecision
+  // Only display the new status after the server has returned the saved revision.
+  input.value = props.decisions?.items[order] ?? 'pending'
+  if (Object.hasOwn(labels, choice) && input.value !== choice) emit('decide', order, choice)
+}
 
 function sourceLabel(source: ManuscriptSource) {
   const base = source.source === 'body' ? `第 ${source.chapterIndex} 章`
@@ -48,6 +62,7 @@ function sourceLabel(source: ManuscriptSource) {
         {{ mode === 'saved' ? '按当前章纲核对已保存正文。' : '按生成时章纲核对，段号按未拒绝的文字重排。' }}
         改写和隐喻可能漏检，请结合原文判断。
       </p>
+      <p v-if="decisions" class="hint">人工已核对 {{ marked }} / {{ outline.length }} 条。标记在本作品内共享，修改正文或章纲后需重新核对。</p>
       <article v-for="(item, i) in outline" :key="item.id">
         <h4>
           第 {{ item.outlineOrder ?? i + 1 }} 条
@@ -63,6 +78,22 @@ function sourceLabel(source: ManuscriptSource) {
           <p v-else>{{ excerpt }}</p>
         </blockquote>
         <small v-if="!item.evidence.length">未找到足够的字面证据</small>
+        <div v-if="decisions && item.outlineOrder" class="decision">
+          <label v-if="decisions.editable">
+            人工判断
+            <select :value="decisions.items[item.outlineOrder] ?? 'pending'"
+              :aria-label="`第 ${item.outlineOrder} 条细纲的人工判断`"
+              :disabled="!!saving || disabled" @change="mark(item.outlineOrder, $event)">
+              <option v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</option>
+            </select>
+          </label>
+          <span v-else>人工判断 · {{ labels[decisions.items[item.outlineOrder] ?? 'pending'] }}</span>
+          <small aria-live="polite">{{ saving === item.outlineOrder ? '保存中…' : saved === item.outlineOrder ? '已保存' : '' }}</small>
+          <small v-if="decisions.items[item.outlineOrder] === 'replanned'">
+            仅记录改纲意图，原章纲未变。
+            <RouterLink v-if="item.sourceId" :to="{ path: toProject('outline'), query: { chapter: item.sourceId } }">查看大纲 ↗</RouterLink>
+          </small>
+        </div>
       </article>
     </details>
   </div>
@@ -80,11 +111,17 @@ article + article { border-top: var(--hair) dashed var(--line-strong); }
 h4 { display: flex; gap: 8px; align-items: baseline; margin: 0; font-size: var(--fs-sm); }
 h4 span { margin-left: auto; font-size: var(--fs-xs); font-weight: 500; color: var(--ink-2); }
 h4 .supported, a { color: var(--primary); }
+.decision, .decision label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.decision { font-size: var(--fs-xs); color: var(--ink-2); margin-top: 3px; }
+.decision select {
+  min-height: 30px; border: 1px solid var(--line-strong); border-radius: 5px; max-width: 100%;
+  padding: 3px 6px; background: var(--panel); color: var(--ink); font: inherit;
+}
 p { margin: 0; line-height: 1.75; }
 blockquote { margin: 0; padding: 6px 10px; border-left: 2px solid var(--line-strong); background: var(--panel-sunken); }
 blockquote p, button { color: var(--ink-2); font: 400 var(--fs-sm)/1.8 var(--font-serif); }
 a { font-size: var(--fs-xs); text-decoration: none; }
 button { border: 0; padding: 0; background: transparent; text-align: left; cursor: pointer; }
 button:hover, a:hover { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
-:is(summary,button,a):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+:is(summary,button,a,select):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 </style>

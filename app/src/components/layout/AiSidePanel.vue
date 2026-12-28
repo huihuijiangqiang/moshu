@@ -1471,7 +1471,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
         <ManuscriptCheck
           v-if="project.active && !props.chapterLocked"
           :chapter-id="project.active.id" :revision="project.active.rev"
-          :outline="project.active.outline" :online="props.online"
+          :outline="project.active.outline" :outline-revision="project.active.outlineRevision" :online="props.online"
         />
       </section>
 
@@ -1891,7 +1891,7 @@ function forwardReviewDecision(round: ReviewRound, decision: 'approved' | 'chang
     <template v-else-if="tab === 'review'">
     <div v-if="project.active && !props.chapterLocked" class="assistant-section">
       <ManuscriptCheck :chapter-id="project.active.id" :revision="project.active.rev"
-        :outline="project.active.outline" :online="props.online" />
+        :outline="project.active.outline" :outline-revision="project.active.outlineRevision" :online="props.online" />
     </div>
     <ReviewPanel
       :workspace="reviewWorkspace"

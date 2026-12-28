@@ -1024,6 +1024,58 @@ describe('writing reference side panel', () => {
     wrapper.unmount()
   })
 
+  it.each(['保存', '只读', '改纲', '冲突', '切章'] as const)('按版本核对每条细纲，保留字面证据并防止旧状态覆盖 · %s', async scenario => {
+    const { wrapper } = await mountPanel()
+    const chapter = useProjectStore().active!
+    const prior = { editable: scenario !== '只读', version: 2, basis: 'c'.repeat(64), items: { '1': 'missing' as const } }
+    vi.spyOn(manuscriptApi, 'review').mockResolvedValue({
+      chapterId: chapter.id, bodyRev: chapter.rev ?? 2, outlineRevision: chapter.outlineRevision ?? 0,
+      decisions: prior, handoffState: 'none', extractState: null, summaryState: null, scanState: null,
+      checks: [{ id: 'outline.1', checkType: 'requirement', sourceType: 'outline', sourceId: chapter.id,
+        label: '细纲 1', status: 'author_review', severity: 'info', message: '', matchLevel: 'partial',
+        outlineOrder: 1, expected: ['接过来信'], evidence: ['第 2 段 · 她接过信封。'] }]
+    })
+    const save = vi.spyOn(manuscriptApi, 'decide').mockResolvedValue({ ...prior, version: 3, items: { '1': 'replanned' } })
+    if (scenario === '冲突') save.mockRejectedValueOnce(new ApiError(409, 'private info'))
+    if (scenario === '切章') save.mockImplementationOnce(() => new Promise(() => {}))
+    wrapper.vm.openTab('ai')
+    await flushPromises()
+    await wrapper.get('.manuscript-check button').trigger('click')
+    await flushPromises()
+    const panel = wrapper.get('.manuscript-check')
+    expect(panel.text()).toContain('人工已核对 1 / 1')
+    if (scenario === '只读') {
+      expect(panel.find('select').exists()).toBe(false)
+      expect(panel.text()).toContain('人工判断 · 漏写')
+      expect(save).not.toHaveBeenCalled()
+    } else if (scenario === '改纲') {
+      chapter.outlineRevision = (chapter.outlineRevision ?? 0) + 1
+      await flushPromises()
+      expect(panel.find('select').exists()).toBe(false)
+      expect(save).not.toHaveBeenCalled()
+    } else {
+      expect(panel.get<HTMLSelectElement>('select').element.value).toBe('missing')
+      await panel.get('select').setValue('replanned')
+      await flushPromises()
+      expect(save).toHaveBeenCalledWith(chapter.id, prior, 1, 'replanned', expect.any(AbortSignal))
+      if (scenario === '切章') {
+        useProjectStore().activeId = 'ch88'
+        await flushPromises()
+        expect(save.mock.calls[0][4]?.aborted).toBe(true)
+      } else if (scenario === '冲突') {
+        expect(panel.get('[role=alert]').text()).toContain('请重新核对')
+        expect(panel.text()).not.toContain('private info')
+        expect(panel.find('select').exists()).toBe(false)
+      } else {
+        expect(panel.text()).toContain('原章纲未变')
+        expect(panel.text()).toContain('部分命中')
+        expect(panel.get<HTMLSelectElement>('select').element.value).toBe('replanned')
+        expect(panel.get('.decision a').attributes('href')).toContain('chapter=' + chapter.id)
+      }
+    }
+    wrapper.unmount()
+  })
+
   it('cancels a pending manuscript check after a switch without displaying the old chapter', async () => {
     const { wrapper } = await mountPanel()
     const check = vi.spyOn(manuscriptApi, 'review').mockImplementation(() => new Promise(() => {}))

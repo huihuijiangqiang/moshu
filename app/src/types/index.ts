@@ -652,9 +652,20 @@ export interface HandoffStatus {
   scanState: HandoffPhase
 }
 
+export type OutlineDecision = 'pending' | 'fulfilled' | 'missing' | 'replanned'
+
+export interface OutlineDecisions {
+  basis: string
+  version: number
+  editable: boolean
+  items: Record<string, Exclude<OutlineDecision, 'pending'>>
+}
+
 export interface ManuscriptReview extends HandoffStatus {
   chapterId: string
   bodyRev: number
+  outlineRevision?: number
+  decisions?: OutlineDecisions
   checks: GenerationCoverageCheck[]
 }
 

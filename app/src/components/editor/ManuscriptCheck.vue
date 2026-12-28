@@ -2,17 +2,20 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
 import { manuscriptApi } from '@/api/generation'
-import type { ManuscriptReview } from '@/types'
+import type { ManuscriptReview, OutlineDecision } from '@/types'
 import EvidenceChecks from './EvidenceChecks.vue'
 
 const props = defineProps<{
   chapterId: string
   revision?: number
+  outlineRevision?: number
   outline: string[]
   online: boolean
 }>()
 const report = ref<ManuscriptReview | null>(null)
 const busy = ref(false)
+const saving = ref<number | null>(null)
+const saved = ref<number | null>(null)
 const error = ref('')
 let pending: AbortController | undefined
 
@@ -32,14 +35,17 @@ function reset() {
   pending = undefined
   report.value = null
   busy.value = false
+  saving.value = null
+  saved.value = null
   error.value = ''
 }
 
-watch(() => [props.chapterId, props.revision, JSON.stringify(props.outline)], reset)
+watch(() => [props.chapterId, props.revision, props.outlineRevision, JSON.stringify(props.outline), props.online], reset)
 onBeforeUnmount(reset)
 
 async function review() {
-  if (busy.value || !props.online) return
+  if (busy.value || saving.value !== null || !props.online) return
+  saved.value = null
   const controller = new AbortController()
   pending = controller
   busy.value = true
@@ -47,9 +53,10 @@ async function review() {
   try {
     const data = await manuscriptApi.review(props.chapterId, controller.signal)
     if (controller.signal.aborted) return
-    if (data.chapterId !== props.chapterId || (props.revision != null && props.revision !== data.bodyRev)) {
+    if (data.chapterId !== props.chapterId || (props.revision != null && props.revision !== data.bodyRev)
+        || (data.outlineRevision != null && props.outlineRevision != null && props.outlineRevision !== data.outlineRevision)) {
       report.value = null
-      error.value = '已保存的正文版本有变化，请同步后再核对。'
+      error.value = '正文或章纲版本有变化，请同步后再核对。'
       return
     }
     report.value = data
@@ -66,22 +73,57 @@ async function review() {
     }
   }
 }
+
+async function decide(order: number, choice: OutlineDecision) {
+  const current = report.value
+  const prior = current?.decisions
+  if (!current || !prior?.editable || busy.value || saving.value !== null || !props.online) return
+  const controller = new AbortController()
+  pending = controller
+  saving.value = order
+  saved.value = null
+  error.value = ''
+  try {
+    const updated = await manuscriptApi.decide(current.chapterId, prior, order, choice, controller.signal)
+    if (controller.signal.aborted || current !== report.value) return
+    if (updated.basis !== prior.basis || updated.version !== prior.version + 1 ||
+        (updated.items[order] ?? 'pending') !== choice) {
+      throw new Error('Unexpected decision revision')
+    }
+    current.decisions = updated
+    saved.value = order
+  } catch (e) {
+    if (controller.signal.aborted) return
+    // A lost response can hide a successful commit. Re-read before another change.
+    report.value = null
+    error.value = e instanceof ApiError && e.status === 409
+      ? '正文、章纲或其他编辑的标记已变化，请重新核对。'
+      : e instanceof ApiError && [401, 403].includes(e.status) ? '当前账号不能标记本章，请检查章节分工。'
+        : '暂时无法确认标记是否保存，请重新核对。'
+  } finally {
+    if (pending === controller) {
+      saving.value = null
+      pending = undefined
+    }
+  }
+}
 </script>
 
 <template>
   <section class="manuscript-check" aria-label="核对已保存正文">
     <div class="check-actions">
-      <button type="button" :disabled="busy || !online" @click="review">
+      <button type="button" :disabled="busy || !!saving || !online" @click="review">
         {{ busy ? '正在核对…' : report ? '重新核对' : '核对已保存正文' }}
       </button>
-      <button v-if="report || busy" type="button" @click="reset">{{ busy ? '取消' : '收起' }}</button>
+      <button v-if="report || busy" type="button" :disabled="!!saving" @click="reset">{{ busy ? '取消' : '收起' }}</button>
       <span v-else>{{ online ? '人物与细纲 · 不调用模型' : '联网后可核对' }}</span>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-if="report">
       <p role="status">正文第 {{ report.bodyRev }} 版 · {{ report.checks.length }} 项核对记录</p>
       <p v-if="pendingPhases" class="notice">上一章{{ pendingPhases }}，本次直接核对已保存的原文。</p>
-      <EvidenceChecks :checks="report.checks" mode="saved" />
+      <EvidenceChecks :checks="report.checks" mode="saved" :decisions="report.decisions"
+        :saving="saving" :saved="saved" :disabled="busy" @decide="decide" />
       <p v-if="!report.checks.some(item => item.id.startsWith('continuity.'))" class="subtle">
         局部规则未发现明显的人物冲突，仍需核对人物动机和时间线。
       </p>
