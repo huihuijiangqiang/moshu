@@ -308,6 +308,8 @@ async def test_long_content_summary_is_map_reduced_over_all_chunks():
     assert tokens > 0
     combined_prompts = "\n".join(gateway.prompts[:chunk_count])
     assert "段落019" in combined_prompts
+    assert all("中文小说必须用中文" in body["messages"][0]["content"] for body in gateway.bodies)
+    assert "分段摘要" in gateway.prompts[-1]
 
 
 async def test_short_content_summary_is_single_call():
@@ -319,6 +321,17 @@ async def test_short_content_summary_is_single_call():
     assert len(gateway.requests) == 1
     assert summary == "一句话摘要"
     assert tokens == 17
+
+
+async def test_chapter_summary_preserves_spelling_and_separates_hypothetical_events():
+    gateway = RecordingGateway([summary_response("郁辛看见白湾被淹的推演，未确认发生。")])
+    provider = ConsistencyProvider(client=gateway.client())
+    summary, _ = await provider.generate_summary("<p>郁辛看了一遍白湾的撤离推演。</p>")
+    body = gateway.bodies[0]
+    assert "不转拼音" in body["messages"][0]["content"]
+    assert "推演" in gateway.prompts[0] and 'source="summary_source"' in gateway.prompts[0]
+    assert "郁辛" in summary and "白湾" in summary
+    assert body["max_tokens"] >= 1200
 
 
 # --- 来源锚点校验 -------------------------------------------------------------
